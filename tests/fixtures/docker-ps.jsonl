@@ -1,0 +1,2 @@
+{"ID":"abc123","Names":"/demo-web-1","Image":"demo-web:latest","State":"running","Status":"Up 2 hours","Labels":"com.docker.compose.project=demo,com.docker.compose.service=web"}
+{"ID":"def456","Names":"/postgres","Image":"postgres:16","State":"running","Status":"Up 2 hours","Labels":""}

@@ -1,0 +1,16 @@
+{
+  "name": "demo",
+  "services": {
+    "web": {
+      "build": {
+        "context": ".",
+        "dockerfile": "Dockerfile"
+      },
+      "image": "demo-web",
+      "ports": ["8080:80"]
+    },
+    "db": {
+      "image": "postgres:16"
+    }
+  }
+}
