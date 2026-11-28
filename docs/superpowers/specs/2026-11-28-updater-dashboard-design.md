@@ -1,7 +1,7 @@
 # Updater — веб-дашборд для обновления серверов и сервисов
 
 **Дата:** 2026-11-28
-**Статус:** дизайн утверждён, ожидает проверки спецификации
+**Статус:** утверждена 2026-11-28
 
 ## 1. Цель
 
@@ -133,7 +133,7 @@ src/
     ru.json
     en.json
   instrumentation.ts
-  middleware.ts
+  proxy.ts                     # Next.js 16: auth guard (бывший middleware)
 drizzle/                       # сгенерированные миграции
 docs/superpowers/specs/
 tests/
