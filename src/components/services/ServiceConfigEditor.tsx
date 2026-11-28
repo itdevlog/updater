@@ -12,6 +12,7 @@ import type { Service } from "@/lib/domain/service";
 import { serviceConfigSchema } from "@/lib/domain/service-config";
 import type { ServiceType } from "@/lib/domain/types";
 import { useI18n } from "@/lib/i18n/client";
+import { serviceFormErrorKey } from "@/lib/validation/service-form-errors";
 
 import { actionErrorKey } from "../servers/api-error";
 
@@ -204,14 +205,14 @@ export function ServiceConfigEditor({ service }: ServiceConfigEditorProps) {
       for (const issue of parsed.error.issues) {
         const key = String(issue.path[0] ?? "");
         if (key !== "" && errors[key] === undefined) {
-          errors[key] = issue.message;
+          errors[key] = serviceFormErrorKey(issue);
         }
       }
       setFieldErrors(errors);
       setValidationError(
         parsed.error.issues[0] === undefined
-          ? t("services.form.error")
-          : parsed.error.issues[0].message,
+          ? "services.form.error"
+          : serviceFormErrorKey(parsed.error.issues[0]),
       );
       return;
     }
@@ -313,7 +314,7 @@ export function ServiceConfigEditor({ service }: ServiceConfigEditorProps) {
               ) : null}
               {error !== undefined ? (
                 <p className="text-destructive text-xs" role="alert">
-                  {error}
+                  {t(error)}
                 </p>
               ) : null}
             </div>
@@ -323,7 +324,7 @@ export function ServiceConfigEditor({ service }: ServiceConfigEditorProps) {
 
       {validationError !== null ? (
         <p className="text-destructive text-sm" role="alert">
-          {validationError}
+          {t(validationError)}
         </p>
       ) : null}
 
