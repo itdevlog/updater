@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 
 import type { ComposeConfig } from "@/lib/domain/service-config";
 import type { Service } from "@/lib/domain/service";
-import { UpdaterError } from "@/lib/errors";
 import { previewCompose } from "@/lib/updaters/compose";
 import { strategyFor } from "@/lib/updaters";
 import type { ImageCheck } from "@/lib/updaters/docker";
@@ -344,27 +343,9 @@ describe("previewCompose", () => {
 });
 
 describe("strategyFor", () => {
-  it("throws NOT_IMPLEMENTED for service types handled by Task 11", () => {
-    const service = {
-      ...composeService(),
-      type: "git",
-      config: {
-        repoPath: "/srv/repo",
-        branch: "main",
-        remote: null,
-        buildCommand: null,
-        restartCommand: null,
-        restartKind: null,
-        systemdUnit: null,
-        composeProject: null,
-      },
-    } as unknown as Service;
+  it("returns the compose strategy for compose services", () => {
+    const service = composeService();
 
-    expect(() => strategyFor(service)).toThrow(UpdaterError);
-    try {
-      strategyFor(service);
-    } catch (error) {
-      expect(error).toMatchObject({ code: "NOT_IMPLEMENTED" });
-    }
+    expect(strategyFor(service).type).toBe("compose");
   });
 });
