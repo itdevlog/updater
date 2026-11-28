@@ -18,6 +18,8 @@ export interface GitScanOptions {
 export interface GitDiscovery {
   repos: GitRepoInfo[];
   warnings: string[];
+  /** False when the root scan failed or could not cover every configured root. */
+  complete: boolean;
 }
 
 function errorText(error: unknown): string {
@@ -27,21 +29,45 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function findCommand(roots: string[], depth: number): string {
-  const quotedRoots = roots.map((root) => shellQuote(root)).join(" ");
-  return `find ${quotedRoots} -maxdepth ${depth} \\( -name .git \\( -type d -o -type f \\) \\) -prune -print 2>/dev/null || true`;
+function firstLine(text: string): string {
+  return text.split(/\r?\n/, 1)[0]?.trim() ?? "";
 }
 
-async function gitValue(ctx: ExecContext, repoPath: string, args: string): Promise<string | null> {
+function findCommand(roots: string[], depth: number): string {
+  const quotedRoots = roots.map((root) => shellQuote(root)).join(" ");
+  return `find ${quotedRoots} -maxdepth ${depth} \\( -name .git \\( -type d -o -type f \\) \\) -prune -print`;
+}
+
+interface GitValueResult {
+  value: string | null;
+  error: string | null;
+}
+
+async function gitValue(
+  ctx: ExecContext,
+  repoPath: string,
+  args: string,
+  required = false,
+): Promise<GitValueResult> {
   try {
     const result = await runDiscoveryCommand(ctx, `git -C ${shellQuote(repoPath)} ${args}`);
     if (result.code !== 0) {
-      return null;
+      if (required) {
+        const detail = firstLine(result.stderr) || firstLine(result.stdout);
+        return {
+          value: null,
+          error: `${args} failed with exit code ${result.code}${detail === "" ? "" : `: ${detail}`}`,
+        };
+      }
+      return { value: null, error: null };
     }
     const text = result.stdout.trim();
-    return text === "" ? null : text;
-  } catch {
-    return null;
+    return { value: text === "" ? null : text, error: null };
+  } catch (error) {
+    if (ctx.signal.aborted) {
+      throw error;
+    }
+    return { value: null, error: errorText(error) };
   }
 }
 
@@ -52,17 +78,28 @@ function normalizeBranch(value: string | null): string | null {
   return value === "HEAD" ? null : value;
 }
 
-async function readRepo(ctx: ExecContext, repoPath: string): Promise<GitRepoInfo> {
-  const branch = normalizeBranch(await gitValue(ctx, repoPath, "rev-parse --abbrev-ref HEAD"));
-  const remote = await gitValue(ctx, repoPath, "config --get remote.origin.url");
-  const head = await gitValue(ctx, repoPath, "rev-parse HEAD");
-  const upstream = await gitValue(
-    ctx,
-    repoPath,
-    "rev-parse --abbrev-ref --symbolic-full-name '@{u}'",
+async function readRepo(
+  ctx: ExecContext,
+  repoPath: string,
+): Promise<{ repo: GitRepoInfo; errors: string[] }> {
+  const errors: string[] = [];
+  const collect = (result: GitValueResult): string | null => {
+    if (result.error !== null) {
+      errors.push(result.error);
+    }
+    return result.value;
+  };
+
+  const branch = normalizeBranch(
+    collect(await gitValue(ctx, repoPath, "rev-parse --abbrev-ref HEAD", true)),
+  );
+  const remote = collect(await gitValue(ctx, repoPath, "config --get remote.origin.url"));
+  const head = collect(await gitValue(ctx, repoPath, "rev-parse HEAD", true));
+  const upstream = collect(
+    await gitValue(ctx, repoPath, "rev-parse --abbrev-ref --symbolic-full-name '@{u}'"),
   );
 
-  return { path: repoPath, branch, remote, head, upstream };
+  return { repo: { path: repoPath, branch, remote, head, upstream }, errors };
 }
 
 /**
@@ -76,6 +113,7 @@ export async function discoverGitRepositories(
 ): Promise<GitDiscovery> {
   const warnings: string[] = [];
   const roots: string[] = [];
+  let complete = true;
 
   for (const root of options.scanRoots) {
     try {
@@ -84,12 +122,16 @@ export async function discoverGitRepositories(
         roots.push(safe);
       }
     } catch (error) {
+      complete = false;
       warnings.push(`git scan root "${root}" ignored: ${errorText(error)}`);
     }
   }
 
   if (roots.length === 0) {
-    return { repos: [], warnings };
+    if (options.scanRoots.length === 0) {
+      warnings.push("git scan: no roots configured");
+    }
+    return { repos: [], warnings, complete: false };
   }
 
   const rawDepth = Number(options.scanMaxDepth);
@@ -98,7 +140,14 @@ export async function discoverGitRepositories(
 
   const result = await runDiscoveryCommand(ctx, findCommand(roots, depth), FIND_MAX_BYTES);
   if (result.code !== 0) {
-    throw new UpdaterError("COMMAND_FAILED", `find failed with exit code ${result.code}`);
+    if (ctx.signal.aborted) {
+      throw new UpdaterError("COMMAND_FAILED", "git find aborted");
+    }
+    complete = false;
+    const detail = firstLine(result.stderr);
+    warnings.push(
+      `git find failed with exit code ${result.code}${detail === "" ? "" : `: ${detail}`}`,
+    );
   }
 
   const repoPaths = new Set<string>();
@@ -110,14 +159,19 @@ export async function discoverGitRepositories(
     try {
       repoPaths.add(assertSafeAbsolutePath(path.posix.dirname(marker), "git repository path"));
     } catch (error) {
+      complete = false;
       warnings.push(`git repository "${marker}" ignored: ${errorText(error)}`);
     }
   }
 
   const repos: GitRepoInfo[] = [];
   for (const repoPath of [...repoPaths].sort()) {
-    repos.push(await readRepo(ctx, repoPath));
+    const { repo, errors } = await readRepo(ctx, repoPath);
+    if (errors.length > 0) {
+      warnings.push(`git ${repoPath}: metadata read failed: ${errors.join("; ")}`);
+    }
+    repos.push(repo);
   }
 
-  return { repos, warnings };
+  return { repos, warnings, complete };
 }

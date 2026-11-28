@@ -71,7 +71,7 @@ function mergeDetails(listed: SystemdUnitInfo[], detailed: SystemdUnitInfo[]): S
  */
 export async function discoverSystemd(
   ctx: ExecContext,
-): Promise<{ units: SystemdUnitInfo[]; warnings: string[] }> {
+): Promise<{ units: SystemdUnitInfo[]; warnings: string[]; complete: boolean }> {
   const list = await requireSuccess(
     ctx,
     "systemctl list-units --type=service --state=running --no-legend --plain --no-pager",
@@ -89,6 +89,7 @@ export async function discoverSystemd(
 
   const warnings: string[] = [];
   let detailed: SystemdUnitInfo[] = [];
+  let complete = true;
 
   for (let index = 0; index < listed.length; index += SHOW_CHUNK_SIZE) {
     const chunk = listed.slice(index, index + SHOW_CHUNK_SIZE);
@@ -96,6 +97,10 @@ export async function discoverSystemd(
       const result = await requireSuccess(ctx, showCommand(chunk), "systemctl show");
       detailed = detailed.concat(parseSystemctlShow(result.stdout));
     } catch (error) {
+      if (ctx.signal.aborted) {
+        throw error;
+      }
+      complete = false;
       warnings.push(`systemd show failed: ${errorText(error)}`);
     }
   }
@@ -103,5 +108,6 @@ export async function discoverSystemd(
   return {
     units: mergeDetails(listed, detailed).filter(shouldIncludeSystemdUnit),
     warnings,
+    complete,
   };
 }

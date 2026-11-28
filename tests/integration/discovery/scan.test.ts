@@ -29,6 +29,7 @@ interface FakeOptions {
   rules?: FakeRule[];
   fail?: RegExp[];
   files?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 function matches(matcher: CommandMatcher, command: string): boolean {
@@ -100,7 +101,7 @@ function fakeCtx(options: FakeOptions = {}): FakeCtx {
     arch: "amd64",
     log,
     timeoutMs: 120_000,
-    signal: new AbortController().signal,
+    signal: options.signal ?? new AbortController().signal,
     logs,
   };
 }
@@ -197,6 +198,153 @@ describe("scanServer", () => {
 
     expect(result.warnings.join(" ")).toMatch(/compose/i);
     expect(result.candidates).toEqual([]);
+  });
+
+  it("warns on a failed find and keeps partial repositories", async () => {
+    const ctx = fakeCtx({
+      rules: rulesFor([
+        {
+          match: /docker compose ls --all --format json/,
+          result: { stdout: "[]", stderr: "", code: 0 },
+        },
+        {
+          match: /docker ps -a --format/,
+          result: { stdout: "", stderr: "", code: 0 },
+        },
+        {
+          match: /systemctl list-units/,
+          result: { stdout: "", stderr: "", code: 0 },
+        },
+        {
+          match: /find .*\.git/,
+          result: {
+            stdout: "/srv/api/.git\n",
+            stderr: "find: '/srv/missing': No such file or directory\n",
+            code: 1,
+          },
+        },
+        ...gitRules("/srv/api"),
+      ]),
+      files: { "/etc/os-release": fixture("os-release.txt") },
+    });
+
+    const result = await scanServer(ctx, { scanRoots: ["/srv", "/srv/missing"], scanMaxDepth: 4 });
+
+    expect(result.warnings.join(" ")).toMatch(/git find failed/i);
+    expect(result.warnings.join(" ")).toContain("No such file or directory");
+    expect(
+      result.candidates.map((candidate) => `${candidate.type}:${candidate.identifier}`),
+    ).toContain("git:/srv/api");
+    expect(result.steps?.git).toBe(false);
+  });
+
+  it("warns when repository metadata commands fail repeatedly", async () => {
+    const ctx = fakeCtx({
+      rules: rulesFor([
+        {
+          match: /docker compose ls --all --format json/,
+          result: { stdout: "[]", stderr: "", code: 0 },
+        },
+        {
+          match: /docker ps -a --format/,
+          result: { stdout: "", stderr: "", code: 0 },
+        },
+        {
+          match: /systemctl list-units/,
+          result: { stdout: "", stderr: "", code: 0 },
+        },
+        {
+          match: /find .*\.git/,
+          result: { stdout: "/srv/api/.git\n", stderr: "", code: 0 },
+        },
+      ]),
+      fail: [/git -C '\/srv\/api' rev-parse/],
+      files: { "/etc/os-release": fixture("os-release.txt") },
+    });
+
+    const result = await scanServer(ctx, { scanRoots: ["/srv"], scanMaxDepth: 4 });
+
+    expect(result.warnings.join(" ")).toMatch(/metadata read failed/i);
+    expect(
+      result.candidates.map((candidate) => `${candidate.type}:${candidate.identifier}`),
+    ).toContain("git:/srv/api");
+    expect(result.steps?.git).toBe(true);
+  });
+
+  it("rejects an aborted scan instead of returning partial results", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const ctx = fakeCtx({
+      signal: controller.signal,
+      rules: summaryRules(),
+      fail: [/docker compose ls/],
+      files: { "/etc/os-release": fixture("os-release.txt") },
+    });
+
+    await expect(scanServer(ctx, { scanRoots: ["/srv"], scanMaxDepth: 4 })).rejects.toMatchObject({
+      code: "COMMAND_FAILED",
+    });
+  });
+
+  it("rejects when the signal aborts during the compose fallback", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const ctx = fakeCtx({
+      signal: controller.signal,
+      rules: rulesFor([
+        {
+          match: /docker compose ls --all --format json/,
+          result: {
+            stdout: JSON.stringify([
+              { Name: "demo", Status: "running(2)", ConfigFiles: "/srv/demo/compose.yml" },
+            ]),
+            stderr: "",
+            code: 0,
+          },
+        },
+        {
+          match: /docker compose .* config --format json/,
+          result: { stdout: "", stderr: "unsupported", code: 1 },
+        },
+      ]),
+      files: { "/etc/os-release": fixture("os-release.txt") },
+    });
+
+    await expect(scanServer(ctx, { scanRoots: ["/srv"], scanMaxDepth: 4 })).rejects.toMatchObject({
+      code: "COMMAND_FAILED",
+    });
+  });
+
+  it("rejects when the signal aborts during git metadata reads", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const ctx = fakeCtx({
+      signal: controller.signal,
+      rules: rulesFor([
+        {
+          match: /docker compose ls --all --format json/,
+          result: { stdout: "[]", stderr: "", code: 0 },
+        },
+        {
+          match: /docker ps -a --format/,
+          result: { stdout: "", stderr: "", code: 0 },
+        },
+        {
+          match: /systemctl list-units/,
+          result: { stdout: "", stderr: "", code: 0 },
+        },
+        {
+          match: /find .*\.git/,
+          result: { stdout: "/srv/api/.git\n", stderr: "", code: 0 },
+        },
+      ]),
+      fail: [/git -C '\/srv\/api' rev-parse/],
+      files: { "/etc/os-release": fixture("os-release.txt") },
+    });
+
+    await expect(scanServer(ctx, { scanRoots: ["/srv"], scanMaxDepth: 4 })).rejects.toMatchObject({
+      code: "COMMAND_FAILED",
+    });
   });
 
   it("discovers compose, git, standalone containers and attaches systemd to git", async () => {
@@ -479,6 +627,55 @@ describe("persistScanResult", () => {
 
     const second = persistScanResult(db, server.id, resultFor(), 6000);
     expect(second).toEqual({ created: 0, updated: 1, missing: 0 });
+  });
+
+  it("does not mark services of a failed discovery type as missing", async () => {
+    const db = createTestDb();
+    const server = createServer(db, {
+      name: "demo",
+      host: "192.0.2.11",
+      username: "root",
+      keyFile: "id_ed25519",
+    });
+
+    upsertDiscoveredService(
+      db,
+      server.id,
+      {
+        type: "compose",
+        name: "old",
+        identifier: "old",
+        path: "/srv/old",
+        config: {
+          projectName: "old",
+          configFiles: ["/srv/old/compose.yml"],
+          workdir: "/srv/old",
+          buildServices: [],
+        },
+      },
+      1000,
+    );
+
+    const ctx = fakeCtx({
+      rules: rulesFor([
+        { match: /docker ps -a --format/, result: { stdout: "", stderr: "", code: 0 } },
+        { match: /systemctl list-units/, result: { stdout: "", stderr: "", code: 0 } },
+        { match: /find .*\.git/, result: { stdout: "", stderr: "", code: 0 } },
+      ]),
+      fail: [/docker compose ls/],
+      files: { "/etc/os-release": fixture("os-release.txt") },
+    });
+
+    const result = await scanServer(ctx, { scanRoots: ["/srv"], scanMaxDepth: 4 });
+    expect(result.steps?.compose).toBe(false);
+
+    const persisted = persistScanResult(db, server.id, result, 5000);
+
+    expect(persisted).toEqual({ created: 0, updated: 0, missing: 0 });
+    const services = listServicesByServer(db, server.id);
+    expect(services.map((service) => `${service.identifier}:${service.state}`)).toEqual([
+      "old:discovered",
+    ]);
   });
 
   it("rejects a missing server", () => {

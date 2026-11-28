@@ -5,6 +5,7 @@ import {
   type ServiceKey,
 } from "@/lib/db/repositories/services";
 import { updateServerDiscovery, updateServerStatus } from "@/lib/db/repositories/servers";
+import type { ServiceType } from "@/lib/domain/types";
 import { UpdaterError } from "@/lib/errors";
 
 import type { ScanResult } from "./types";
@@ -13,6 +14,24 @@ export interface PersistScanResult {
   created: number;
   updated: number;
   missing: number;
+}
+
+/**
+ * Types whose discovery step completed successfully. `undefined` means the
+ * result predates structured steps, so every type is eligible for `missing`.
+ */
+function scannedTypes(result: ScanResult): ServiceType[] | undefined {
+  const steps = result.steps;
+  if (steps === undefined) {
+    return undefined;
+  }
+
+  const types: ServiceType[] = [];
+  if (steps.compose) types.push("compose");
+  if (steps.git) types.push("git");
+  if (steps.systemd) types.push("systemd");
+  if (steps.containers) types.push("container");
+  return types;
 }
 
 /**
@@ -58,7 +77,7 @@ export function persistScanResult(
     seen.push({ type: candidate.type, identifier: candidate.identifier });
   }
 
-  const missing = markMissingServices(db, serverId, seen, now);
+  const missing = markMissingServices(db, serverId, seen, now, scannedTypes(result));
 
   return { created, updated, missing };
 }

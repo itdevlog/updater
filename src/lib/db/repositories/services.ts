@@ -158,18 +158,22 @@ export function upsertDiscoveredService(
 
 /**
  * Marks services that were not seen by the latest scan as `missing`. Ignored
- * services stay ignored; already-missing services are left untouched.
+ * services stay ignored; already-missing services are left untouched. When
+ * `types` is supplied, only services of those types are considered, which lets
+ * persistence skip types whose discovery step failed.
  */
 export function markMissingServices(
   db: Database,
   serverId: string,
   seen: Iterable<ServiceKey>,
   now: number,
+  types?: readonly ServiceType[],
 ): number {
   const seenKeys = new Set<string>();
   for (const item of seen) {
     seenKeys.add(serviceKey(item.type, item.identifier));
   }
+  const scannedTypes = types === undefined ? null : new Set<string>(types);
 
   return db.transaction((tx) => {
     const rows = tx.select().from(services).where(eq(services.serverId, serverId)).all();
@@ -177,6 +181,9 @@ export function markMissingServices(
 
     for (const row of rows) {
       if (!MISSING_CANDIDATE_STATES.includes(row.state as ServiceState)) {
+        continue;
+      }
+      if (scannedTypes !== null && !scannedTypes.has(row.type)) {
         continue;
       }
       if (seenKeys.has(serviceKey(row.type, row.identifier))) {

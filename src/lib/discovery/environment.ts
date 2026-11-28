@@ -19,6 +19,12 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function rethrowIfAborted(ctx: ExecContext, error: unknown): void {
+  if (ctx.signal.aborted) {
+    throw error;
+  }
+}
+
 async function availableCommand(ctx: ExecContext, name: string): Promise<boolean> {
   const result = await runDiscoveryCommand(ctx, `command -v ${name}`);
   return result.code === 0 && result.stdout.trim() !== "";
@@ -55,6 +61,7 @@ async function readOsRelease(ctx: ExecContext, warnings: string[]): Promise<OsRe
     const text = await ctx.executor.readFile("/etc/os-release");
     return parseOsRelease(text);
   } catch (error) {
+    rethrowIfAborted(ctx, error);
     warnings.push(`environment: failed to read /etc/os-release: ${errorText(error)}`);
     return null;
   }
@@ -73,6 +80,7 @@ export async function scanEnvironment(ctx: ExecContext): Promise<EnvironmentScan
   try {
     dockerAvailable = await availableCommand(ctx, "docker");
   } catch (error) {
+    rethrowIfAborted(ctx, error);
     warnings.push(`environment: docker probe failed: ${errorText(error)}`);
   }
   if (!dockerAvailable) {
@@ -89,6 +97,7 @@ export async function scanEnvironment(ctx: ExecContext): Promise<EnvironmentScan
         warnings.push("docker version check failed");
       }
     } catch (error) {
+      rethrowIfAborted(ctx, error);
       warnings.push(`docker version check failed: ${errorText(error)}`);
     }
   }
@@ -105,6 +114,7 @@ export async function scanEnvironment(ctx: ExecContext): Promise<EnvironmentScan
         warnings.push("docker compose is not available");
       }
     } catch (error) {
+      rethrowIfAborted(ctx, error);
       warnings.push(`docker compose version check failed: ${errorText(error)}`);
     }
   }
@@ -113,6 +123,7 @@ export async function scanEnvironment(ctx: ExecContext): Promise<EnvironmentScan
   try {
     systemdAvailable = await availableCommand(ctx, "systemctl");
   } catch (error) {
+    rethrowIfAborted(ctx, error);
     warnings.push(`environment: systemctl probe failed: ${errorText(error)}`);
   }
   if (!systemdAvailable) {
@@ -123,6 +134,7 @@ export async function scanEnvironment(ctx: ExecContext): Promise<EnvironmentScan
   try {
     aptAvailable = await availableCommand(ctx, "apt-get");
   } catch (error) {
+    rethrowIfAborted(ctx, error);
     warnings.push(`environment: apt-get probe failed: ${errorText(error)}`);
   }
   if (!aptAvailable) {

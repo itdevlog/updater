@@ -25,6 +25,8 @@ export interface DiscoveredComposeProject {
 export interface ComposeDiscovery {
   projects: DiscoveredComposeProject[];
   warnings: string[];
+  /** False when a project had to be skipped, so missing marking is unsafe. */
+  complete: boolean;
 }
 
 function errorText(error: unknown): string {
@@ -86,13 +88,19 @@ async function readProjectConfig(
     if (result.code === 0 && result.stdout.trim() !== "") {
       return { config: parseComposeConfig(result.stdout), warning: null };
     }
-  } catch {
+  } catch (error) {
+    if (ctx.signal.aborted) {
+      throw error;
+    }
     // Fall through to the SFTP/YAML fallback below.
   }
 
   try {
     return { config: await readComposeFiles(probe, configFiles), warning: null };
   } catch (error) {
+    if (ctx.signal.aborted) {
+      throw error;
+    }
     return {
       config: { name: null, services: [] },
       warning: `compose files could not be read: ${errorText(error)}`,
@@ -119,9 +127,11 @@ export async function discoverCompose(
   const discovered: DiscoveredComposeProject[] = [];
   const warnings: string[] = [];
   const seenWorkdirs = new Set<string>();
+  let complete = true;
 
   for (const project of projects) {
     if (project.configFiles.length === 0) {
+      complete = false;
       warnings.push(`compose project "${project.name}" reported no config files`);
       continue;
     }
@@ -136,6 +146,7 @@ export async function discoverCompose(
       }
       workdir = assertSafeAbsolutePath(path.posix.dirname(first), "compose workdir");
     } catch (error) {
+      complete = false;
       warnings.push(`compose project "${project.name}": ${errorText(error)}`);
       continue;
     }
@@ -159,5 +170,5 @@ export async function discoverCompose(
     });
   }
 
-  return { projects: discovered, warnings };
+  return { projects: discovered, warnings, complete };
 }

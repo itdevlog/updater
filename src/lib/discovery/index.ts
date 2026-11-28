@@ -14,6 +14,7 @@ import type {
   GitRepoInfo,
   RestartTarget,
   ScanResult,
+  ScanSteps,
   SystemdUnitInfo,
 } from "./types";
 
@@ -43,6 +44,12 @@ function errorText(error: unknown): string {
 
 function stepWarning(step: string, error: unknown): string {
   return `${step} discovery failed: ${errorText(error)}`;
+}
+
+function rethrowIfAborted(ctx: ExecContext, error: unknown): void {
+  if (ctx.signal.aborted) {
+    throw error;
+  }
 }
 
 function isPathInside(candidate: string, parent: string): boolean {
@@ -97,6 +104,7 @@ async function inferGitCandidates(
       const config = await inferGitConfig(probe, repo, target);
       results.push({ repo, config });
     } catch (error) {
+      rethrowIfAborted(ctx, error);
       warnings.push(`git ${repo.path}: strategy inference failed: ${errorText(error)}`);
       results.push({ repo });
     }
@@ -113,12 +121,19 @@ async function inferGitCandidates(
  */
 export async function scanServer(ctx: ExecContext, options: ScanOptions): Promise<ScanResult> {
   const warnings: string[] = [];
+  const steps: ScanSteps = {
+    compose: false,
+    containers: false,
+    systemd: false,
+    git: false,
+  };
 
   let environmentScan: EnvironmentScan;
   try {
     environmentScan = await scanEnvironment(ctx);
     warnings.push(...environmentScan.warnings);
   } catch (error) {
+    rethrowIfAborted(ctx, error);
     warnings.push(stepWarning("environment", error));
     environmentScan = {
       environment: {
@@ -142,7 +157,9 @@ export async function scanServer(ctx: ExecContext, options: ScanOptions): Promis
       const discovery = await discoverCompose(ctx, probe);
       compose = discovery.projects;
       warnings.push(...discovery.warnings);
+      steps.compose = discovery.complete;
     } catch (error) {
+      rethrowIfAborted(ctx, error);
       warnings.push(stepWarning("compose", error));
     }
   }
@@ -151,7 +168,9 @@ export async function scanServer(ctx: ExecContext, options: ScanOptions): Promis
   if (environmentScan.dockerAvailable) {
     try {
       containers = await discoverContainers(ctx);
+      steps.containers = true;
     } catch (error) {
+      rethrowIfAborted(ctx, error);
       warnings.push(stepWarning("container", error));
     }
   }
@@ -162,7 +181,9 @@ export async function scanServer(ctx: ExecContext, options: ScanOptions): Promis
       const discovery = await discoverSystemd(ctx);
       systemd = discovery.units;
       warnings.push(...discovery.warnings);
+      steps.systemd = discovery.complete;
     } catch (error) {
+      rethrowIfAborted(ctx, error);
       warnings.push(stepWarning("systemd", error));
     }
   }
@@ -172,7 +193,9 @@ export async function scanServer(ctx: ExecContext, options: ScanOptions): Promis
     const discovery = await discoverGitRepositories(ctx, options);
     git = discovery.repos;
     warnings.push(...discovery.warnings);
+    steps.git = discovery.complete;
   } catch (error) {
+    rethrowIfAborted(ctx, error);
     warnings.push(stepWarning("git", error));
   }
 
@@ -183,5 +206,6 @@ export async function scanServer(ctx: ExecContext, options: ScanOptions): Promis
     candidates,
     warnings,
     environment: environmentScan.environment,
+    steps,
   };
 }

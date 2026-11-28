@@ -137,9 +137,23 @@ export interface ScanEnvironment {
   aptAvailable: boolean;
 }
 
+/** Whether each discovery step completed successfully during a scan. */
+export interface ScanSteps {
+  compose: boolean;
+  containers: boolean;
+  systemd: boolean;
+  git: boolean;
+}
+
 /** Result of scanning one server. Filled in by the discovery orchestration. */
 export interface ScanResult {
   candidates: ServiceCandidate[];
   warnings: string[];
   environment: ScanEnvironment;
+  /**
+   * Structured step status. Steps that failed or were not attempted are
+   * `false`, so persistence can avoid marking their services as missing.
+   * Optional for callers that construct a result without running a scan.
+   */
+  steps?: ScanSteps;
 }
