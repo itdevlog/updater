@@ -65,10 +65,10 @@ function createRequest(
   });
 }
 
-function createTestServer() {
+function createTestServer(index = 0) {
   return createServer(db(), {
-    name: "job-actions",
-    host: "192.0.2.20",
+    name: `job-actions-${index}`,
+    host: `192.0.2.${20 + index}`,
     username: "root",
     keyFile: "id_ed25519",
     hostKeyFingerprint: "SHA256:abc",
@@ -228,9 +228,8 @@ describe("POST /api/jobs/[id]/retry", () => {
   });
 
   it("retries interrupted and cancelled jobs", async () => {
-    const server = createTestServer();
-
-    for (const status of ["interrupted", "cancelled"] as const) {
+    for (const [index, status] of (["interrupted", "cancelled"] as const).entries()) {
+      const server = createTestServer(index);
       const original = createJob(db(), { kind: "scan", serverId: server.id });
       finishJob(db(), original.id, { status, finishedAt: 2_000 });
 
@@ -240,6 +239,38 @@ describe("POST /api/jobs/[id]/retry", () => {
       );
       expect(response.status).toBe(202);
     }
+  });
+
+  it("rejects a retry while the same kind/server/service is active", async () => {
+    const server = createTestServer();
+    const service = upsertDiscoveredService(
+      db(),
+      server.id,
+      {
+        type: "systemd",
+        name: "demo.service",
+        identifier: "demo.service",
+        path: null,
+        config: { unit: "demo.service", repoPath: null, updateCommand: null },
+      },
+      1_000,
+    ).service;
+    const original = createJob(db(), {
+      kind: "check",
+      serverId: server.id,
+      serviceId: service.id,
+    });
+    finishJob(db(), original.id, { status: "failed", finishedAt: 2_000 });
+    createJob(db(), { kind: "check", serverId: server.id, serviceId: service.id });
+
+    const response = await RETRY_JOB(
+      createRequest(`/api/jobs/${original.id}/retry`),
+      context(original.id),
+    );
+
+    expect(response.status).toBe(409);
+    expect(await readErrorCode(response)).toBe("VALIDATION_ERROR");
+    expect(getJob(db(), original.id)?.status).toBe("failed");
   });
 
   it("rejects active and succeeded jobs", async () => {

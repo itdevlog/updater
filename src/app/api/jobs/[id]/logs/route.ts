@@ -27,6 +27,11 @@ function isActiveStatus(status: string): boolean {
   return status === "queued" || status === "running";
 }
 
+/** Lets heartbeats and live events run while a large backlog is replayed. */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 /**
  * Streams one job's persisted and live log chunks. The live subscription is
  * installed before the backlog is replayed; live chunks that arrive during the
@@ -53,7 +58,7 @@ export async function GET(request: Request, context: JobLogsRouteContext): Promi
     let cleanup = () => {};
 
     const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
+      async start(controller) {
         let closed = false;
         let heartbeat: ReturnType<typeof setInterval> | undefined;
         let unsubscribe = () => {};
@@ -124,8 +129,17 @@ export async function GET(request: Request, context: JobLogsRouteContext): Promi
         });
         request.signal.addEventListener("abort", close);
 
+        // Start the heartbeat before the replay so a 10 MB backlog cannot leave
+        // an idle connection without keep-alive traffic.
+        heartbeat = setInterval(() => send(SSE_HEARTBEAT), SSE_HEARTBEAT_MS);
+        heartbeat.unref?.();
+
         try {
           for (;;) {
+            if (closed) {
+              return;
+            }
+
             const rows = listJobLogsAfter(db, id, lastSeq, BACKLOG_PAGE_SIZE);
             if (rows.length === 0) {
               break;
@@ -142,11 +156,17 @@ export async function GET(request: Request, context: JobLogsRouteContext): Promi
             if (rows.length < BACKLOG_PAGE_SIZE) {
               break;
             }
+
+            await yieldToEventLoop();
           }
         } catch {
           // The stream is already open; closing makes EventSource reconnect and
           // replay from the last id it received.
           close();
+          return;
+        }
+
+        if (closed) {
           return;
         }
 
@@ -156,14 +176,17 @@ export async function GET(request: Request, context: JobLogsRouteContext): Promi
         }
         buffered.length = 0;
 
-        const current = getJob(db, id);
-        if (endPending || current === undefined || !isActiveStatus(current.status)) {
-          finish();
+        let current: ReturnType<typeof getJob>;
+        try {
+          current = getJob(db, id);
+        } catch {
+          close();
           return;
         }
 
-        heartbeat = setInterval(() => send(SSE_HEARTBEAT), SSE_HEARTBEAT_MS);
-        heartbeat.unref?.();
+        if (endPending || current === undefined || !isActiveStatus(current.status)) {
+          finish();
+        }
       },
       cancel() {
         cleanup();

@@ -3,7 +3,7 @@ import type { NextResponse } from "next/server";
 import { jsonError, jsonOk, toErrorResponse } from "@/lib/api/response";
 import { assertSameOrigin } from "@/lib/auth/origin";
 import { getDb } from "@/lib/db";
-import { createJob, getJob } from "@/lib/db/repositories/jobs";
+import { createJob, getJob, listJobs } from "@/lib/db/repositories/jobs";
 import { isJobKind, type JobResultStatus } from "@/lib/domain/job";
 import { UpdaterError } from "@/lib/errors";
 
@@ -44,6 +44,25 @@ export async function POST(request: Request, context: JobRetryRouteContext): Pro
     }
     if (!isJobKind(job.kind)) {
       throw new UpdaterError("INTERNAL", `Job has unknown kind "${job.kind}"`);
+    }
+
+    // A retry is not a bypass for the duplicate guard used by the scan/check
+    // APIs: refuse to queue a second active job for the same server, kind and
+    // service (including the server-wide `serviceId = null` scope).
+    const active = listJobs(
+      db,
+      { kind: job.kind, serverId: job.serverId },
+      { limit: 500 },
+    ).rows.find(
+      (row) =>
+        (row.status === "queued" || row.status === "running") && row.serviceId === job.serviceId,
+    );
+    if (active !== undefined) {
+      return jsonError(
+        "VALIDATION_ERROR",
+        "An active job already exists for this server, kind, and service",
+        409,
+      );
     }
 
     const retried = createJob(db, {

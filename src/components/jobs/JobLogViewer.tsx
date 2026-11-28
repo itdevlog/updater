@@ -1,6 +1,7 @@
 "use client";
 
 import { ArrowDownToLine } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -9,6 +10,9 @@ import { renderAnsiToHtml } from "@/lib/jobs/ansi";
 import { useI18n } from "@/lib/i18n/client";
 
 type ConnectionState = "connecting" | "open" | "reconnecting" | "closed";
+
+/** Give up after this many consecutive failed reconnects (e.g. 404/401). */
+const MAX_CONSECUTIVE_ERRORS = 5;
 
 export interface JobLogViewerProps {
   jobId: string;
@@ -51,6 +55,7 @@ function parseLogPayload(data: string): LogPayload | null {
  */
 export function JobLogViewer({ jobId, status, logBytes, maxLogSeq }: JobLogViewerProps) {
   const { t } = useI18n();
+  const router = useRouter();
   const terminal = status !== "queued" && status !== "running";
   const logsExpired = maxLogSeq === 0 && logBytes > 0;
   const canStream = !logsExpired && (!terminal || maxLogSeq > 0);
@@ -62,6 +67,8 @@ export function JobLogViewer({ jobId, status, logBytes, maxLogSeq }: JobLogViewe
   const [ended, setEnded] = useState(!canStream);
   const [autoscroll, setAutoscroll] = useState(true);
   const lastSeq = useRef(0);
+  const errorCount = useRef(0);
+  const refreshedJob = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -70,10 +77,12 @@ export function JobLogViewer({ jobId, status, logBytes, maxLogSeq }: JobLogViewe
     }
 
     lastSeq.current = 0;
+    errorCount.current = 0;
 
     const source = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/logs`);
 
     source.onopen = () => {
+      errorCount.current = 0;
       setConnection("open");
     };
 
@@ -90,6 +99,14 @@ export function JobLogViewer({ jobId, status, logBytes, maxLogSeq }: JobLogViewe
       setEnded(true);
       setConnection("closed");
       source.close();
+
+      // The log is now final: refresh the server-rendered status, duration,
+      // error and action buttons exactly once per job. The log stays mounted
+      // because this component's keys/props do not change.
+      if (refreshedJob.current !== jobId) {
+        refreshedJob.current = jobId;
+        router.refresh();
+      }
     };
 
     source.addEventListener("log", handleLog);
@@ -97,9 +114,17 @@ export function JobLogViewer({ jobId, status, logBytes, maxLogSeq }: JobLogViewe
     source.onerror = () => {
       if (source.readyState === EventSource.CLOSED) {
         setConnection("closed");
-      } else {
-        setConnection("reconnecting");
+        return;
       }
+
+      errorCount.current += 1;
+      if (errorCount.current >= MAX_CONSECUTIVE_ERRORS) {
+        source.close();
+        setConnection("closed");
+        return;
+      }
+
+      setConnection("reconnecting");
     };
 
     return () => {
@@ -107,7 +132,7 @@ export function JobLogViewer({ jobId, status, logBytes, maxLogSeq }: JobLogViewe
       source.removeEventListener("end", handleEnd);
       source.close();
     };
-  }, [canStream, jobId]);
+  }, [canStream, jobId, router]);
 
   useEffect(() => {
     if (!autoscroll) {
@@ -122,7 +147,13 @@ export function JobLogViewer({ jobId, status, logBytes, maxLogSeq }: JobLogViewe
   const text = useMemo(() => chunks.join(""), [chunks]);
   const html = useMemo(() => renderAnsiToHtml(text), [text]);
 
-  const connectionLabel = ended ? t("jobs.log.finished") : t(`jobs.log.${connection}`);
+  const connectionLabel = logsExpired
+    ? t("jobs.log.expired")
+    : ended
+      ? t("jobs.log.finished")
+      : connection === "open"
+        ? t("jobs.log.live")
+        : t(`jobs.log.${connection}`);
 
   const dotClass =
     connection === "open"

@@ -118,6 +118,7 @@ describe("GET /api/jobs/[id]/logs", () => {
 
     expect(text).toContain("two");
     expect(text).not.toContain("one");
+    expect(text).toContain("id: 2");
     expect(text).toContain("event: end");
   });
 
@@ -134,6 +135,38 @@ describe("GET /api/jobs/[id]/logs", () => {
     expect(text).toContain("three");
     expect(text).not.toContain("one");
     expect(text).not.toContain("two");
+  });
+
+  it("delivers a live entry published during backlog replay exactly once", async () => {
+    const job = createTestJob();
+    const bus = (state.runtime as { bus: JobLogBus }).bus;
+
+    // One full page forces the route to yield between backlog pages, giving
+    // this test a deterministic window to publish a live entry mid-replay.
+    for (let seq = 1; seq <= 1_000; seq += 1) {
+      await appendJobLog(db(), job.id, {
+        stream: "stdout",
+        chunk: `line ${seq}\n`,
+        createdAt: seq,
+      });
+    }
+    finishJob(db(), job.id, { status: "succeeded", finishedAt: 2_000 });
+
+    const response = await STREAM_LOGS(streamRequest(job.id), context(job.id));
+    bus.publish({
+      jobId: job.id,
+      seq: 1_001,
+      stream: "stdout",
+      chunk: "during-replay\n",
+      createdAt: 2_001,
+    });
+
+    const text = await streamHandle(response).readAll();
+
+    expect(text.split("during-replay")).toHaveLength(2);
+    expect(text).toContain("id: 1001");
+    expect(text).toContain("id: 1000");
+    expect(bus.subscriberCount(job.id)).toBe(0);
   });
 
   it("streams live entries, emits end, and unsubscribes", async () => {
@@ -160,18 +193,42 @@ describe("GET /api/jobs/[id]/logs", () => {
     expect(bus.subscriberCount(job.id)).toBe(0);
   });
 
-  it("sends a heartbeat comment while a job is still running", async () => {
+  it("sends a heartbeat and cleans up timers/subscribers on cancel", async () => {
     vi.useFakeTimers();
     const job = createTestJob();
+    const bus = (state.runtime as { bus: JobLogBus }).bus;
 
     const response = await STREAM_LOGS(streamRequest(job.id), context(job.id));
     const stream = streamHandle(response);
+
+    expect(bus.subscriberCount(job.id)).toBe(1);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
 
     await vi.advanceTimersByTimeAsync(SSE_HEARTBEAT_MS);
     const text = await stream.readText();
 
     expect(text).toContain(": ping");
+
     await stream.reader.cancel();
+    expect(bus.subscriberCount(job.id)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cleans up timers/subscribers after an end event", async () => {
+    vi.useFakeTimers();
+    const job = createTestJob();
+    const bus = (state.runtime as { bus: JobLogBus }).bus;
+
+    const response = await STREAM_LOGS(streamRequest(job.id), context(job.id));
+    const stream = streamHandle(response);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    bus.publishEnd(job.id);
+    const text = await stream.readAll();
+
+    expect(text).toContain("event: end");
+    expect(bus.subscriberCount(job.id)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("returns 404 for an unknown job", async () => {

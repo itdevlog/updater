@@ -3,7 +3,7 @@
 import { X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useTransition } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -23,7 +23,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type { JobKind, JobStatus } from "@/lib/domain/job";
-import { formatDuration } from "@/lib/jobs/format";
+import { formatDuration, jobDuration } from "@/lib/jobs/format";
 import type { JobBatchProgress, JobListFilter, JobViewRow } from "@/lib/views/jobs";
 import { useI18n } from "@/lib/i18n/client";
 
@@ -81,6 +81,18 @@ export function JobTable({
   const { locale, t } = useI18n();
   const router = useRouter();
   const [pending, startTransition] = useTransition();
+  const [now, setNow] = useState<number | null>(null);
+
+  useEffect(() => {
+    // Deliberately updated from timers, not during render: the server-rendered
+    // elapsed time and the hydrated one then never disagree.
+    const initial = setTimeout(() => setNow(Date.now()), 0);
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(timer);
+    };
+  }, []);
 
   const dateFormatter = useMemo(
     () =>
@@ -255,10 +267,13 @@ export function JobTable({
               </TableRow>
             ) : (
               rows.map((row) => {
-                const duration =
-                  row.startedAt !== null && row.finishedAt !== null
-                    ? formatDuration(row.finishedAt - row.startedAt, t)
-                    : "—";
+                const durationMs =
+                  row.finishedAt !== null
+                    ? jobDuration(row.startedAt, row.finishedAt, row.finishedAt)
+                    : now === null
+                      ? null
+                      : jobDuration(row.startedAt, null, now);
+                const duration = durationMs === null ? "—" : formatDuration(durationMs, t);
 
                 return (
                   <TableRow key={row.id}>
