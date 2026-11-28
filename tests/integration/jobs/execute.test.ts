@@ -179,6 +179,35 @@ describe("executeJob scan", () => {
     expect(text).toContain("git depth limited");
   });
 
+  it("re-evaluates live settings for the scan roots of each job", async () => {
+    const db = createTestDb();
+    const server = createTestServer(db);
+    const receivedOptions: Array<{ scanRoots: string[]; scanMaxDepth: number }> = [];
+    let current = { ...DEFAULT_SETTINGS, scanRoots: ["/opt/first"], scanMaxDepth: 2 };
+
+    const deps: JobDeps = {
+      ...makeDeps(db, {
+        scanServer: async (_ctx, options) => {
+          receivedOptions.push(options);
+          return emptyScan();
+        },
+      }),
+      settings: () => current,
+    };
+
+    const first = createJob(db, { kind: "scan", serverId: server.id });
+    await executeJob(deps, first, createLog(db, first.id));
+
+    current = { ...current, scanRoots: ["/srv/second"], scanMaxDepth: 3 };
+    const second = createJob(db, { kind: "scan", serverId: server.id });
+    await executeJob(deps, second, createLog(db, second.id));
+
+    expect(receivedOptions).toEqual([
+      { scanRoots: ["/opt/first"], scanMaxDepth: 2 },
+      { scanRoots: ["/srv/second"], scanMaxDepth: 3 },
+    ]);
+  });
+
   it("fails the job and marks the server offline when the connection fails", async () => {
     const db = createTestDb();
     const server = createTestServer(db);

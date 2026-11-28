@@ -15,12 +15,14 @@ function numberFormatter(locale: Locale): Intl.NumberFormat {
 }
 
 /**
- * Formats a timestamp for display in server-side rendered pages. UTC is used so
- * the server and the hydrated client always produce identical text.
+ * Formats a timestamp for display in server-side rendered pages. UTC is the
+ * default so the server and the hydrated client always produce identical text;
+ * callers that show settings-aware times pass the stored IANA timezone.
  */
 export function formatDateTime(
   value: number | Date | null | undefined,
   locale: Locale = DEFAULT_LOCALE,
+  timeZone = "UTC",
 ): string {
   if (value === null || value === undefined) {
     return PLACEHOLDER;
@@ -34,7 +36,7 @@ export function formatDateTime(
   return new Intl.DateTimeFormat(locale === "ru" ? "ru-RU" : "en-US", {
     dateStyle: "medium",
     timeStyle: "short",
-    timeZone: "UTC",
+    timeZone,
   }).format(timestamp);
 }
 

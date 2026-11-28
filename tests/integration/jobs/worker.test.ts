@@ -58,11 +58,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function abortableRun(
-  _job: unknown,
-  _log: unknown,
-  signal: AbortSignal,
-): Promise<void> {
+function abortableRun(_job: unknown, _log: unknown, signal: AbortSignal): Promise<void> {
   return new Promise<void>((_resolve, reject) => {
     if (signal.aborted) {
       reject(signal.reason);
@@ -108,6 +104,64 @@ describe("JobWorker scheduling", () => {
     expect(started).toEqual([a.id, b.id]);
     await worker.waitForIdle();
     expect(getJob(db, b.id)?.status).toBe("succeeded");
+  });
+
+  it("re-evaluates the live settings provider when concurrency changes", async () => {
+    const db = createTestDb();
+    const first = createServerFor(db, 0);
+    const second = createServerFor(db, 1);
+    const a = createJob(db, { kind: "check", serverId: first.id });
+    const b = createJob(db, { kind: "check", serverId: second.id });
+
+    const gate = deferred();
+    const started: string[] = [];
+    let current = { globalConcurrency: 1 };
+    const worker = new JobWorker({
+      db,
+      deps: makeDeps(db),
+      settings: () => current,
+      run: async (job) => {
+        started.push(job.id);
+        await gate.promise;
+      },
+    });
+
+    expect(worker.tick()).toBe(1);
+    expect(started).toEqual([a.id]);
+
+    current = { globalConcurrency: 2 };
+    expect(worker.tick()).toBe(1);
+    expect(started).toEqual([a.id, b.id]);
+
+    gate.resolve();
+    await worker.waitForIdle();
+  });
+
+  it("uses the live log limit for each claimed job", async () => {
+    const db = createTestDb();
+    const first = createServerFor(db, 0);
+    const second = createServerFor(db, 1);
+    const a = createJob(db, { kind: "check", serverId: first.id });
+    const b = createJob(db, { kind: "check", serverId: second.id });
+
+    let current = { globalConcurrency: 1, logMaxBytes: 100 };
+    const worker = new JobWorker({
+      db,
+      deps: makeDeps(db),
+      settings: () => current,
+      run: async (_job, log) => {
+        log.stdout("x".repeat(500));
+      },
+    });
+
+    worker.tick();
+    await worker.waitForIdle();
+    expect(getJobLogText(db, a.id)).toContain("[log truncated]");
+
+    current = { globalConcurrency: 1, logMaxBytes: 5_000 };
+    worker.tick();
+    await worker.waitForIdle();
+    expect(getJobLogText(db, b.id)).not.toContain("[log truncated]");
   });
 
   it("never runs two jobs for the same server at once", async () => {

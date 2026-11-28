@@ -20,10 +20,11 @@ import type { JobViewRow } from "@/lib/views/overview";
 export interface RecentJobsProps {
   jobs: JobViewRow[];
   locale: Locale;
+  timeZone: string;
 }
 
 /** The newest jobs across all servers, linked to the shared jobs pages. */
-export function RecentJobs({ jobs, locale }: RecentJobsProps) {
+export function RecentJobs({ jobs, locale, timeZone }: RecentJobsProps) {
   return (
     <Card size="sm">
       <CardHeader>
@@ -71,7 +72,7 @@ export function RecentJobs({ jobs, locale }: RecentJobsProps) {
                       <JobStatusBadge status={job.status as JobStatus} />
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      {formatDateTime(job.createdAt, locale)}
+                      {formatDateTime(job.createdAt, locale, timeZone)}
                     </TableCell>
                   </TableRow>
                 ))

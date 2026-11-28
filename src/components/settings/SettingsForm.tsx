@@ -22,6 +22,7 @@ import type { Settings } from "@/lib/domain/settings";
 import { setLocaleAction } from "@/lib/i18n/actions";
 import { useI18n } from "@/lib/i18n/client";
 import type { Locale } from "@/lib/i18n/config";
+import { shouldSyncLocale } from "@/lib/i18n/locale-sync";
 import { settingsFormSchema } from "@/lib/validation/settings";
 
 const MEGABYTE = 1024 * 1024;
@@ -144,7 +145,6 @@ export function SettingsForm({ initialSettings }: SettingsFormProps) {
 
     setPending(true);
     try {
-      const localeBeforeSave = form.locale;
       const response = await fetch("/api/settings", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -156,9 +156,9 @@ export function SettingsForm({ initialSettings }: SettingsFormProps) {
       }
 
       const settings = (await response.json()) as Settings;
-      // The locale cookie wins over stored settings, so mirror an explicit
-      // language change into the cookie or the UI would keep the old language.
-      if (settings.locale !== localeBeforeSave) {
+      // The locale cookie wins over stored settings, so mirror a changed
+      // language into the cookie or the UI would keep the old language.
+      if (shouldSyncLocale(initialSettings.locale, settings.locale)) {
         await setLocaleAction(settings.locale);
       }
       setForm(formStateFor(settings));

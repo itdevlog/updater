@@ -60,4 +60,15 @@ describe("formatDateTime", () => {
     expect(formatDateTime(0, "en")).toContain("1970");
     expect(formatDateTime(0, "ru")).toContain("1970");
   });
+
+  it("uses the provided IANA timezone", () => {
+    const timestamp = Date.UTC(2024, 0, 1, 2, 0);
+
+    const utc = formatDateTime(timestamp, "en", "UTC");
+    const newYork = formatDateTime(timestamp, "en", "America/New_York");
+
+    expect(utc).toContain("Jan 1");
+    expect(newYork).toContain("Dec 31");
+    expect(newYork).not.toBe(utc);
+  });
 });

@@ -59,6 +59,8 @@ export type JobAptCheck = (ctx: ExecContext) => Promise<AptCheckResult>;
 
 export type JobAptApply = (ctx: ExecContext) => Promise<AptApplyResult>;
 
+export type JobSettingsSource = Settings | (() => Settings);
+
 /**
  * Everything `executeJob` touches is injectable so worker tests can run without
  * SSH. Real defaults are wired by `createJobDeps`.
@@ -70,7 +72,7 @@ export interface JobDeps {
   strategyFor: JobStrategyFor;
   checkApt?: JobAptCheck;
   applyApt?: JobAptApply;
-  settings?: Settings;
+  settings?: JobSettingsSource;
   now?: () => number;
 }
 
@@ -85,7 +87,7 @@ export interface CreateJobDepsOptions {
   strategyFor?: JobStrategyFor;
   checkApt?: JobAptCheck;
   applyApt?: JobAptApply;
-  settings?: Settings;
+  settings?: JobSettingsSource;
   now?: () => number;
   /** Directory holding SSH private keys; defaults to `KEYS_DIR` lazily. */
   keysDir?: string;
@@ -150,6 +152,9 @@ function requireServer(deps: JobDeps, job: JobRow): ServerRow {
 }
 
 function jobSettings(deps: JobDeps): Settings {
+  if (typeof deps.settings === "function") {
+    return deps.settings();
+  }
   return deps.settings ?? getSettings(deps.db);
 }
 

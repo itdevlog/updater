@@ -6,6 +6,7 @@ import { t, type Locale } from "@/lib/i18n/config";
 
 export interface StatsCardsProps {
   locale: Locale;
+  timeZone: string;
   online: number;
   offline: number;
   unknown: number;
@@ -17,6 +18,7 @@ export interface StatsCardsProps {
 /** Headline counters for the overview page, derived from the overview view. */
 export function StatsCards({
   locale,
+  timeZone,
   online,
   offline,
   unknown,
@@ -51,7 +53,9 @@ export function StatsCards({
       icon: Clock,
       title: t(locale, "overview.stats.lastCheck"),
       value:
-        lastCheck === null ? t(locale, "overview.stats.never") : formatDateTime(lastCheck, locale),
+        lastCheck === null
+          ? t(locale, "overview.stats.never")
+          : formatDateTime(lastCheck, locale, timeZone),
       hint: t(locale, "overview.stats.lastCheckHint"),
     },
   ];

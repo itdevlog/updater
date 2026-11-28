@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/table";
 import { buttonVariants } from "@/components/ui/button";
 import { getDb } from "@/lib/db";
+import { getSettings } from "@/lib/db/repositories/settings";
 import type { ServerRow } from "@/lib/db/schema";
 import { formatDateTime } from "@/lib/format";
 import { getLocale, t } from "@/lib/i18n/server";
@@ -42,6 +43,7 @@ function lastCheckOf(server: ServerRow): number | null {
 export default async function OverviewPage() {
   const db = getDb();
   const locale = await getLocale(db);
+  const settings = getSettings(db);
   const overview = await getOverviewData(db);
 
   return (
@@ -62,6 +64,7 @@ export default async function OverviewPage() {
         locale={locale}
         offline={overview.offline}
         online={overview.online}
+        timeZone={settings.timezone}
         unknown={overview.unknown}
         updates={overview.updates}
       />
@@ -124,7 +127,7 @@ export default async function OverviewPage() {
                         <TableCell className="text-muted-foreground">
                           {lastCheck === null
                             ? t(locale, "servers.never")
-                            : formatDateTime(lastCheck, locale)}
+                            : formatDateTime(lastCheck, locale, settings.timezone)}
                         </TableCell>
                         <TableCell>
                           <ServerQuickActions
@@ -146,7 +149,7 @@ export default async function OverviewPage() {
         </CardContent>
       </Card>
 
-      <RecentJobs jobs={overview.recentJobs} locale={locale} />
+      <RecentJobs jobs={overview.recentJobs} locale={locale} timeZone={settings.timezone} />
     </div>
   );
 }

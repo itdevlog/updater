@@ -50,13 +50,10 @@ async function boot(options: StartRuntimeOptions): Promise<AppRuntime> {
 
   const settings = options.settings ?? getSettings(db);
   const bus = options.bus ?? jobLogBus;
-  const deps = createJobDeps(db, settings, {
-    ...options.deps,
-    keysDir: env.keysDir,
-  });
 
-  // Re-read settings on every tick so edits apply without a restart. If the
-  // stored settings ever become unreadable, keep the boot snapshot running.
+  // Re-read settings on every tick/job/retention pass so edits apply without a
+  // restart. If the stored settings ever become unreadable, keep the boot
+  // snapshot running.
   const currentSettings = (): Settings => {
     try {
       return getSettings(db);
@@ -65,7 +62,13 @@ async function boot(options: StartRuntimeOptions): Promise<AppRuntime> {
     }
   };
 
-  const worker = new JobWorker({ db, deps, settings, bus });
+  const deps = createJobDeps(db, settings, {
+    ...options.deps,
+    keysDir: env.keysDir,
+    settings: options.deps?.settings ?? currentSettings,
+  });
+
+  const worker = new JobWorker({ db, deps, settings: currentSettings, bus });
   const scheduler = new JobScheduler({
     db,
     settings: currentSettings,

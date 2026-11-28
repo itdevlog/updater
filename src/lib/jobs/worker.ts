@@ -19,12 +19,18 @@ export interface JobWorkerSettings {
   logMaxBytes?: number;
 }
 
+/**
+ * A function is re-evaluated on every tick/job, so settings edited from the
+ * dashboard apply without restarting the worker.
+ */
+export type JobWorkerSettingsSource = JobWorkerSettings | (() => JobWorkerSettings);
+
 export type JobRun = (job: JobRow, log: JobLogWriter, signal: AbortSignal) => Promise<void>;
 
 export interface JobWorkerOptions {
   db: Database;
   deps: JobDeps;
-  settings: JobWorkerSettings;
+  settings: JobWorkerSettingsSource;
   bus?: JobLogBus;
   /** Defaults to `executeJob`; injectable for scheduler/unit tests. */
   run?: JobRun;
@@ -60,7 +66,7 @@ function timeoutFor(kind: JobKind, overrides?: Partial<Record<JobKind, number>>)
 export class JobWorker {
   private readonly db: Database;
   private readonly deps: JobDeps;
-  private readonly settings: JobWorkerSettings;
+  private readonly settings: JobWorkerSettingsSource;
   private readonly bus: JobLogBus;
   private readonly run: JobRun;
   private readonly intervalMs: number;
@@ -131,7 +137,7 @@ export class JobWorker {
       return 0;
     }
 
-    const concurrency = Math.max(1, Math.trunc(this.settings.globalConcurrency));
+    const concurrency = Math.max(1, Math.trunc(this.currentSettings().globalConcurrency));
     let available = concurrency - this.active.size;
     let started = 0;
 
@@ -188,7 +194,7 @@ export class JobWorker {
 
   private startJob(job: JobRow): void {
     const controller = new AbortController();
-    const maxBytes = this.settings.logMaxBytes ?? DEFAULT_SETTINGS.logMaxBytes;
+    const maxBytes = this.currentSettings().logMaxBytes ?? DEFAULT_SETTINGS.logMaxBytes;
     const writer = new JobLogWriter(this.db, job.id, this.bus, maxBytes, this.now);
     const timeoutMs = timeoutFor(job.kind as JobKind, this.timeouts);
 
@@ -218,7 +224,6 @@ export class JobWorker {
 
     entry.promise = (async () => {
       let result: JobResult | undefined;
-
 
       try {
         this.safeLog(writer, `${job.kind} job started`);
@@ -288,5 +293,9 @@ export class JobWorker {
     } catch {
       // Logging must never change the job outcome.
     }
+  }
+
+  private currentSettings(): JobWorkerSettings {
+    return typeof this.settings === "function" ? this.settings() : this.settings;
   }
 }
