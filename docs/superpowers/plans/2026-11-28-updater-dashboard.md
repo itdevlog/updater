@@ -186,7 +186,7 @@ git commit -m "chore: scaffold Next.js app, env config, and health endpoint"
 **Files:**
 - Create: `src/lib/db/schema.ts`, `client.ts`, `index.ts`, `migrate.ts`
 - Create: `src/lib/db/repositories/servers.ts`, `settings.ts`
-- Create: `src/lib/domain/settings.ts` (если нужен отдельный тип; иначе тип в `repositories/settings.ts`)
+- Create: `src/lib/domain/settings.ts` (`Settings`, `DEFAULT_SETTINGS`)
 - Create: `drizzle.config.ts`, `drizzle/0000_*.sql`, `drizzle/meta/*`
 - Modify: `src/app/api/health/route.ts`
 - Create: `src/lib/health.ts`
@@ -195,6 +195,7 @@ git commit -m "chore: scaffold Next.js app, env config, and health endpoint"
 **Interfaces:**
 - Produces: `createDb(filename: string): Database`; `getDb(): Database`; `migrateDatabase(db, folder): void`; `Database`.
 - Produces: `servers` table with all fields из спецификации **плюс** `lastCheckAt INTEGER NULL` и `lastAptCheckAt INTEGER NULL` (нужны планировщику; spec подразумевает «последняя проверка»).
+- Produces: `NewServerInput` (`name`, `host`, `port?` default 22, `username`, `keyFile`, `hostKeyFingerprint`, `tags?` default `[]`), `ServerRow = InferSelectModel<typeof servers>`.
 - Produces: `createServer(db, input: NewServerInput): ServerRow`, `getServer(db, id)`, `listServers(db)`, `updateServer(db, id, patch)`, `setServerFingerprint(db, id, fingerprint)`, `updateServerDiscovery(db, id, info)`, `updateServerStatus(db, id, {status, lastSeenAt?, lastError?})`, `setServerCheckTimes(db, id, {lastCheckAt?, lastAptCheckAt?})`, `deleteServer(db, id)`.
 - Produces: `getSettings(db): Settings`, `updateSettings(db, patch: Partial<Settings>): Settings`, `settingsSchema`, `DEFAULT_SETTINGS`.
 - Produces: `checkHealth(db): {status:"ok"}`.
@@ -249,7 +250,7 @@ git commit -m "feat: add SQLite schema, migrations, server and settings reposito
 **Interfaces:**
 - Produces: `ComposeConfig`, `GitConfig`, `SystemdConfig`, `ContainerConfig`, `ServiceConfig`, `serviceConfigSchema(type)`, `parseServiceConfig(type, value)`.
 - Produces: `Service` — discriminated union по `type`, где `config` уже распарсен; `ServiceRow = InferSelectModel<typeof services>`; `hydrateService(row): Service`.
-- Produces: `ServiceCandidate` (domain-кандидат для scan и upsert) и `CheckResult` (`status`, `currentVersion`, `availableVersion`, `updateAvailable`, `details`, `errorCode?`, `errorMessage?`).
+- Produces: `ServiceCandidate` (domain-кандидат для scan и upsert) и `CheckResult` (`status`, `currentVersion`, `availableVersion`, `updateAvailable`, `details`, `errorCode?`, `errorMessage?`) — типы живут в `src/lib/domain/types.ts`.
 - Produces: `listServicesByServer(db, serverId, filter?)`, `getService(db, id): Service`, `getServiceRow`, `upsertDiscoveredService(db, serverId, candidate, now): {service: Service; created: boolean}`, `markMissingServices(db, serverId, seen, now): number`, `updateServiceConfig(db, id, config)`, `setServiceState(db, id, state)`, `updateServiceCheck(db, serviceId, result: CheckResult, checkedAt)`, `deleteServiceIfNotEnabled(db, id)`, `listEnabledServices(db, serverId)`.
 - Produces: `insertServiceCheck`, `listServiceChecks`, `deleteServiceChecksBefore`.
 - Produces: `replacePackageUpdates(db, serverId, rows, checkedAt)`, `listPackageUpdates(db, serverId)`, `updatePackageCheckTimes(db, serverId, {packagesCheckedAt, lastAptCheckAt})`.
@@ -308,15 +309,16 @@ git commit -m "feat: add service configs and service/check/package repositories"
 ## Task 4: Jobs, Logs and Queue Claiming
 
 **Files:**
-- Create: `src/lib/domain/job.ts` (если нужен отдельный тип; иначе в repository)
+- Create: `src/lib/domain/job.ts` (`JobKind`, `JobStatus`, `JobResult`, `CreateJobInput`)
 - Create: `src/lib/db/repositories/jobs.ts`, `logs.ts`
 - Create: `src/lib/jobs/types.ts`, `queue.ts`
 - Test: `tests/integration/db/jobs.test.ts`, `tests/integration/jobs/queue.test.ts`
 
 **Interfaces:**
-- Produces: `createJob(db, input: CreateJobInput): JobRow`, `createBatch(db, inputs: CreateJobInput[]): {batchId: string; jobs: JobRow[]}`, `getJob`, `listJobs(db, filter: {status?; kind?; serverId?; batchId?}, page): {rows: JobRow[]; total: number}`, `claimNextJob(db, {activeServers, now}): JobRow | null`, `finishJob(db, id, result)`, `recoverRunningJobs(db, now): number`, `hasActiveJobForService`, `hasActiveJobForServer`, `cancelQueuedJob`, `countRunningJobs`.
+- Produces: `JobKind = "scan" | "check" | "apply" | "apt_check" | "apt_apply"`; `JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted"`; `JobResult = { status: "succeeded" | "failed" | "cancelled" | "interrupted"; exitCode?: number; errorCode?: ErrorCode; errorMessage?: string; finishedAt: number }`.
+- Produces: `createJob(db, input: CreateJobInput): JobRow`, `createBatch(db, inputs: CreateJobInput[]): {batchId: string; jobs: JobRow[]}`, `getJob`, `listJobs(db, filter: {status?; kind?; serverId?; batchId?}, page): {rows: JobRow[]; total: number}`, `claimNextJob(db, {activeServers, now}): JobRow | null`, `finishJob(db, id, result: JobResult)`, `recoverRunningJobs(db, now): number`, `hasActiveJobForService`, `hasActiveJobForServer`, `cancelQueuedJob`, `countRunningJobs`.
 - Produces: `appendJobLog(db, jobId, entry): number` (seq), `listJobLogsAfter(db, jobId, afterSeq, limit)`, `getMaxLogSeq`, `getJobLogText(db, jobId): string`, `deleteJobLogsBefore(db, before)`, `deleteJobsBefore(db, before)`.
-- Produces: `CreateJobInput` (`kind`, `serverId`, `serviceId?`, `batchId?`, `createdBy?`).
+- Produces: `CreateJobInput` (`kind: JobKind`, `serverId`, `serviceId?`, `batchId?`, `createdBy?`).
 
 - [ ] **Step 1: Написать падающий тест очереди.**
 
@@ -462,7 +464,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add src/messages src/lib/i18n src/components src/app/'(dashboard)' package.json package-lock.json components.json
+git add src/messages src/lib/i18n src/components src/app/layout.tsx src/app/'(dashboard)' src/app/'(auth)'/login/login-form.tsx package.json package-lock.json components.json tests
 git commit -m "feat: add RU/EN i18n, theme, and dashboard shell"
 ```
 
@@ -475,7 +477,7 @@ git commit -m "feat: add RU/EN i18n, theme, and dashboard shell"
 - Test: `tests/unit/ssh/fingerprint.test.ts`, `keys.test.ts`, `tests/integration/ssh/client.test.ts`, `tests/helpers/ssh-server.ts`
 
 **Interfaces:**
-- Produces: `RemoteExecutor` (`exec(command, opts?): Promise<ExecResult>`, `stream(command, sink, opts?): Promise<ExecResult>`, `readFile(path, maxBytes?): Promise<string>`, `isRoot: boolean`, `close(): void`), `ExecResult` (`stdout`, `stderr`, `code`), `ExecOptions` (`timeoutMs?`, `maxBytes?`), `ExecContext` (`{executor, isRoot, arch, log, timeoutMs, signal: AbortSignal}`), `LogSink` (`info`, `stdout`, `stderr`, `command`).
+- Produces: `RemoteExecutor` (`exec(command, opts?): Promise<ExecResult>`, `stream(command, sink, opts?): Promise<ExecResult>`, `readFile(path, maxBytes?): Promise<string>`, `isRoot: boolean`, `close(): void`), `ExecResult` (`stdout`, `stderr`, `code`), `ExecOptions` (`timeoutMs?`, `maxBytes?`), `ExecContext` (`{executor, isRoot, arch, log, timeoutMs, signal: AbortSignal}`), `LogSink` (`info`, `stdout`, `stderr`, `command`), `ServerConnectionInput` (`host`, `port`, `username`, `keyFile`), `KeyFile` (`name`, `size`, `modifiedAt`).
 - Produces: `connectServer(server: ServerConnectionInput & {hostKeyFingerprint: string}, deps: {keysDir: string; connectTimeoutMs?: number}, signal?: AbortSignal): Promise<{executor: RemoteExecutor; fingerprint: string}>`.
 - Produces: `probeServer(input: ServerConnectionInput, deps: {keysDir: string; connectTimeoutMs?: number}): Promise<{fingerprint: string}>` — принимает любой host key, ничего не сохраняет.
 - Produces: `fingerprintFromKey(key: Buffer): string` → `SHA256:<base64 без =>`.
@@ -572,7 +574,7 @@ git commit -m "feat: add discovery parsers and git strategy inference"
 ## Task 9: Discovery Orchestration, Deduplication and Scan Persistence
 
 **Files:**
-- Create: `src/lib/discovery/environment.ts`, `compose.ts`, `containers.ts`, `systemd.ts`, `git.ts`, `candidates.ts`, `persist.ts`, `index.ts`
+- Create: `src/lib/discovery/environment.ts`, `compose.ts`, `containers.ts`, `systemd.ts`, `git.ts`, `candidates.ts`, `persist.ts`, `file-probe.ts`, `index.ts`
 - Test: `tests/unit/discovery/candidates.test.ts`, `tests/integration/discovery/scan.test.ts`
 
 **Interfaces:**
@@ -580,6 +582,7 @@ git commit -m "feat: add discovery parsers and git strategy inference"
 - Produces: `scanServer(ctx: ExecContext, options: {scanRoots: string[]; scanMaxDepth: number}): Promise<ScanResult>`.
 - Produces: `persistScanResult(db, serverId, result, now): {created: number; updated: number; missing: number}`.
 - Produces: `buildCandidates(input: {compose; containers; systemd; git}): ServiceCandidate[]` — чистая функция дедупликации.
+- Produces: `executorFileProbe(ctx: ExecContext): FileProbe` — `exists` через `test -e` с `shellQuote`, `read` через `executor.readFile`.
 
 - [ ] **Step 1: Написать падающие тесты дедупликации и частичного скана.**
 
@@ -818,7 +821,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Реализовать runtime/worker.**
 
-`startRuntime`: `loadEnv` → `getDb` → `migrateDatabase` → `recoverRunningJobs` → `startWorker` → `startScheduler` (позже) → `startRetention` (позже). `instrumentation.ts` вызывает только для `NEXT_RUNTIME === "nodejs"` и не в `phase-production-build`; singleton в `globalThis`.
+`startRuntime`: `loadEnv` → `getDb` → `migrateDatabase` → `recoverRunningJobs` → `startWorker`. Scheduler и retention подключаются в Task 17. `instrumentation.ts` вызывает только для `NEXT_RUNTIME === "nodejs"` и не в `phase-production-build`; singleton в `globalThis`.
 
 Worker: цикл 1 с; глобальный лимит из настроек; `claimNextJob` с `activeServers`; на задачу — `AbortController`, таймаут по kind, `JobLogWriter`; `executeJob`; ошибки маппятся в `failed`; `finishJob`; `bus.publishEnd`. `cancel` разрешён только для `scan/check/apt_check`; `apply` → `JOB_NOT_CANCELLABLE`.
 
@@ -945,7 +948,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add src/app/api/jobs src/components/jobs src/app/'(dashboard)'/jobs tests
+git add src/app/api/jobs src/components/jobs src/lib/views/jobs.ts src/app/'(dashboard)'/jobs tests
 git commit -m "feat: add SSE job logs, download, cancel, retry, and job pages"
 ```
 
@@ -960,7 +963,7 @@ git commit -m "feat: add SSE job logs, download, cancel, retry, and job pages"
 - Test: `tests/unit/apt/parsers.test.ts`, `tests/unit/apt/check.test.ts`, `tests/integration/jobs/apt.test.ts`
 
 **Interfaces:**
-- Produces: `AptCheckResult` (`packages: PackageUpdateInfo[]`, `rebootRequired: boolean`, `errorCode?`, `errorMessage?`), `checkApt(ctx): Promise<AptCheckResult>`, `applyApt(ctx): Promise<{success; errorCode?}>`, `previewApt(ctx?): CommandPreview[]`.
+- Produces: `AptCheckResult` (`packages: PackageUpdateInfo[]`, `rebootRequired: boolean`, `errorCode?`, `errorMessage?`), `checkApt(ctx): Promise<AptCheckResult>`, `applyApt(ctx): Promise<{success; errorCode?}>`, `previewApt(ctx: {isRoot: boolean}): CommandPreview[]`.
 - Produces: `POST /api/servers/[id]/apt/check`, `POST /api/servers/[id]/apt/apply`, `GET /api/servers/[id]/apt/preview`, `GET /api/servers/[id]/packages`.
 
 - [ ] **Step 1: Написать падающие тесты apt.**
