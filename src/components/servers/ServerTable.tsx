@@ -1,11 +1,12 @@
 "use client";
 
-import { Pencil, Plus, Trash2 } from "lucide-react";
+import { Eye, Pencil, Plus, Trash2 } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -207,7 +208,14 @@ export function ServerTable({ initialServers }: ServerTableProps) {
 
                 return (
                   <TableRow key={server.id}>
-                    <TableCell className="font-medium">{server.name}</TableCell>
+                    <TableCell className="font-medium">
+                      <Link
+                        className="underline-offset-4 hover:underline"
+                        href={`/servers/${server.id}`}
+                      >
+                        {server.name}
+                      </Link>
+                    </TableCell>
                     <TableCell>
                       <span className="font-mono text-xs">
                         {server.host}:{server.port}
@@ -239,6 +247,13 @@ export function ServerTable({ initialServers }: ServerTableProps) {
                     </TableCell>
                     <TableCell>
                       <span className="flex justify-end gap-1">
+                        <Link
+                          aria-label={`${t("servers.open")}: ${server.name}`}
+                          className={buttonVariants({ size: "icon-sm", variant: "ghost" })}
+                          href={`/servers/${server.id}`}
+                        >
+                          <Eye aria-hidden="true" />
+                        </Link>
                         <Button
                           aria-label={`${t("common.edit")}: ${server.name}`}
                           onClick={() => openEdit(server)}
