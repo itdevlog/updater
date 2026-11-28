@@ -1,8 +1,18 @@
-export default function DashboardPage() {
+import { PagePlaceholder } from "@/components/layout/PagePlaceholder";
+import { getDb } from "@/lib/db";
+import { getLocale, t } from "@/lib/i18n/server";
+
+export const dynamic = "force-dynamic";
+
+export default async function OverviewPage() {
+  const locale = await getLocale(getDb());
+
   return (
-    <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center gap-3 p-8">
-      <h1 className="text-2xl font-semibold">Updater Dashboard</h1>
-      <p className="text-sm text-gray-600">The dashboard shell will be added in a later task.</p>
-    </main>
+    <PagePlaceholder
+      comingSoon={t(locale, "common.comingSoon")}
+      description={t(locale, "overview.description")}
+      emptyTitle={t(locale, "overview.empty")}
+      title={t(locale, "overview.title")}
+    />
   );
 }
