@@ -6,6 +6,8 @@ import type { Settings } from "@/lib/domain/settings";
 import { jobLogBus, type JobLogBus } from "@/lib/jobs/bus";
 import { createJobDeps, type JobDeps } from "@/lib/jobs/execute";
 import { recoverRunningJobs } from "@/lib/jobs/queue";
+import { RetentionRunner } from "@/lib/jobs/retention";
+import { JobScheduler } from "@/lib/jobs/scheduler";
 import { JobWorker } from "@/lib/jobs/worker";
 
 export interface AppRuntime {
@@ -14,6 +16,8 @@ export interface AppRuntime {
   settings: Settings;
   bus: JobLogBus;
   worker: JobWorker;
+  scheduler: JobScheduler;
+  retention: RetentionRunner;
 }
 
 export interface StartRuntimeOptions {
@@ -22,7 +26,7 @@ export interface StartRuntimeOptions {
   settings?: Settings;
   bus?: JobLogBus;
   deps?: Omit<Partial<JobDeps>, "db">;
-  /** Set false in tests that only need migrations/recovery. */
+  /** Set false in tests that only need migrations/recovery; starts no loops. */
   startWorker?: boolean;
 }
 
@@ -50,19 +54,43 @@ async function boot(options: StartRuntimeOptions): Promise<AppRuntime> {
     keysDir: env.keysDir,
   });
 
+  // Re-read settings on every tick so edits apply without a restart. If the
+  // stored settings ever become unreadable, keep the boot snapshot running.
+  const currentSettings = (): Settings => {
+    try {
+      return getSettings(db);
+    } catch {
+      return settings;
+    }
+  };
+
   const worker = new JobWorker({ db, deps, settings, bus });
+  const scheduler = new JobScheduler({
+    db,
+    settings: currentSettings,
+  });
+  const retention = new RetentionRunner({
+    db,
+    settings: currentSettings,
+  });
+
   if (options.startWorker !== false) {
+    // Retention first so expired queued jobs cannot be claimed, then the
+    // worker, and finally the scheduler that refills the queue.
+    retention.start();
     worker.start();
+    scheduler.start();
   }
 
-  return { env, db, settings, bus, worker };
+  return { env, db, settings, bus, worker, scheduler, retention };
 }
 
 /**
- * Boots the single in-process runtime: migrate, recover interrupted jobs, and
- * start the worker. Scheduler and retention are added in Task 17. The promise
- * and the resulting runtime are cached on `globalThis` so Next.js dev reloads
- * and duplicate instrumentation calls share one worker and one SQLite handle.
+ * Boots the single in-process runtime: migrate, recover interrupted jobs,
+ * prune expired data, and start the worker, scheduler, and daily retention.
+ * The promise and the resulting runtime are cached on `globalThis` so Next.js
+ * dev reloads and duplicate instrumentation calls share one set of loops and
+ * one SQLite handle.
  */
 export async function startRuntime(options: StartRuntimeOptions = {}): Promise<AppRuntime> {
   if (globals.__updaterRuntime !== undefined) {
@@ -89,13 +117,18 @@ export function getRuntime(): AppRuntime | undefined {
   return globals.__updaterRuntime;
 }
 
-/** Stops the worker and clears the singleton; intended for tests/shutdown. */
+/**
+ * Stops the scheduler and retention timers, drains in-flight jobs, and clears
+ * the singleton. Safe to call more than once; intended for tests/shutdown.
+ */
 export async function stopRuntime(): Promise<void> {
   const runtime = globals.__updaterRuntime;
   globals.__updaterRuntime = undefined;
   globals.__updaterRuntimeStarting = undefined;
 
   if (runtime !== undefined) {
+    runtime.scheduler.stop();
+    runtime.retention.stop();
     await runtime.worker.stop();
   }
 }

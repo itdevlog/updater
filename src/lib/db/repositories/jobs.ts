@@ -1,7 +1,12 @@
-import { and, count, desc, eq, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { nanoid } from "nanoid";
 
-import type { CreateJobInput, JobResult } from "@/lib/domain/job";
+import {
+  ACTIVE_JOB_STATUSES,
+  type CreateJobInput,
+  type JobKind,
+  type JobResult,
+} from "@/lib/domain/job";
 import { UpdaterError } from "@/lib/errors";
 import {
   DEFAULT_JOB_PAGE_SIZE,
@@ -124,6 +129,24 @@ export function listJobs(
   const totalRow = db.select({ value: count() }).from(jobs).where(where).get();
 
   return { rows, total: Number(totalRow?.value ?? 0) };
+}
+
+/** Whether the server already has a queued or running job of this kind. */
+export function hasActiveJobForServerKind(db: Database, serverId: string, kind: JobKind): boolean {
+  const row = db
+    .select({ id: jobs.id })
+    .from(jobs)
+    .where(
+      and(
+        eq(jobs.serverId, serverId),
+        eq(jobs.kind, kind),
+        inArray(jobs.status, [...ACTIVE_JOB_STATUSES]),
+      ),
+    )
+    .limit(1)
+    .get();
+
+  return row !== undefined;
 }
 
 /** Records a terminal status and its result metadata. */
