@@ -242,6 +242,22 @@ export function setServiceState(db: Database, id: string, state: ServiceState): 
   return hydrateService(updated);
 }
 
+/** Records a successful apply without touching the check/status fields. */
+export function markServiceApplied(db: Database, id: string, appliedAt: number): Service {
+  const updated = db
+    .update(services)
+    .set({ lastAppliedAt: appliedAt, updatedAt: appliedAt })
+    .where(eq(services.id, id))
+    .returning()
+    .get();
+
+  if (updated === undefined) {
+    throw new UpdaterError("NOT_FOUND", `Service "${id}" not found`);
+  }
+
+  return hydrateService(updated);
+}
+
 /**
  * Records a check result: updates the denormalized fields on `services` and
  * appends a row to `service_checks` atomically.

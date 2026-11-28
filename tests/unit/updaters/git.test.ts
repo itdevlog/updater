@@ -8,7 +8,6 @@ import { strategyFor } from "@/lib/updaters";
 import { checkGit, previewGit } from "@/lib/updaters/git";
 
 import { fakeCtx, type FakeCommandSpec } from "../../helpers/fake-executor";
-import { FakeLogSink } from "../../helpers/fake-log";
 
 function gitService(config: Partial<GitConfig> = {}): Service {
   const merged: GitConfig = {
@@ -230,13 +229,10 @@ describe("git check strategy", () => {
     expect(ctx.commands).toEqual([]);
   });
 
-  it("returns the git strategy from strategyFor and rejects apply until Task 14", async () => {
+  it("returns the git strategy from strategyFor", () => {
     const git = gitService();
 
     expect(strategyFor(git).type).toBe("git");
-    await expect(strategyFor(git).apply(fakeCtx(), git, new FakeLogSink())).rejects.toMatchObject({
-      code: "APPLY_NOT_SUPPORTED",
-    });
   });
 });
 

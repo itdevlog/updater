@@ -6,6 +6,7 @@ import { getSettings } from "@/lib/db/repositories/settings";
 import {
   getService,
   listEnabledServices,
+  markServiceApplied,
   updateServiceCheck,
 } from "@/lib/db/repositories/services";
 import { scanServer as defaultScanServer, persistScanResult } from "@/lib/discovery";
@@ -76,8 +77,7 @@ function defaultConnector(keysDir: string | undefined): JobConnector {
     }
 
     // Load KEYS_DIR lazily so importing the runtime never requires secrets.
-    const resolvedKeysDir =
-      keysDir ?? (await import("@/lib/config/env")).loadEnv().keysDir;
+    const resolvedKeysDir = keysDir ?? (await import("@/lib/config/env")).loadEnv().keysDir;
 
     return connectServer(
       {
@@ -200,10 +200,10 @@ async function executeScan(
     log.info(`Scanning ${server.name}`);
 
     const settings = jobSettings(deps);
-    const result = await deps.scanServer(
-      execContext(executor, log, signal, "scan"),
-      { scanRoots: settings.scanRoots, scanMaxDepth: settings.scanMaxDepth },
-    );
+    const result = await deps.scanServer(execContext(executor, log, signal, "scan"), {
+      scanRoots: settings.scanRoots,
+      scanMaxDepth: settings.scanMaxDepth,
+    });
 
     // Discovery warnings are expected on partial hosts, never job failures.
     for (const warning of result.warnings) {
@@ -269,9 +269,7 @@ async function executeCheck(
           throw error;
         }
 
-        log.info(
-          `Check failed for "${service.name}": ${errorCodeOf(error)}: ${errorText(error)}`,
-        );
+        log.info(`Check failed for "${service.name}": ${errorCodeOf(error)}: ${errorText(error)}`);
         updateServiceCheck(deps.db, service.id, failedCheckResult(error), now());
       }
     }
@@ -298,6 +296,63 @@ function requireService(deps: JobDeps, serverId: string, serviceId: string) {
 }
 
 /**
+ * Applies one service update and, on success, stamps `lastAppliedAt` and runs a
+ * best-effort re-check in the same job. A failed re-check is logged but never
+ * turns a successful apply into a failed job. There is no automatic rollback.
+ */
+export async function executeApply(
+  deps: JobDeps,
+  job: JobRow,
+  log: LogSink,
+  options: ExecuteJobOptions = {},
+): Promise<void> {
+  const now = options.now ?? deps.now ?? Date.now;
+  const signal = options.signal ?? new AbortController().signal;
+  const server = requireServer(deps, job);
+  if (job.serviceId === null) {
+    throw new UpdaterError("VALIDATION_ERROR", "Apply jobs require a service");
+  }
+  const service = requireService(deps, server.id, job.serviceId);
+  if (service.state !== "enabled") {
+    throw new UpdaterError(
+      "VALIDATION_ERROR",
+      `Service "${service.name}" must be enabled before applying updates`,
+    );
+  }
+
+  let executor: RemoteExecutor | null = null;
+  try {
+    executor = await connectForJob(deps, server, log, signal, now);
+    const strategy = deps.strategyFor(service);
+
+    log.info(`Applying updates to ${service.type} "${service.name}"`);
+    const result = await strategy.apply(execContext(executor, log, signal, "apply"), service, log);
+
+    if (!result.success) {
+      throw new UpdaterError(
+        result.errorCode ?? "COMMAND_FAILED",
+        result.errorMessage ?? `Apply failed for "${service.name}"`,
+      );
+    }
+
+    markServiceApplied(deps.db, service.id, now());
+    log.info(`Applied updates to "${service.name}"`);
+
+    try {
+      const check = await strategy.check(execContext(executor, log, signal, "check"), service);
+      updateServiceCheck(deps.db, service.id, check, now());
+      log.info(`Post-apply check for "${service.name}": ${check.status}`);
+    } catch (error) {
+      log.info(
+        `Post-apply check failed for "${service.name}": ${errorCodeOf(error)}: ${errorText(error)}`,
+      );
+    }
+  } finally {
+    executor?.close();
+  }
+}
+
+/**
  * Runs one claimed job. The worker owns status transitions and log lifecycle;
  * this function either resolves after a successful attempt or throws the error
  * that should fail the job.
@@ -316,12 +371,11 @@ export async function executeJob(
       await executeCheck(deps, job, log, options);
       return;
     case "apply":
+      await executeApply(deps, job, log, options);
+      return;
     case "apt_check":
     case "apt_apply":
-      throw new UpdaterError(
-        "NOT_IMPLEMENTED",
-        `Job kind "${job.kind}" is not implemented yet`,
-      );
+      throw new UpdaterError("NOT_IMPLEMENTED", `Job kind "${job.kind}" is not implemented yet`);
     default:
       throw new UpdaterError("INTERNAL", `Unknown job kind "${String(job.kind)}"`);
   }

@@ -4,9 +4,17 @@ import type { ComposeConfig } from "@/lib/domain/service-config";
 import type { CheckResult, ServiceStatus } from "@/lib/domain/types";
 import { parseComposeConfig } from "@/lib/discovery/parsers/compose";
 import { parseGitStatus } from "@/lib/discovery/parsers/git";
-import { UpdaterError } from "@/lib/errors";
+import { errorCodeOf, UpdaterError } from "@/lib/errors";
 import type { ExecContext, ExecResult, LogSink } from "@/lib/ssh/types";
 
+import {
+  applyFailure,
+  commandFailure,
+  isDiverged,
+  previewOf,
+  runApplyPlan,
+  type ApplyStep,
+} from "./apply-step";
 import { inspectImages, runUpdaterCommand } from "./docker";
 import type { ApplyResult, CommandPreview } from "./types";
 
@@ -286,46 +294,97 @@ export async function checkCompose(
  * Returns the exact, quoted commands an update would run. Git steps are only
  * included when the project has build services, matching apply semantics.
  */
-export function previewCompose(service: ComposeService): CommandPreview[] {
+function composeApplySteps(service: ComposeService): ApplyStep[] {
   const config = service.config;
   const base = composeBaseCommand(config);
   const workdir = assertSafeAbsolutePath(config.workdir, "compose workdir");
-  const preview: CommandPreview[] = [];
+  const steps: ApplyStep[] = [];
 
   if (config.buildServices.length > 0) {
-    preview.push({
+    steps.push({
+      role: "check-dirty",
       label: "Check working tree",
       command: `git -C ${shellQuote(workdir)} status --porcelain=v1`,
     });
-    preview.push({
+    steps.push({
+      role: "git-pull",
       label: "Pull source",
       command: `git -C ${shellQuote(workdir)} pull --ff-only`,
     });
   }
 
-  preview.push({ label: "Pull images", command: `${base} pull` });
+  steps.push({ role: "pull-images", label: "Pull images", command: `${base} pull` });
   if (config.buildServices.length > 0) {
-    preview.push({ label: "Build services", command: `${base} build` });
+    steps.push({ role: "build", label: "Build services", command: `${base} build` });
   }
-  preview.push({ label: "Recreate containers", command: `${base} up -d` });
-  preview.push({ label: "Show container status", command: `${base} ps --format json` });
+  steps.push({ role: "up", label: "Recreate containers", command: `${base} up -d` });
+  steps.push({
+    role: "status",
+    label: "Show container status",
+    command: `${base} ps --format json`,
+  });
 
-  return preview;
+  return steps;
+}
+
+/** Returns the exact, quoted commands an update would run. */
+export function previewCompose(service: ComposeService): CommandPreview[] {
+  return previewOf(composeApplySteps(service));
 }
 
 /**
- * Placeholder until Task 14 implements the real Compose apply sequence.
- * Rejects with `APPLY_NOT_SUPPORTED` so callers never believe an update ran.
+ * Applies a Compose update. Source, image and build failures stop the sequence
+ * before containers are recreated; the final `ps` probe is informational.
  */
-export function applyCompose(
+export async function applyCompose(
   ctx: ExecContext,
   service: ComposeService,
   log: LogSink,
 ): Promise<ApplyResult> {
-  void ctx;
-  void log;
   assertComposeService(service);
-  return Promise.reject(
-    new UpdaterError("APPLY_NOT_SUPPORTED", "Compose apply is not implemented yet"),
-  );
+  const steps = composeApplySteps(service);
+
+  try {
+    return await runApplyPlan(ctx, log, steps, (step, result) => {
+      switch (step.role) {
+        case "check-dirty":
+          return applyFailure("COMMAND_FAILED", commandFailure("git status", result), {
+            command: step.command,
+          });
+        case "git-pull":
+          return isDiverged(result)
+            ? applyFailure("GIT_DIVERGED", commandFailure("git pull", result), {
+                command: step.command,
+              })
+            : applyFailure("GIT_PULL_FAILED", commandFailure("git pull", result), {
+                command: step.command,
+              });
+        case "pull-images":
+          return applyFailure(
+            "COMPOSE_PULL_FAILED",
+            commandFailure("docker compose pull", result),
+            {
+              command: step.command,
+            },
+          );
+        case "build":
+          return applyFailure("BUILD_FAILED", commandFailure("docker compose build", result), {
+            command: step.command,
+          });
+        case "up":
+          return applyFailure("COMPOSE_UP_FAILED", commandFailure("docker compose up", result), {
+            command: step.command,
+          });
+        default:
+          return applyFailure("COMMAND_FAILED", commandFailure("compose command", result), {
+            command: step.command,
+          });
+      }
+    });
+  } catch (error) {
+    if (ctx.signal.aborted) {
+      throw error;
+    }
+    return applyFailure(errorCodeOf(error), errorText(error), {});
+  }
 }

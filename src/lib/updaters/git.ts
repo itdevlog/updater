@@ -7,6 +7,14 @@ import type { GitCommitInfo } from "@/lib/discovery/types";
 import { UpdaterError, errorCodeOf, type ErrorCode } from "@/lib/errors";
 import type { ExecContext, ExecResult, LogSink } from "@/lib/ssh/types";
 
+import {
+  applyFailure,
+  commandFailure,
+  isDiverged,
+  previewOf,
+  runApplyPlan,
+  type ApplyStep,
+} from "./apply-step";
 import { runUpdaterCommand } from "./docker";
 import type { ApplyResult, CommandPreview } from "./types";
 
@@ -201,7 +209,7 @@ function requireCommand(value: string | null, field: string): string {
   return command;
 }
 
-function restartStatusPreview(config: GitConfig, repoPath: string): CommandPreview | null {
+function restartStatusStep(config: GitConfig, repoPath: string): ApplyStep | null {
   const restartKind = config.restartKind;
 
   if (restartKind === "systemd") {
@@ -209,7 +217,11 @@ function restartStatusPreview(config: GitConfig, repoPath: string): CommandPrevi
     if (unit === "" || unit.includes("\0")) {
       return null;
     }
-    return { label: "Check service status", command: `systemctl is-active ${shellQuote(unit)}` };
+    return {
+      role: "status",
+      label: "Check service status",
+      command: `systemctl is-active ${shellQuote(unit)}`,
+    };
   }
 
   if (restartKind === "compose") {
@@ -222,7 +234,7 @@ function restartStatusPreview(config: GitConfig, repoPath: string): CommandPrevi
       parts.push("-p", shellQuote(project));
     }
     parts.push("--project-directory", shellQuote(repoPath), "ps", "--format", "json");
-    return { label: "Check service status", command: parts.join(" ") };
+    return { role: "status", label: "Check service status", command: parts.join(" ") };
   }
 
   return null;
@@ -230,56 +242,100 @@ function restartStatusPreview(config: GitConfig, repoPath: string): CommandPrevi
 
 /**
  * Returns the exact commands a git update would run. The update is forbidden
- * when no restart command is configured, so preview fails before any command
+ * when no restart command is configured, so the plan fails before any command
  * could be executed.
  */
-export function previewGit(service: GitService): CommandPreview[] {
+function gitApplySteps(service: GitService): ApplyStep[] {
   const config = service.config;
   const repoPath = assertSafeAbsolutePath(config.repoPath, "git repoPath");
   const restart = requireCommand(config.restartCommand, "git restartCommand");
   const build = config.buildCommand === null ? "" : config.buildCommand.trim();
 
-  const preview: CommandPreview[] = [
+  const steps: ApplyStep[] = [
     {
+      role: "check-dirty",
       label: "Check working tree",
       command: `git -C ${shellQuote(repoPath)} status --porcelain=v1`,
     },
-    { label: "Pull source", command: `git -C ${shellQuote(repoPath)} pull --ff-only` },
+    {
+      role: "git-pull",
+      label: "Pull source",
+      command: `git -C ${shellQuote(repoPath)} pull --ff-only`,
+    },
   ];
 
   if (build !== "") {
     if (build.includes("\0")) {
       throw new UpdaterError("CONFIG_INVALID", "git buildCommand must not contain NUL bytes");
     }
-    preview.push({
+    steps.push({
+      role: "build",
       label: "Build",
       command: `cd ${shellQuote(repoPath)} && ${build}`,
     });
   }
 
-  preview.push({ label: "Restart service", command: restart });
+  steps.push({ role: "restart", label: "Restart service", command: restart });
 
-  const status = restartStatusPreview(config, repoPath);
+  const status = restartStatusStep(config, repoPath);
   if (status !== null) {
-    preview.push(status);
+    steps.push(status);
   }
 
-  return preview;
+  return steps;
+}
+
+/** Returns the exact commands a git update would run. */
+export function previewGit(service: GitService): CommandPreview[] {
+  return previewOf(gitApplySteps(service));
 }
 
 /**
- * Placeholder until Task 14 implements the real git apply sequence. Rejects
- * with `APPLY_NOT_SUPPORTED` so callers never believe an update ran.
+ * Applies a git update. `restartCommand` and the rest of the plan are validated
+ * before the first mutation; a dirty tree, failed pull or failed build stops
+ * the sequence before restart. Automatic rollback is intentionally absent.
  */
-export function applyGit(
+export async function applyGit(
   ctx: ExecContext,
   service: GitService,
   log: LogSink,
 ): Promise<ApplyResult> {
-  void ctx;
-  void log;
   assertGitService(service);
-  return Promise.reject(
-    new UpdaterError("APPLY_NOT_SUPPORTED", "Git apply is not implemented yet"),
-  );
+  const steps = gitApplySteps(service);
+
+  try {
+    return await runApplyPlan(ctx, log, steps, (step, result) => {
+      switch (step.role) {
+        case "check-dirty":
+          return applyFailure("COMMAND_FAILED", commandFailure("git status", result), {
+            command: step.command,
+          });
+        case "git-pull":
+          return isDiverged(result)
+            ? applyFailure("GIT_DIVERGED", commandFailure("git pull", result), {
+                command: step.command,
+              })
+            : applyFailure("GIT_PULL_FAILED", commandFailure("git pull", result), {
+                command: step.command,
+              });
+        case "build":
+          return applyFailure("BUILD_FAILED", commandFailure("build command", result), {
+            command: step.command,
+          });
+        case "restart":
+          return applyFailure("RESTART_FAILED", commandFailure("restart command", result), {
+            command: step.command,
+          });
+        default:
+          return applyFailure("COMMAND_FAILED", commandFailure("git apply step", result), {
+            command: step.command,
+          });
+      }
+    });
+  } catch (error) {
+    if (ctx.signal.aborted) {
+      throw error;
+    }
+    return applyFailure(errorCodeOf(error), errorText(error), {});
+  }
 }

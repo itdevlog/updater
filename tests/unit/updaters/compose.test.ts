@@ -10,7 +10,6 @@ import { strategyFor } from "@/lib/updaters";
 import type { ImageCheck } from "@/lib/updaters/docker";
 
 import { fakeCtx, type FakeCommandSpec } from "../../helpers/fake-executor";
-import { FakeLogSink } from "../../helpers/fake-log";
 
 function fixture(name: string): string {
   return readFileSync(fileURLToPath(new URL(`../../fixtures/${name}`, import.meta.url)), "utf8");
@@ -293,12 +292,10 @@ describe("compose check strategy", () => {
     expect(imagesOf(result)).toEqual([]);
   });
 
-  it("rejects apply with APPLY_NOT_SUPPORTED until Task 14", async () => {
+  it("returns the compose strategy from strategyFor", () => {
     const service = composeService();
 
-    await expect(
-      strategyFor(service).apply(fakeCtx(), service, new FakeLogSink()),
-    ).rejects.toMatchObject({ code: "APPLY_NOT_SUPPORTED" });
+    expect(strategyFor(service).type).toBe("compose");
   });
 });
 

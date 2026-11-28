@@ -82,10 +82,7 @@ interface TestDepsOptions {
   now?: () => number;
 }
 
-function makeDeps(
-  db: ReturnType<typeof createTestDb>,
-  options: TestDepsOptions = {},
-): JobDeps {
+function makeDeps(db: ReturnType<typeof createTestDb>, options: TestDepsOptions = {}): JobDeps {
   return {
     db,
     connect:
@@ -242,7 +239,11 @@ describe("executeJob check", () => {
           });
         }
         return strategyWith(async () =>
-          checkResult({ status: "update_available", availableVersion: "2.0.0", updateAvailable: true }),
+          checkResult({
+            status: "update_available",
+            availableVersion: "2.0.0",
+            updateAvailable: true,
+          }),
         );
       },
     });
@@ -336,7 +337,7 @@ describe("executeJob check", () => {
 });
 
 describe("executeJob stubs", () => {
-  it.each(["apply", "apt_check", "apt_apply"] as const)(
+  it.each(["apt_check", "apt_apply"] as const)(
     "rejects %s jobs with NOT_IMPLEMENTED",
     async (kind) => {
       const db = createTestDb();

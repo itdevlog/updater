@@ -8,7 +8,6 @@ import { strategyFor } from "@/lib/updaters";
 import { previewSystemd } from "@/lib/updaters/systemd";
 
 import { fakeCtx, type FakeCommandSpec } from "../../helpers/fake-executor";
-import { FakeLogSink } from "../../helpers/fake-log";
 
 function systemdService(config: Partial<SystemdConfig> = {}): Service {
   const merged: SystemdConfig = {
@@ -185,13 +184,10 @@ describe("systemd check strategy", () => {
     expect(result.errorMessage).toContain("could not be found");
   });
 
-  it("returns the systemd strategy from strategyFor and rejects apply until Task 14", async () => {
+  it("returns the systemd strategy from strategyFor", () => {
     const service = systemdService();
 
     expect(strategyFor(service).type).toBe("systemd");
-    await expect(
-      strategyFor(service).apply(fakeCtx(), service, new FakeLogSink()),
-    ).rejects.toMatchObject({ code: "APPLY_NOT_SUPPORTED" });
   });
 });
 

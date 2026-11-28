@@ -5,6 +5,14 @@ import type { CheckResult, ServiceStatus } from "@/lib/domain/types";
 import { UpdaterError, errorCodeOf, type ErrorCode } from "@/lib/errors";
 import type { ExecContext, ExecResult, LogSink } from "@/lib/ssh/types";
 
+import {
+  applyFailure,
+  commandFailure,
+  isDiverged,
+  previewOf,
+  runApplyPlan,
+  type ApplyStep,
+} from "./apply-step";
 import { runUpdaterCommand } from "./docker";
 import { checkGit, gitCheckDetails } from "./git";
 import type { ApplyResult, CommandPreview } from "./types";
@@ -204,21 +212,20 @@ export function buildSystemdRestartCommand(unit: string, isRoot = false): string
  * by restart and status probes. A unit with neither source is monitor-only and
  * cannot be applied.
  */
-export function previewSystemd(
-  service: SystemdService,
-  options: SystemdPreviewOptions = {},
-): CommandPreview[] {
+function systemdApplySteps(service: SystemdService, isRoot: boolean): ApplyStep[] {
   const config = service.config;
   const unit = requireUnit(config.unit);
-  const preview: CommandPreview[] = [];
+  const steps: ApplyStep[] = [];
 
   if (config.repoPath !== null) {
     const repoPath = assertSafeAbsolutePath(config.repoPath, "systemd repoPath");
-    preview.push({
+    steps.push({
+      role: "check-dirty",
       label: "Check working tree",
       command: `git -C ${shellQuote(repoPath)} status --porcelain=v1`,
     });
-    preview.push({
+    steps.push({
+      role: "git-pull",
       label: "Pull source",
       command: `git -C ${shellQuote(repoPath)} pull --ff-only`,
     });
@@ -233,38 +240,84 @@ export function previewSystemd(
     if (updateCommand.includes("\0")) {
       throw new UpdaterError("CONFIG_INVALID", "systemd updateCommand must not contain NUL bytes");
     }
-    preview.push({ label: "Run update command", command: updateCommand });
+    steps.push({ role: "update-command", label: "Run update command", command: updateCommand });
   }
 
-  preview.push({
+  steps.push({
+    role: "restart",
     label: "Restart service",
-    command: buildSystemdRestartCommand(unit, options.isRoot ?? false),
+    command: buildSystemdRestartCommand(unit, isRoot),
   });
-  preview.push({
+  steps.push({
+    role: "status",
     label: "Check service status",
     command: `systemctl is-active ${shellQuote(unit)}`,
   });
-  preview.push({
+  steps.push({
+    role: "status",
     label: "Show recent service logs",
     command: `systemctl status --no-pager -n 5 ${shellQuote(unit)}`,
   });
 
-  return preview;
+  return steps;
+}
+
+/** Returns the exact commands a systemd update would run. */
+export function previewSystemd(
+  service: SystemdService,
+  options: SystemdPreviewOptions = {},
+): CommandPreview[] {
+  return previewOf(systemdApplySteps(service, options.isRoot ?? false));
 }
 
 /**
- * Placeholder until Task 14 implements the real systemd apply sequence. Rejects
- * with `APPLY_NOT_SUPPORTED` so callers never believe an update ran.
+ * Applies a systemd update: git pull or the configured update command, then a
+ * restart and informational status probes. The restart is only attempted when
+ * the source update succeeded. There is no automatic rollback.
  */
-export function applySystemd(
+export async function applySystemd(
   ctx: ExecContext,
   service: SystemdService,
   log: LogSink,
 ): Promise<ApplyResult> {
-  void ctx;
-  void log;
   assertSystemdService(service);
-  return Promise.reject(
-    new UpdaterError("APPLY_NOT_SUPPORTED", "Systemd apply is not implemented yet"),
-  );
+  const steps = systemdApplySteps(service, ctx.isRoot);
+
+  try {
+    return await runApplyPlan(ctx, log, steps, (step, result) => {
+      switch (step.role) {
+        case "check-dirty":
+          return applyFailure("COMMAND_FAILED", commandFailure("git status", result), {
+            command: step.command,
+          });
+        case "git-pull":
+          return isDiverged(result)
+            ? applyFailure("GIT_DIVERGED", commandFailure("git pull", result), {
+                command: step.command,
+              })
+            : applyFailure("GIT_PULL_FAILED", commandFailure("git pull", result), {
+                command: step.command,
+              });
+        case "update-command":
+          return applyFailure("COMMAND_FAILED", commandFailure("update command", result), {
+            command: step.command,
+          });
+        case "restart":
+          return applyFailure(
+            "SYSTEMD_RESTART_FAILED",
+            commandFailure("systemctl restart", result),
+            { command: step.command },
+          );
+        default:
+          return applyFailure("COMMAND_FAILED", commandFailure("systemd apply step", result), {
+            command: step.command,
+          });
+      }
+    });
+  } catch (error) {
+    if (ctx.signal.aborted) {
+      throw error;
+    }
+    return applyFailure(errorCodeOf(error), errorText(error), {});
+  }
 }
