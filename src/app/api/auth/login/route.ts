@@ -15,6 +15,10 @@ function clientIp(request: Request): string {
   return first === undefined || first === "" ? "local" : first;
 }
 
+function rateLimited(): NextResponse {
+  return jsonError("RATE_LIMITED", "Too many failed login attempts. Try again later.", 429);
+}
+
 export async function POST(request: Request): Promise<NextResponse> {
   try {
     assertSameOrigin(request);
@@ -23,7 +27,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     const ip = clientIp(request);
 
     if (loginRateLimiter.isBlocked(ip)) {
-      return jsonError("RATE_LIMITED", "Too many failed login attempts. Try again later.", 429);
+      return rateLimited();
     }
 
     let body: unknown;
@@ -40,6 +44,14 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     if (typeof password !== "string") {
       return jsonError("VALIDATION_ERROR", "Password is required", 400);
+    }
+
+    // The early check above ran before `await request.json()`. Re-check now,
+    // with no await between this check, verifyPassword and recordFailure, so
+    // concurrent attempts cannot all pass the check before any failure is
+    // recorded.
+    if (loginRateLimiter.isBlocked(ip)) {
+      return rateLimited();
     }
 
     if (!verifyPassword(password, env.adminPassword)) {
