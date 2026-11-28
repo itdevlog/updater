@@ -109,6 +109,9 @@ export function listJobs(
   if (filter.serverId !== undefined) {
     conditions.push(eq(jobs.serverId, filter.serverId));
   }
+  if (filter.serviceId !== undefined) {
+    conditions.push(eq(jobs.serviceId, filter.serviceId));
+  }
   if (filter.batchId !== undefined) {
     conditions.push(eq(jobs.batchId, filter.batchId));
   }

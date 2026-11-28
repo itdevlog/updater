@@ -62,12 +62,14 @@ function readKind(params: URLSearchParams): JobKind | undefined {
 
 function readFilter(params: URLSearchParams): JobListFilter {
   const serverId = params.get("serverId") ?? undefined;
+  const serviceId = params.get("serviceId") ?? undefined;
   const batchId = params.get("batchId") ?? undefined;
 
   return {
     status: readStatus(params),
     kind: readKind(params),
     serverId: serverId === "" ? undefined : serverId,
+    serviceId: serviceId === "" ? undefined : serviceId,
     batchId: batchId === "" ? undefined : batchId,
   };
 }

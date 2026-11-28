@@ -227,6 +227,22 @@ export function updateServiceConfig(db: Database, id: string, config: ServiceCon
   return hydrateService(updated);
 }
 
+/** Renames a service; the identifier and config stay untouched. */
+export function updateServiceName(db: Database, id: string, name: string): Service {
+  const updated = db
+    .update(services)
+    .set({ name, updatedAt: Date.now() })
+    .where(eq(services.id, id))
+    .returning()
+    .get();
+
+  if (updated === undefined) {
+    throw new UpdaterError("NOT_FOUND", `Service "${id}" not found`);
+  }
+
+  return hydrateService(updated);
+}
+
 export function setServiceState(db: Database, id: string, state: ServiceState): Service {
   const updated = db
     .update(services)

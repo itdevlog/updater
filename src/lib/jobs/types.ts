@@ -29,6 +29,7 @@ export interface JobListFilter {
   status?: JobStatus;
   kind?: JobKind;
   serverId?: string;
+  serviceId?: string;
   batchId?: string;
 }
 
