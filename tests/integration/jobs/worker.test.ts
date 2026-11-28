@@ -210,6 +210,49 @@ describe("JobWorker scheduling", () => {
     });
   });
 
+  it("does not let a throwing subscriber affect the job or leak an unhandled rejection", async () => {
+    const db = createTestDb();
+    const server = createServerFor(db, 0);
+    const job = createJob(db, { kind: "scan", serverId: server.id });
+    const bus = new JobLogBus();
+    const received: JobLogEvent[] = [];
+
+    bus.subscribe(job.id, () => {
+      throw new Error("SSE controller closed");
+    });
+    bus.subscribe(job.id, (event) => received.push(event));
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const worker = new JobWorker({
+        db,
+        deps: makeDeps(db),
+        settings: { globalConcurrency: 1 },
+        bus,
+        run: async (_job, log) => {
+          log.system("working");
+        },
+      });
+
+      worker.tick();
+      await worker.waitForIdle();
+      // Let Node emit unhandledRejection for any promise that escaped.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    expect(getJob(db, job.id)?.status).toBe("succeeded");
+    expect(received.some((event) => event.type === "log")).toBe(true);
+    expect(received.some((event) => event.type === "end")).toBe(true);
+    expect(unhandled).toEqual([]);
+  });
+
   it("maps strategy errors to failed jobs", async () => {
     const db = createTestDb();
     const server = createServerFor(db, 0);

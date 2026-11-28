@@ -114,6 +114,22 @@ describe("JobLogWriter", () => {
     expect(otherEvents).toEqual([]);
   });
 
+  it("isolates a throwing subscriber from other subscribers and the writer", () => {
+    const { db, job, bus, log } = setup();
+    const events: JobLogEvent[] = [];
+
+    bus.subscribe(job.id, () => {
+      throw new Error("SSE controller closed");
+    });
+    bus.subscribe(job.id, (event) => events.push(event));
+
+    expect(() => log.stdout("still written")).not.toThrow();
+    expect(() => bus.publishEnd(job.id)).not.toThrow();
+
+    expect(events.map((event) => event.type)).toEqual(["log", "end"]);
+    expect(getJobLogText(db, job.id)).toContain("still written");
+  });
+
   it("does not write empty chunks", () => {
     const { db, job, log } = setup();
 

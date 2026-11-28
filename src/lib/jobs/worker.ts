@@ -219,6 +219,7 @@ export class JobWorker {
     entry.promise = (async () => {
       let result: JobResult | undefined;
 
+
       try {
         this.safeLog(writer, `${job.kind} job started`);
         await this.run(job, writer, controller.signal);
@@ -275,7 +276,10 @@ export class JobWorker {
           this.bus.publishEnd(job.id);
         }
       }
-    })();
+    })().catch(() => {
+      // Defensive: job accounting and bus delivery must never produce an
+      // unhandled rejection that terminates the process.
+    });
   }
 
   private safeLog(writer: JobLogWriter, message: string): void {

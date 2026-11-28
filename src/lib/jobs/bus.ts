@@ -63,7 +63,12 @@ export class JobLogBus {
 
     // Copy so a listener can unsubscribe (or subscribe) while emitting.
     for (const listener of [...listeners]) {
-      listener(event);
+      try {
+        listener(event);
+      } catch {
+        // A subscriber (for example a closed SSE stream) must never break the
+        // publisher, another subscriber, or an in-flight job.
+      }
     }
   }
 }

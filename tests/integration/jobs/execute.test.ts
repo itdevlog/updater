@@ -108,10 +108,11 @@ function createLog(db: ReturnType<typeof createTestDb>, jobId: string): LogSink 
   return new JobLogWriter(db, jobId, null);
 }
 
-async function createEnabledService(
+async function createService(
   db: ReturnType<typeof createTestDb>,
   serverId: string,
   identifier: string,
+  state: "enabled" | "disabled",
 ) {
   const service = upsertDiscoveredService(
     db,
@@ -126,7 +127,23 @@ async function createEnabledService(
     NOW,
   ).service;
 
-  return setServiceState(db, service.id, "enabled");
+  return setServiceState(db, service.id, state);
+}
+
+function createEnabledService(
+  db: ReturnType<typeof createTestDb>,
+  serverId: string,
+  identifier: string,
+) {
+  return createService(db, serverId, identifier, "enabled");
+}
+
+function createDisabledService(
+  db: ReturnType<typeof createTestDb>,
+  serverId: string,
+  identifier: string,
+) {
+  return createService(db, serverId, identifier, "disabled");
 }
 
 describe("executeJob scan", () => {
@@ -210,6 +227,7 @@ describe("executeJob check", () => {
     const server = createTestServer(db);
     const good = await createEnabledService(db, server.id, "good.service");
     const bad = await createEnabledService(db, server.id, "bad.service");
+    const skipped = await createDisabledService(db, server.id, "disabled.service");
     const job = createJob(db, { kind: "check", serverId: server.id });
     const log = createLog(db, job.id);
     const checked: string[] = [];
@@ -232,6 +250,8 @@ describe("executeJob check", () => {
     await executeJob(deps, job, log);
 
     expect(new Set(checked)).toEqual(new Set([good.id, bad.id]));
+    expect(checked).not.toContain(skipped.id);
+    expect(getServiceRow(db, skipped.id)?.lastCheckedAt).toBeNull();
     expect(getService(db, good.id)).toMatchObject({
       status: "update_available",
       availableVersion: "2.0.0",
