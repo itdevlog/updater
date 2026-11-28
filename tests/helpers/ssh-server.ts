@@ -50,13 +50,15 @@ const SFTP_FAILURE = 4;
 const S_IFREG = 0o100000;
 
 /**
- * Starts a real `ssh2.Server` used by integration tests. It accepts any
- * publickey, records the host key, and serves commands/SFTP from memory.
+ * Starts a real `ssh2.Server` used by integration tests. It records the host
+ * key, accepts only the generated client public key, and serves commands/SFTP
+ * from memory.
  */
 export async function startMockSshServer(options: MockSshServerOptions): Promise<MockSshServer> {
   const hostPair = utils.generateKeyPairSync("ed25519");
   const hostKey = parsedPublicBlob(hostPair.private);
   const clientPair = utils.generateKeyPairSync("ed25519");
+  const clientPublicKey = parsedPublicBlob(clientPair.private);
   const files = new Map<string, Buffer>();
   for (const [name, content] of Object.entries(options.files ?? {})) {
     files.set(name, Buffer.isBuffer(content) ? content : Buffer.from(content));
@@ -74,6 +76,10 @@ export async function startMockSshServer(options: MockSshServerOptions): Promise
         return;
       }
       if (ctx.method === "publickey") {
+        if (!ctx.key.data.equals(clientPublicKey)) {
+          ctx.reject(["publickey"]);
+          return;
+        }
         ctx.accept();
         return;
       }

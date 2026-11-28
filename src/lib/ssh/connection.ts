@@ -30,6 +30,24 @@ interface OpenConnectionResult {
   fingerprint: string;
 }
 
+const ROOT_PROBE_MARKER = "__UPDATER_UID__";
+const ROOT_PROBE_COMMAND = `printf '${ROOT_PROBE_MARKER}%s\\n' "$(id -u)"`;
+
+/**
+ * Reads the UID from the sentinel emitted by `ROOT_PROBE_COMMAND`. Login shells
+ * may print arbitrary banner text before the command output, so the last
+ * sentinel occurrence and the remainder of that line are used.
+ */
+function parseRootProbe(stdout: string): string | null {
+  const markerIndex = stdout.lastIndexOf(ROOT_PROBE_MARKER);
+  if (markerIndex === -1) {
+    return null;
+  }
+  const rest = stdout.slice(markerIndex + ROOT_PROBE_MARKER.length);
+  const lineEnd = rest.search(/[\r\n]/);
+  return (lineEnd === -1 ? rest : rest.slice(0, lineEnd)).trim();
+}
+
 function sshConnectFailed(message: string, cause?: unknown): UpdaterError {
   return new UpdaterError("SSH_CONNECT_FAILED", `SSH_CONNECT_FAILED: ${message}`, { cause });
 }
@@ -223,13 +241,13 @@ export async function connectServer(
 
   let rootResult: ExecResult;
   try {
-    rootResult = await executor.exec("id -u");
+    rootResult = await executor.exec(ROOT_PROBE_COMMAND);
   } catch (error) {
     executor.close();
     throw error;
   }
 
-  executor.isRoot = rootResult.code === 0 && rootResult.stdout.trim() === "0";
+  executor.isRoot = rootResult.code === 0 && parseRootProbe(rootResult.stdout) === "0";
 
   return { executor, fingerprint: connection.fingerprint };
 }

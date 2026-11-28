@@ -53,17 +53,24 @@ function input(server: MockSshServer, keyFile = "id_ed25519") {
   };
 }
 
+const ROOT_MARKER = "__UPDATER_UID__";
+
 function isRootCheck(command: string): boolean {
-  return command === "bash -lc 'id -u'";
+  return command.includes(ROOT_MARKER);
+}
+
+function rootResponse(uid = "0\n") {
+  return { stdout: `${ROOT_MARKER}${uid}`, code: 0 };
 }
 
 function responder(
   handle: (command: string) => ReturnType<MockCommandHandler> | undefined,
   rootOutput = "0\n",
+  banner = "",
 ): MockCommandHandler {
   return (command) => {
     if (isRootCheck(command)) {
-      return { stdout: rootOutput, code: 0 };
+      return { stdout: `${banner}${ROOT_MARKER}${rootOutput}`, code: 0 };
     }
     return handle(command) ?? undefined;
   };
@@ -89,7 +96,7 @@ describe("connectServer", () => {
     const server = await startServer((command) => {
       commands.push(command);
       if (isRootCheck(command)) {
-        return { stdout: "0\n", code: 0 };
+        return rootResponse();
       }
       return { stdout: "ok" };
     });
@@ -111,8 +118,10 @@ describe("connectServer", () => {
     await vi.waitFor(() => expect(server.activeConnections()).toBe(0));
   });
 
-  it("detects a non-root account with id -u", async () => {
-    const server = await startServer(responder(() => ({ stdout: "unused" }), "1000\n"));
+  it("detects a non-root account with id -u despite a login-shell banner", async () => {
+    const server = await startServer(
+      responder(() => ({ stdout: "unused" }), "1000\n", "Welcome to the server\n"),
+    );
 
     const connection = await connectServer(
       { ...input(server), hostKeyFingerprint: server.fingerprint },
@@ -123,12 +132,33 @@ describe("connectServer", () => {
     connection.executor.close();
   });
 
+  it("ignores a login-shell banner before the root uid sentinel", async () => {
+    const commands: string[] = [];
+    const server = await startServer((command) => {
+      commands.push(command);
+      if (isRootCheck(command)) {
+        return { stdout: `Welcome to the server\n${ROOT_MARKER}0\n`, code: 0 };
+      }
+      return { stdout: "" };
+    });
+
+    const connection = await connectServer(
+      { ...input(server), hostKeyFingerprint: server.fingerprint },
+      { keysDir },
+    );
+
+    expect(connection.executor.isRoot).toBe(true);
+    expect(commands[0]).toContain(ROOT_MARKER);
+    expect(commands[0].startsWith("bash -lc ")).toBe(true);
+    connection.executor.close();
+  });
+
   it("wraps commands in bash -lc with safe single-quote escaping", async () => {
     const commands: string[] = [];
     const server = await startServer((command) => {
       commands.push(command);
       if (isRootCheck(command)) {
-        return { stdout: "0\n", code: 0 };
+        return rootResponse();
       }
       return { stdout: "" };
     });
@@ -147,7 +177,7 @@ describe("connectServer", () => {
     const commands: string[] = [];
     const server = await startServer((command) => {
       commands.push(command);
-      return { stdout: "0\n", code: 0 };
+      return rootResponse();
     });
 
     await expect(
@@ -210,6 +240,28 @@ describe("connectServer", () => {
     ).rejects.toMatchObject({ code: "SSH_AUTH_FAILED" });
   });
 
+  it("rejects a valid foreign key with SSH_AUTH_FAILED", async () => {
+    const commands: string[] = [];
+    const server = await startServer((command) => {
+      commands.push(command);
+      return rootResponse();
+    });
+    const foreign = utils.generateKeyPairSync("ed25519");
+    // The expected key is `id_ed25519`. A valid but different key is written
+    // under a name that sorts after it, so an implementation that ignores
+    // `keyFile` and picks the first key would authenticate and fail this test.
+    writeKey("zzz_foreign", foreign.private);
+
+    await expect(
+      connectServer(
+        { ...input(server, "zzz_foreign"), hostKeyFingerprint: server.fingerprint },
+        { keysDir },
+      ),
+    ).rejects.toMatchObject({ code: "SSH_AUTH_FAILED" });
+
+    expect(commands).toEqual([]);
+  });
+
   it("rejects an already-aborted connection signal before connecting", async () => {
     const server = await startServer(responder(() => ({ stdout: "0\n" })));
     const controller = new AbortController();
@@ -243,10 +295,32 @@ describe("RemoteExecutor.exec", () => {
     executor.close();
   });
 
+  it("rejects a command terminated by a signal instead of reporting success", async () => {
+    const server = await startServer((command, stream) => {
+      if (isRootCheck(command)) {
+        return rootResponse();
+      }
+      stream.write("partial\n");
+      stream.exit("SIGKILL");
+      stream.end();
+    });
+    const { executor } = await connectServer(
+      { ...input(server), hostKeyFingerprint: server.fingerprint },
+      { keysDir },
+    );
+
+    await expect(executor.exec("kill me")).rejects.toMatchObject({
+      code: "COMMAND_FAILED",
+      message: expect.stringContaining("SIGKILL"),
+    });
+
+    executor.close();
+  });
+
   it("maps a command timeout to COMMAND_TIMEOUT and closes the channel", async () => {
     const server = await startServer((command) => {
       if (isRootCheck(command)) {
-        return { stdout: "0\n", code: 0 };
+        return rootResponse();
       }
       // Never finish the stream: the client timeout must win.
       return undefined;
@@ -288,7 +362,7 @@ describe("RemoteExecutor.stream", () => {
   it("forwards stdout/stderr to the log sink and returns the result", async () => {
     const server = await startServer(async (command, stream) => {
       if (isRootCheck(command)) {
-        return { stdout: "0\n", code: 0 };
+        return rootResponse();
       }
       stream.write("one");
       stream.stderr.write("two");
@@ -319,7 +393,7 @@ describe("RemoteExecutor.stream", () => {
     });
     const server = await startServer((command) => {
       if (isRootCheck(command)) {
-        return { stdout: "0\n", code: 0 };
+        return rootResponse();
       }
       notifyReceived?.();
       // Never finish the stream; the abort signal must stop it.
@@ -401,7 +475,7 @@ describe("probeServer", () => {
     const commands: string[] = [];
     const server = await startServer((command) => {
       commands.push(command);
-      return { stdout: "0\n", code: 0 };
+      return rootResponse();
     });
 
     const probe = await probeServer(input(server), { keysDir });

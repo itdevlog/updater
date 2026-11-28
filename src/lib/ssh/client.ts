@@ -233,7 +233,8 @@ export class SshRemoteExecutor implements RemoteExecutor {
       const stdout = createCollector(maxBytes);
       const stderr = createCollector(maxBytes);
       let channel: ClientChannel | undefined;
-      let exitCode: number | null = null;
+      let exitCode: number | null | undefined = null;
+      let exitSignal: string | null = null;
       let timer: NodeJS.Timeout | undefined;
       let settled = false;
 
@@ -309,8 +310,11 @@ export class SshRemoteExecutor implements RemoteExecutor {
               forward(() => sink.stderr(accepted.toString("utf8")));
             }
           });
-          stream.on("exit", (code: number | null) => {
+          stream.on("exit", (code: number | null | undefined, signal?: string) => {
             exitCode = code;
+            if (signal) {
+              exitSignal = signal;
+            }
           });
           stream.on("error", (error: Error) => {
             fail(commandFailed(`command channel failed: ${error.message}`, error));
@@ -319,6 +323,10 @@ export class SshRemoteExecutor implements RemoteExecutor {
             fail(commandFailed(`command stderr failed: ${error.message}`, error));
           });
           stream.on("close", () => {
+            if ((exitCode === null || exitCode === undefined) && exitSignal !== null) {
+              settle(() => reject(commandFailed(`command terminated by signal ${exitSignal}`)));
+              return;
+            }
             settle(() =>
               resolve({
                 stdout: stdout.text(),
