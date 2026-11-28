@@ -63,20 +63,38 @@ describe("inferGitConfig compose priority", () => {
     });
   });
 
-  it("infers the compose project from the file and repo directory", async () => {
+  it("omits -p when the compose project name would be derived from the directory", async () => {
     const probe = fakeProbe({ "/srv/app/compose.yaml": "services:\n  web:\n    image: nginx\n" });
 
     const config = await inferGitConfig(probe, gitRepo(), "compose");
 
     expect(config.buildCommand).toBe(
-      "docker compose -p 'app' -f '/srv/app/compose.yaml' --project-directory '/srv/app' build",
+      "docker compose -f '/srv/app/compose.yaml' --project-directory '/srv/app' build",
     );
     expect(config.restartCommand).toBe(
-      "docker compose -p 'app' -f '/srv/app/compose.yaml' --project-directory '/srv/app' up -d",
+      "docker compose -f '/srv/app/compose.yaml' --project-directory '/srv/app' up -d",
     );
     expect(config.restartKind).toBe("compose");
-    expect(config.composeProject).toBe("app");
+    expect(config.composeProject).toBeNull();
   });
+
+  it.each(["/srv/MyApp", "/srv/app.local"])(
+    "does not pass an unnormalized directory name as the compose project (%s)",
+    async (repoPath) => {
+      const probe = fakeProbe({ [`${repoPath}/compose.yaml`]: "services: {}\n" });
+
+      const config = await inferGitConfig(probe, gitRepo({ path: repoPath }), "compose");
+
+      expect(config.composeProject).toBeNull();
+      expect(config.buildCommand).toBe(
+        `docker compose -f '${repoPath}/compose.yaml' --project-directory '${repoPath}' build`,
+      );
+      expect(config.restartCommand).toBe(
+        `docker compose -f '${repoPath}/compose.yaml' --project-directory '${repoPath}' up -d`,
+      );
+      expect(config.restartCommand).not.toContain(" -p ");
+    },
+  );
 
   it("uses the YAML project name when no compose target details are supplied", async () => {
     const probe = fakeProbe({ "/srv/app/compose.yml": "name: from-yaml\nservices: {}\n" });

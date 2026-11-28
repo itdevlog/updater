@@ -1,5 +1,3 @@
-import path from "node:path";
-
 import { parse as parseYaml } from "yaml";
 
 import { assertSafeAbsolutePath, shellQuote } from "@/lib/domain/command";
@@ -11,6 +9,13 @@ import type { FileProbe, GitRepoInfo, RestartTarget, RestartTargetKind } from ".
 
 const COMPOSE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"];
 const MAX_METADATA_BYTES = 256 * 1024;
+
+interface ComposeCommandConfig {
+  /** `null` means Compose derives the project name from `--project-directory`. */
+  projectName: string | null;
+  configFiles: string[];
+  workdir: string;
+}
 
 type NormalizedRestartTarget =
   | { kind: "systemd"; unit?: string; isRoot?: boolean }
@@ -42,11 +47,13 @@ async function findComposeFile(probe: FileProbe, repoPath: string): Promise<stri
   return null;
 }
 
-async function composeProjectName(
-  probe: FileProbe,
-  composeFile: string,
-  repoPath: string,
-): Promise<string> {
+/**
+ * Returns the explicit top-level `name:` from a compose file, or `null` when
+ * Compose should derive the project name from the project directory. The
+ * directory basename is intentionally not used: Compose normalizes it and an
+ * explicit `-p` with an unnormalized name would target a different project.
+ */
+async function composeProjectName(probe: FileProbe, composeFile: string): Promise<string | null> {
   try {
     const text = await probe.read(composeFile, MAX_METADATA_BYTES);
     const parsed: unknown = parseYaml(text);
@@ -57,17 +64,16 @@ async function composeProjectName(
       }
     }
   } catch {
-    // An unreadable or invalid compose file still identifies a compose project
-    // by its directory; the build/restart command will report the real error.
+    // An unreadable or invalid compose file still identifies a compose project;
+    // the build/restart command will report the real error.
   }
 
-  const base = path.posix.basename(repoPath);
-  return base === "" || base === "/" ? "app" : base;
+  return null;
 }
 
-function composeBaseCommand(config: ComposeConfig): string {
-  const projectName = config.projectName.trim();
-  if (projectName === "" || projectName.includes("\0")) {
+function composeBaseCommand(config: ComposeCommandConfig): string {
+  const projectName = config.projectName === null ? null : config.projectName.trim();
+  if (projectName !== null && (projectName === "" || projectName.includes("\0"))) {
     throw new UpdaterError("CONFIG_INVALID", "compose project name must be a non-empty value");
   }
   if (config.configFiles.length === 0) {
@@ -75,19 +81,28 @@ function composeBaseCommand(config: ComposeConfig): string {
   }
 
   const workdir = assertSafeAbsolutePath(config.workdir, "compose workdir");
-  const files = config.configFiles
-    .map((file) => ` -f ${shellQuote(assertSafeAbsolutePath(file, "compose configFiles"))}`)
-    .join("");
+  const parts = ["docker", "compose"];
+  if (projectName !== null) {
+    parts.push("-p", shellQuote(projectName));
+  }
+  for (const file of config.configFiles) {
+    parts.push("-f", shellQuote(assertSafeAbsolutePath(file, "compose configFiles")));
+  }
+  parts.push("--project-directory", shellQuote(workdir));
 
-  return `docker compose -p ${shellQuote(projectName)}${files} --project-directory ${shellQuote(workdir)}`;
+  return parts.join(" ");
+}
+
+function buildComposeUpCommand(config: ComposeCommandConfig): string {
+  return `${composeBaseCommand(config)} up -d`;
 }
 
 /** Builds the exact, safely quoted command that recreates a compose project. */
 export function buildComposeRestartCommand(config: ComposeConfig): string {
-  return `${composeBaseCommand(config)} up -d`;
+  return buildComposeUpCommand(config);
 }
 
-function buildComposeBuildCommand(config: ComposeConfig): string {
+function buildComposeBuildCommand(config: ComposeCommandConfig): string {
   return `${composeBaseCommand(config)} build`;
 }
 
@@ -148,12 +163,11 @@ async function inferBuildCommand(
 
   const composeFile = await findComposeFile(probe, repoPath);
   if (composeFile !== null) {
-    const projectName = await composeProjectName(probe, composeFile, repoPath);
+    const projectName = await composeProjectName(probe, composeFile);
     return buildComposeBuildCommand({
       projectName,
       configFiles: [composeFile],
       workdir: repoPath,
-      buildServices: [],
     });
   }
 
@@ -229,16 +243,15 @@ async function inferRestart(
         return { kind: "compose", unit: null, project: null, command: null };
       }
 
-      const projectName = await composeProjectName(probe, composeFile, repoPath);
+      const projectName = await composeProjectName(probe, composeFile);
       return {
         kind: "compose",
         unit: null,
         project: projectName,
-        command: buildComposeRestartCommand({
+        command: buildComposeUpCommand({
           projectName,
           configFiles: [composeFile],
           workdir: repoPath,
-          buildServices: [],
         }),
       };
     }

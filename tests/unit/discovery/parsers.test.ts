@@ -335,7 +335,42 @@ describe("parseAptSimulation", () => {
         newVersion: "3.0.13-1~deb12u2",
         isSecurity: true,
       },
+      {
+        package: "perl",
+        currentVersion: "5.36.0-7+deb12u3",
+        newVersion: "5.36.0-7+deb12u3",
+        isSecurity: true,
+      },
+      {
+        package: "tar",
+        currentVersion: "1.34+dfsg-1",
+        newVersion: "1.34+dfsg-1.1",
+        isSecurity: false,
+      },
     ]);
+  });
+
+  it("parses trailing annotations after the closing parenthesis", () => {
+    expect(
+      parseAptSimulation("Inst perl [5.36.0-7] (5.37.0 Debian:12/stable [amd64]) [perl:amd64 ]"),
+    ).toEqual([
+      {
+        package: "perl",
+        currentVersion: "5.36.0-7",
+        newVersion: "5.37.0",
+        isSecurity: false,
+      },
+    ]);
+  });
+
+  it("throws instead of silently skipping an unparseable Inst line", () => {
+    for (const input of [
+      "Inst broken",
+      "Inst broken [1.0 (2.0 Debian:12/stable [amd64])",
+      "Inst broken (2.0 Debian:12/stable [amd64]",
+    ]) {
+      expect(() => parseAptSimulation(input)).toThrow(UpdaterError);
+    }
   });
 
   it("supports new packages without a current version", () => {
