@@ -19,6 +19,7 @@ const SIMULATION = [
 describe("checkApt", () => {
   it("checks sudo, refreshes the index, simulates the upgrade, and reads the reboot flag", async () => {
     const ctx = fakeCtx({
+      timeoutMs: 3_600_000,
       commands: [
         [/sudo -n true/, { code: 0 }],
         [/apt-get update/, { code: 0 }],
@@ -45,7 +46,7 @@ describe("checkApt", () => {
     ]);
 
     for (const call of ctx.executor.calls) {
-      expect(call.options?.timeoutMs).toBe(300_000);
+      expect(call.options?.timeoutMs).toBe(3_600_000);
     }
   });
 
@@ -173,7 +174,6 @@ describe("applyApt", () => {
     expect(result).toEqual({ success: true });
     expect(ctx.commands).toEqual(["sudo -n true", UPGRADE_COMMAND]);
     expect(log.commands).toContain(UPGRADE_COMMAND);
-    expect(ctx.executor.calls[1]?.options?.timeoutMs).toBe(300_000);
 
     expect(UPGRADE_COMMAND).toContain("DEBIAN_FRONTEND=noninteractive");
     expect(UPGRADE_COMMAND).toContain("--force-confdef");

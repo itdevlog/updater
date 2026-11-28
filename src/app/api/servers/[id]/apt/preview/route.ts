@@ -13,9 +13,10 @@ export interface ServerAptPreviewRouteContext {
 }
 
 /**
- * Returns the exact commands an apt apply would run. Preview is read-only.
- * Root is inferred from the configured SSH username because a fingerprint and
- * passwordless-sudo probe are only available over a live connection.
+ * Returns the command sequence an apt apply performs. Preview is read-only.
+ * The post-apply check repeats the sudo probe, so it is shown once here rather
+ * than as a literal duplicate. Root is inferred from the configured SSH
+ * username because privilege detection requires a live connection.
  */
 export async function GET(
   _request: Request,

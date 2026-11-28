@@ -79,9 +79,9 @@ export async function checkApt(ctx: ExecContext): Promise<AptCheckResult> {
 }
 
 /**
- * Returns the exact commands an apt apply would run. The upgrade is followed by
- * the same update/simulation/reboot probes that `checkApt` performs, so the
- * confirmation dialog shows the whole operation.
+ * Returns the command sequence for an apt apply. The post-apply `checkApt`
+ * repeats the passwordless-sudo probe; it is shown once here so the preview
+ * stays readable rather than claiming to be a literal transcript.
  */
 export function previewApt({ isRoot }: { isRoot: boolean }): CommandPreview[] {
   const steps: CommandPreview[] = [];

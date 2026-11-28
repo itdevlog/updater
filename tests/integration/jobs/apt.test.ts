@@ -3,7 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { AptApplyResult, AptCheckResult } from "@/lib/apt";
 import { createJob } from "@/lib/db/repositories/jobs";
 import { getJobLogText } from "@/lib/db/repositories/logs";
-import { listPackageUpdates } from "@/lib/db/repositories/packages";
+import {
+  listPackageUpdates,
+  replacePackageUpdates,
+  updatePackageCheckTimes,
+} from "@/lib/db/repositories/packages";
 import { createServer, getServer } from "@/lib/db/repositories/servers";
 import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
 import { UpdaterError } from "@/lib/errors";
@@ -77,7 +81,7 @@ function checkExecutor(
 }
 
 describe("executeJob apt_check", () => {
-  it("persists packages, timestamps, and rebootRequired with the 300 s budget", async () => {
+  it("persists packages, timestamps, and rebootRequired with the 3600 s budget", async () => {
     const db = createTestDb();
     const server = createTestServer(db);
     const job = createJob(db, { kind: "apt_check", serverId: server.id });
@@ -117,12 +121,81 @@ describe("executeJob apt_check", () => {
       "test -f /var/run/reboot-required",
     ]);
     for (const call of executor.calls) {
-      expect(call.options?.timeoutMs).toBe(300_000);
+      expect(call.options?.timeoutMs).toBe(3_600_000);
     }
 
     const text = getJobLogText(db, job.id);
     expect(text).toContain("Checking APT updates");
     expect(text).toContain("2 update");
+  });
+
+  it("replaces a previous package snapshot with an empty one when no updates remain", async () => {
+    const db = createTestDb();
+    const server = createTestServer(db);
+    replacePackageUpdates(
+      db,
+      server.id,
+      [{ package: "nginx", currentVersion: "1.24.0", newVersion: "1.26.0" }],
+      5_000,
+    );
+    updatePackageCheckTimes(db, server.id, { packagesCheckedAt: 5_000 });
+
+    const job = createJob(db, { kind: "apt_check", serverId: server.id });
+    const log = createLog(db, job.id);
+    const executor = checkExecutor("", 1);
+    const deps = makeDeps(db, { connect: async () => ({ executor }) });
+
+    await executeJob(deps, job, log);
+
+    expect(listPackageUpdates(db, server.id)).toEqual([]);
+    expect(getServer(db, server.id)).toMatchObject({
+      packagesCheckedAt: NOW,
+      lastAptCheckAt: NOW,
+      rebootRequired: false,
+    });
+  });
+
+  it("preserves the prior snapshot and packagesCheckedAt when the check fails", async () => {
+    const db = createTestDb();
+    const server = createTestServer(db);
+    replacePackageUpdates(
+      db,
+      server.id,
+      [
+        {
+          package: "nginx",
+          currentVersion: "1.24.0",
+          newVersion: "1.26.0",
+          isSecurity: true,
+        },
+      ],
+      5_000,
+    );
+    updatePackageCheckTimes(db, server.id, { packagesCheckedAt: 5_000 });
+
+    const job = createJob(db, { kind: "apt_check", serverId: server.id });
+    const log = createLog(db, job.id);
+    const executor = checkExecutor(undefined, 1, {
+      stderr: "E: Could not get lock /var/lib/dpkg/lock-frontend",
+      code: 100,
+    });
+    const deps = makeDeps(db, { connect: async () => ({ executor }) });
+
+    await expect(executeJob(deps, job, log)).rejects.toMatchObject({ code: "APT_LOCKED" });
+
+    expect(listPackageUpdates(db, server.id)).toMatchObject([
+      {
+        package: "nginx",
+        currentVersion: "1.24.0",
+        newVersion: "1.26.0",
+        isSecurity: true,
+        checkedAt: 5_000,
+      },
+    ]);
+    expect(getServer(db, server.id)).toMatchObject({
+      packagesCheckedAt: 5_000,
+      lastAptCheckAt: NOW,
+    });
   });
 
   it("fails on a locked apt but still stamps lastAptCheckAt", async () => {
@@ -234,7 +307,7 @@ describe("executeJob apt_apply", () => {
     ]);
   }
 
-  it("applies the exact upgrade and then rechecks with the 300 s check budget", async () => {
+  it("applies the exact upgrade and then rechecks within the 3600 s apt budget", async () => {
     const db = createTestDb();
     const server = createTestServer(db);
     const job = createJob(db, { kind: "apt_apply", serverId: server.id });
@@ -254,8 +327,8 @@ describe("executeJob apt_apply", () => {
 
     const upgradeCall = executor.calls[upgradeIndex];
     expect(upgradeCall?.options?.timeoutMs).toBe(3_600_000);
-    expect(executor.calls[updateIndex]?.options?.timeoutMs).toBe(300_000);
-    expect(executor.calls[simulateIndex]?.options?.timeoutMs).toBe(300_000);
+    expect(executor.calls[updateIndex]?.options?.timeoutMs).toBe(3_600_000);
+    expect(executor.calls[simulateIndex]?.options?.timeoutMs).toBe(3_600_000);
 
     expect(listPackageUpdates(db, server.id)).toHaveLength(2);
     expect(getServer(db, server.id)).toMatchObject({

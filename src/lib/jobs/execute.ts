@@ -461,7 +461,6 @@ async function executeAptApply(
   options: ExecuteJobOptions,
 ): Promise<void> {
   const now = options.now ?? deps.now ?? Date.now;
-  const checkedAt = now();
   const signal = options.signal ?? new AbortController().signal;
   const server = requireServer(deps, job);
   let executor: RemoteExecutor | null = null;
@@ -484,12 +483,8 @@ async function executeAptApply(
     log.info("APT upgrades applied");
 
     try {
-      const checkContext: ExecContext = {
-        ...execContext(executor, log, signal, "apt_check"),
-        // The apply job owns a 3600 s budget, but the recheck is a read-only
-        // apt check and keeps its own 300 s command budget.
-        timeoutMs: APT_CHECK_TIMEOUT_MS,
-      };
+      // The recheck uses the same 3600 s apt budget as the apply job.
+      const checkContext = execContext(executor, log, signal, "apt_check");
       const check = await (deps.checkApt ?? defaultCheckApt)(checkContext);
 
       if (check.errorCode !== undefined) {
@@ -497,6 +492,7 @@ async function executeAptApply(
           `Post-apply APT check failed: ${check.errorCode}: ${check.errorMessage ?? "unknown error"}`,
         );
       } else {
+        const checkedAt = now();
         const count = persistAptCheck(deps, server.id, check, checkedAt);
         updatePackageCheckTimes(deps.db, server.id, {
           packagesCheckedAt: checkedAt,

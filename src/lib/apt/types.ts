@@ -3,8 +3,8 @@ import type { ErrorCode } from "@/lib/errors";
 
 export type { PackageUpdateInfo } from "@/lib/discovery/types";
 
-/** Hard wall-clock budget for one read-only `apt_check` job. */
-export const APT_CHECK_TIMEOUT_MS = 300_000;
+/** Hard wall-clock budget for one apt operation (check or apply). */
+export const APT_CHECK_TIMEOUT_MS = 3_600_000;
 
 /** Hard wall-clock budget for one mutating `apt_apply` job. */
 export const APT_APPLY_TIMEOUT_MS = 3_600_000;
