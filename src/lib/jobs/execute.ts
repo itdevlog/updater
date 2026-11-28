@@ -1,6 +1,22 @@
+import {
+  APT_APPLY_TIMEOUT_MS,
+  APT_CHECK_TIMEOUT_MS,
+  applyApt as defaultApplyApt,
+  checkApt as defaultCheckApt,
+  type AptApplyResult,
+  type AptCheckResult,
+} from "@/lib/apt";
 import type { Database } from "@/lib/db/client";
 import type { JobRow } from "@/lib/db/schema";
-import { getServer, setServerCheckTimes, updateServerStatus } from "@/lib/db/repositories/servers";
+import { replacePackageUpdates, updatePackageCheckTimes } from "@/lib/db/repositories/packages";
+import type { PackageUpdateInput } from "@/lib/db/repositories/packages";
+import {
+  getServer,
+  setServerCheckTimes,
+  setServerRebootRequired,
+  updateServerStatus,
+} from "@/lib/db/repositories/servers";
+
 import type { ServerRow } from "@/lib/db/repositories/servers";
 import { getSettings } from "@/lib/db/repositories/settings";
 import {
@@ -21,13 +37,13 @@ import type { ExecContext, LogSink, RemoteExecutor } from "@/lib/ssh/types";
 import { strategyFor as defaultStrategyFor } from "@/lib/updaters";
 import type { UpdateStrategy } from "@/lib/updaters/types";
 
-/** Hard wall-clock budget for each job kind. Apply/apt values land in later tasks. */
+/** Hard wall-clock budget for each job kind. */
 export const JOB_TIMEOUTS: Record<JobKind, number> = {
   scan: 120_000,
   check: 300_000,
   apply: 1_800_000,
-  apt_check: 3_600_000,
-  apt_apply: 3_600_000,
+  apt_check: APT_CHECK_TIMEOUT_MS,
+  apt_apply: APT_APPLY_TIMEOUT_MS,
 };
 
 export type JobConnector = (
@@ -39,6 +55,10 @@ export type JobScan = (ctx: ExecContext, options: ScanOptions) => Promise<ScanRe
 
 export type JobStrategyFor = (service: Service) => UpdateStrategy;
 
+export type JobAptCheck = (ctx: ExecContext) => Promise<AptCheckResult>;
+
+export type JobAptApply = (ctx: ExecContext) => Promise<AptApplyResult>;
+
 /**
  * Everything `executeJob` touches is injectable so worker tests can run without
  * SSH. Real defaults are wired by `createJobDeps`.
@@ -48,6 +68,8 @@ export interface JobDeps {
   connect: JobConnector;
   scanServer: JobScan;
   strategyFor: JobStrategyFor;
+  checkApt?: JobAptCheck;
+  applyApt?: JobAptApply;
   settings?: Settings;
   now?: () => number;
 }
@@ -61,6 +83,8 @@ export interface CreateJobDepsOptions {
   connect?: JobConnector;
   scanServer?: JobScan;
   strategyFor?: JobStrategyFor;
+  checkApt?: JobAptCheck;
+  applyApt?: JobAptApply;
   settings?: Settings;
   now?: () => number;
   /** Directory holding SSH private keys; defaults to `KEYS_DIR` lazily. */
@@ -103,6 +127,8 @@ export function createJobDeps(
     connect: options.connect ?? defaultConnector(options.keysDir),
     scanServer: options.scanServer ?? defaultScanServer,
     strategyFor: options.strategyFor ?? defaultStrategyFor,
+    checkApt: options.checkApt ?? defaultCheckApt,
+    applyApt: options.applyApt ?? defaultApplyApt,
     settings: options.settings ?? settings,
     now: options.now ?? Date.now,
   };
@@ -352,6 +378,145 @@ export async function executeApply(
   }
 }
 
+function packageRows(packages: AptCheckResult["packages"]): PackageUpdateInput[] {
+  return packages.map((item) => ({
+    package: item.package,
+    // The schema stores a non-null current version; new packages have none.
+    currentVersion: item.currentVersion ?? "",
+    newVersion: item.newVersion,
+    isSecurity: item.isSecurity,
+  }));
+}
+
+/** Persists a successful apt check and returns the number of stored updates. */
+function persistAptCheck(
+  deps: JobDeps,
+  serverId: string,
+  result: AptCheckResult,
+  checkedAt: number,
+): number {
+  const rows = replacePackageUpdates(deps.db, serverId, packageRows(result.packages), checkedAt);
+  setServerRebootRequired(deps.db, serverId, result.rebootRequired);
+  return rows.length;
+}
+
+/**
+ * Runs a full apt check and records its result. The scheduler-facing
+ * `lastAptCheckAt` is stamped in `finally` even when the check fails, so a
+ * broken host is not re-queued on every scheduler tick. The package snapshot
+ * and `packagesCheckedAt` only advance on a successful check.
+ */
+async function executeAptCheck(
+  deps: JobDeps,
+  job: JobRow,
+  log: LogSink,
+  options: ExecuteJobOptions,
+): Promise<void> {
+  const now = options.now ?? deps.now ?? Date.now;
+  const checkedAt = now();
+  const signal = options.signal ?? new AbortController().signal;
+  const server = requireServer(deps, job);
+  let executor: RemoteExecutor | null = null;
+  let packagesChecked = false;
+
+  try {
+    executor = await connectForJob(deps, server, log, signal, now);
+    log.info(`Checking APT updates on ${server.name}`);
+
+    const result = await (deps.checkApt ?? defaultCheckApt)(
+      execContext(executor, log, signal, "apt_check"),
+    );
+
+    if (result.errorCode !== undefined) {
+      log.info(`APT check failed: ${result.errorCode}: ${result.errorMessage ?? "unknown error"}`);
+      throw new UpdaterError(result.errorCode, result.errorMessage ?? "APT check failed");
+    }
+
+    const count = persistAptCheck(deps, server.id, result, checkedAt);
+    packagesChecked = true;
+    log.info(
+      `APT check complete: ${count} update(s) available${result.rebootRequired ? ", reboot required" : ""}`,
+    );
+  } finally {
+    try {
+      executor?.close();
+    } finally {
+      updatePackageCheckTimes(deps.db, server.id, {
+        lastAptCheckAt: checkedAt,
+        ...(packagesChecked ? { packagesCheckedAt: checkedAt } : {}),
+      });
+    }
+  }
+}
+
+/**
+ * Applies apt upgrades and then performs a best-effort recheck in the same job.
+ * A failed recheck is logged but never turns a successful upgrade into a failed
+ * job. There is no automatic rollback or reboot.
+ */
+async function executeAptApply(
+  deps: JobDeps,
+  job: JobRow,
+  log: LogSink,
+  options: ExecuteJobOptions,
+): Promise<void> {
+  const now = options.now ?? deps.now ?? Date.now;
+  const checkedAt = now();
+  const signal = options.signal ?? new AbortController().signal;
+  const server = requireServer(deps, job);
+  let executor: RemoteExecutor | null = null;
+
+  try {
+    executor = await connectForJob(deps, server, log, signal, now);
+    log.info(`Applying APT updates on ${server.name}`);
+
+    const result = await (deps.applyApt ?? defaultApplyApt)(
+      execContext(executor, log, signal, "apt_apply"),
+    );
+
+    if (!result.success) {
+      throw new UpdaterError(
+        result.errorCode ?? "APT_FAILED",
+        result.errorMessage ?? "APT apply failed",
+      );
+    }
+
+    log.info("APT upgrades applied");
+
+    try {
+      const checkContext: ExecContext = {
+        ...execContext(executor, log, signal, "apt_check"),
+        // The apply job owns a 3600 s budget, but the recheck is a read-only
+        // apt check and keeps its own 300 s command budget.
+        timeoutMs: APT_CHECK_TIMEOUT_MS,
+      };
+      const check = await (deps.checkApt ?? defaultCheckApt)(checkContext);
+
+      if (check.errorCode !== undefined) {
+        log.info(
+          `Post-apply APT check failed: ${check.errorCode}: ${check.errorMessage ?? "unknown error"}`,
+        );
+      } else {
+        const count = persistAptCheck(deps, server.id, check, checkedAt);
+        updatePackageCheckTimes(deps.db, server.id, {
+          packagesCheckedAt: checkedAt,
+          lastAptCheckAt: checkedAt,
+        });
+        log.info(
+          `Post-apply APT check complete: ${count} update(s) remaining${check.rebootRequired ? ", reboot required" : ""}`,
+        );
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        throw error;
+      }
+      log.info(`Post-apply APT check failed: ${errorCodeOf(error)}: ${errorText(error)}`);
+    }
+  } finally {
+    executor?.close();
+  }
+}
+
 /**
  * Runs one claimed job. The worker owns status transitions and log lifecycle;
  * this function either resolves after a successful attempt or throws the error
@@ -374,8 +539,11 @@ export async function executeJob(
       await executeApply(deps, job, log, options);
       return;
     case "apt_check":
+      await executeAptCheck(deps, job, log, options);
+      return;
     case "apt_apply":
-      throw new UpdaterError("NOT_IMPLEMENTED", `Job kind "${job.kind}" is not implemented yet`);
+      await executeAptApply(deps, job, log, options);
+      return;
     default:
       throw new UpdaterError("INTERNAL", `Unknown job kind "${String(job.kind)}"`);
   }

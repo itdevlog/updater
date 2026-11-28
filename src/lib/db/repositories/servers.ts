@@ -138,6 +138,20 @@ export function updateServerStatus(
   return db.update(servers).set(values).where(eq(servers.id, id)).returning().get();
 }
 
+/** Updates the reboot-required flag after an apt check or apply. */
+export function setServerRebootRequired(
+  db: Database,
+  id: string,
+  rebootRequired: boolean,
+): ServerRow | undefined {
+  return db
+    .update(servers)
+    .set({ rebootRequired, updatedAt: Date.now() })
+    .where(eq(servers.id, id))
+    .returning()
+    .get();
+}
+
 export function setServerCheckTimes(
   db: Database,
   id: string,

@@ -336,18 +336,32 @@ describe("executeJob check", () => {
   });
 });
 
-describe("executeJob stubs", () => {
-  it.each(["apt_check", "apt_apply"] as const)(
-    "rejects %s jobs with NOT_IMPLEMENTED",
-    async (kind) => {
-      const db = createTestDb();
-      const server = createTestServer(db);
-      const job = createJob(db, { kind, serverId: server.id });
-      const log = createLog(db, job.id);
+describe("executeJob apt dispatch", () => {
+  it("runs apt_check jobs and records the apt check time", async () => {
+    const db = createTestDb();
+    const server = createTestServer(db);
+    const job = createJob(db, { kind: "apt_check", serverId: server.id });
+    const log = createLog(db, job.id);
 
-      await expect(executeJob(makeDeps(db), job, log)).rejects.toMatchObject({
-        code: "NOT_IMPLEMENTED",
-      });
-    },
-  );
+    await executeJob(makeDeps(db), job, log);
+
+    expect(getServer(db, server.id)).toMatchObject({
+      lastAptCheckAt: NOW,
+      packagesCheckedAt: NOW,
+    });
+  });
+
+  it("runs apt_apply jobs through the apply and recheck path", async () => {
+    const db = createTestDb();
+    const server = createTestServer(db);
+    const job = createJob(db, { kind: "apt_apply", serverId: server.id });
+    const log = createLog(db, job.id);
+
+    await expect(executeJob(makeDeps(db), job, log)).resolves.toBeUndefined();
+
+    expect(getServer(db, server.id)).toMatchObject({
+      lastAptCheckAt: NOW,
+      packagesCheckedAt: NOW,
+    });
+  });
 });
