@@ -7,9 +7,11 @@ coverage
 playwright-report
 test-results
 blob-report
+.e2e
 package-lock.json
 .superpowers
 docs
+drizzle
 .env
 .env.*
 .gitignore

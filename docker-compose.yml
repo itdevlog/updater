@@ -1,0 +1,36 @@
+services:
+  updater:
+    build: .
+    image: updater-dashboard:latest
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${APP_PORT:-3000}:${PORT:-3000}"
+    environment:
+      # Required secrets come from .env and are never baked into the image.
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SESSION_SECRET: ${SESSION_SECRET}
+      DATABASE_PATH: /app/data/updater.db
+      KEYS_DIR: /app/keys
+      MIGRATIONS_DIR: /app/drizzle
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      TIMEZONE: ${TIMEZONE:-UTC}
+      TZ: ${TZ:-UTC}
+      PORT: "${PORT:-3000}"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - ./data:/app/data
+      - ./keys:/app/keys:ro
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s

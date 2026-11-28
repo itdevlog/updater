@@ -13,6 +13,7 @@ const eslintConfig = defineConfig([
     "coverage/**",
     "playwright-report/**",
     "test-results/**",
+    ".e2e/**",
     "drizzle/**",
   ]),
 ]);

@@ -36,11 +36,7 @@ export async function POST(
       );
     }
     if (hasActiveJobForServer(db, id)) {
-      return jsonError(
-        "VALIDATION_ERROR",
-        "A job is already active for this server",
-        409,
-      );
+      return jsonError("VALIDATION_ERROR", "A job is already active for this server", 409);
     }
 
     const job = createJob(db, { kind: "scan", serverId: id, createdBy: "user" });

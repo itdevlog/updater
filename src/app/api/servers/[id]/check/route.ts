@@ -1,21 +1,13 @@
 import type { NextResponse } from "next/server";
 import { z } from "zod";
 
-import {
-  jsonError,
-  jsonOk,
-  jsonValidationError,
-  toErrorResponse,
-} from "@/lib/api/response";
+import { jsonError, jsonOk, jsonValidationError, toErrorResponse } from "@/lib/api/response";
 import { assertSameOrigin } from "@/lib/auth/origin";
 import { getDb } from "@/lib/db";
 import { createJob } from "@/lib/db/repositories/jobs";
 import { getServer } from "@/lib/db/repositories/servers";
 import { getServiceRow } from "@/lib/db/repositories/services";
-import {
-  hasActiveJobForServer,
-  hasActiveJobForService,
-} from "@/lib/jobs/queue";
+import { hasActiveJobForServer, hasActiveJobForService } from "@/lib/jobs/queue";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
