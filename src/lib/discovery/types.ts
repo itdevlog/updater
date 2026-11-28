@@ -89,6 +89,8 @@ export interface PackageUpdateInfo {
 /** Digest selected from `docker manifest inspect` for one architecture. */
 export interface DockerManifestInfo {
   digest: string;
+  /** Content (config) digest of the selected platform manifest, if present. */
+  configDigest: string | null;
   architecture: string | null;
   os: string | null;
 }

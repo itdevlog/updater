@@ -89,8 +89,8 @@ export class FakeExecutor implements RemoteExecutor {
     return result;
   }
 
-  readFile(path: string, maxBytes?: number): Promise<string> {
-    void maxBytes;
+  readFile(path: string, maxBytes?: number, options?: ExecOptions): Promise<string> {
+    void options;
     this.reads.push(path);
     if (!Object.hasOwn(this.files, path)) {
       return Promise.reject(new Error(`unexpected read of ${path}`));

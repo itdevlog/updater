@@ -12,6 +12,7 @@ import { getMaxLogSeq } from "@/lib/db/repositories/logs";
 import { getServer } from "@/lib/db/repositories/servers";
 import { getServiceRow } from "@/lib/db/repositories/services";
 import type { JobKind, JobStatus } from "@/lib/domain/job";
+import { isBuildFailedApply } from "@/lib/domain/job";
 import { formatDuration, jobDuration } from "@/lib/jobs/format";
 import { getLocale, t } from "@/lib/i18n/server";
 
@@ -139,6 +140,12 @@ export default async function JobDetailPage({ params }: { params: Promise<{ id: 
               </pre>
             </AlertDescription>
           ) : null}
+        </Alert>
+      ) : null}
+
+      {isBuildFailedApply(job.kind, job.errorCode) ? (
+        <Alert variant="destructive">
+          <AlertTitle>{t(locale, "jobs.detail.buildFailedFilesUpdated")}</AlertTitle>
         </Alert>
       ) : null}
 

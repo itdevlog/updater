@@ -35,7 +35,7 @@ export interface LogSink {
 export interface RemoteExecutor {
   exec(command: string, options?: ExecOptions): Promise<ExecResult>;
   stream(command: string, sink: LogSink, options?: ExecOptions): Promise<ExecResult>;
-  readFile(path: string, maxBytes?: number): Promise<string>;
+  readFile(path: string, maxBytes?: number, options?: ExecOptions): Promise<string>;
   isRoot: boolean;
   close(): void;
 }

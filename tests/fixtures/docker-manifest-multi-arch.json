@@ -10,7 +10,13 @@
         "os": "linux"
       }
     },
-    "SchemaV2Manifest": {}
+    "SchemaV2Manifest": {
+      "config": {
+        "digest": "sha256:amd64config",
+        "size": 900
+      },
+      "layers": []
+    }
   },
   {
     "Ref": "docker.io/library/nginx:latest",
@@ -23,7 +29,13 @@
         "os": "linux"
       }
     },
-    "SchemaV2Manifest": {}
+    "SchemaV2Manifest": {
+      "config": {
+        "digest": "sha256:arm64config",
+        "size": 901
+      },
+      "layers": []
+    }
   },
   {
     "Ref": "docker.io/library/nginx:latest",

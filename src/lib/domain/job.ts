@@ -51,6 +51,15 @@ export function isJobKind(value: string): value is JobKind {
   return (JOB_KINDS as readonly string[]).includes(value);
 }
 
+/**
+ * True when an apply job pulled source successfully but the subsequent build
+ * failed: files on the server are already updated while the service still runs
+ * the old version. Drives the extra warning on the job detail page.
+ */
+export function isBuildFailedApply(kind: string, errorCode: string | null): boolean {
+  return kind === "apply" && errorCode === "BUILD_FAILED";
+}
+
 export function isJobStatus(value: string): value is JobStatus {
   return (JOB_STATUSES as readonly string[]).includes(value);
 }

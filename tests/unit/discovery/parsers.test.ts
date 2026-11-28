@@ -427,6 +427,7 @@ describe("parseDockerManifest", () => {
 
     expect(parseDockerManifest(multi, "amd64")).toEqual({
       digest: "sha256:amd64digest",
+      configDigest: "sha256:amd64config",
       architecture: "amd64",
       os: "linux",
     });
@@ -443,6 +444,7 @@ describe("parseDockerManifest", () => {
   it("uses the digest of a single manifest", () => {
     expect(parseDockerManifest(jsonFixture("docker-manifest-single.json"), "amd64")).toEqual({
       digest: "sha256:singledigest",
+      configDigest: null,
       architecture: "amd64",
       os: "linux",
     });

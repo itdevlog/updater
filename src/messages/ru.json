@@ -95,6 +95,7 @@
   "jobs.description": "История заданий с журналами выполнения в реальном времени.",
   "jobs.detail.back": "К списку заданий",
   "jobs.detail.batch": "Пакет",
+  "jobs.detail.buildFailedFilesUpdated": "Исходные файлы на сервере уже обновлены, но сборка не удалась — сервис всё ещё работает на прежней версии.",
   "jobs.detail.created": "Создано",
   "jobs.detail.createdBy": "Создал",
   "jobs.detail.duration": "Длительность",

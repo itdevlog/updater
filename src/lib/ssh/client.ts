@@ -1,4 +1,4 @@
-import type { Client, ClientChannel } from "ssh2";
+import type { Client, ClientChannel, SFTPWrapper } from "ssh2";
 
 import { assertSafeAbsolutePath, shellQuote } from "@/lib/domain/command";
 import { UpdaterError } from "@/lib/errors";
@@ -108,50 +108,110 @@ export class SshRemoteExecutor implements RemoteExecutor {
     return this.#run(command, options, sink);
   }
 
-  async readFile(remotePath: string, maxBytes = DEFAULT_MAX_OUTPUT_BYTES): Promise<string> {
+  async readFile(
+    remotePath: string,
+    maxBytes = DEFAULT_MAX_OUTPUT_BYTES,
+    options: ExecOptions = {},
+  ): Promise<string> {
     const safePath = assertSafeAbsolutePath(remotePath, "path");
     const limit = Math.max(0, Math.trunc(maxBytes));
+    const timeoutMs = options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
+    const signal = options.signal ?? this.#signal;
 
     if (this.#closed) {
       throw commandFailed("executor is closed");
     }
+    if (signal?.aborted) {
+      throw abortedError(signal);
+    }
 
     return new Promise<string>((resolve, reject) => {
-      this.#client.sftp((sftpError, sftp) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      let sftp: SFTPWrapper | undefined;
+      let handle: Buffer | undefined;
+
+      const onAbort = () => {
+        fail(abortedError(signal as AbortSignal));
+      };
+      const onClientError = (error: Error) => {
+        fail(commandFailed(`SSH connection failed: ${error.message}`, error));
+      };
+      const onClientClose = () => {
+        fail(commandFailed("SSH connection closed"));
+      };
+
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener("abort", onAbort);
+        this.#client.removeListener("error", onClientError);
+        this.#client.removeListener("close", onClientClose);
+      };
+
+      const finish = (action: () => void) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        if (sftp !== undefined) {
+          const session = sftp;
+          if (handle !== undefined) {
+            session.close(handle, () => session.end());
+          } else {
+            session.end();
+          }
+        }
+        action();
+      };
+
+      const fail = (error: UpdaterError) => finish(() => reject(error));
+
+      timer = setTimeout(() => {
+        fail(
+          new UpdaterError(
+            "COMMAND_TIMEOUT",
+            `COMMAND_TIMEOUT: reading "${safePath}" did not finish within ${timeoutMs} ms`,
+          ),
+        );
+      }, timeoutMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.#client.on("error", onClientError);
+      this.#client.on("close", onClientClose);
+
+      this.#client.sftp((sftpError, sftpStream) => {
+        if (settled) {
+          sftpStream?.end();
+          return;
+        }
         if (sftpError) {
-          reject(commandFailed(`cannot open SFTP session: ${sftpError.message}`, sftpError));
+          fail(commandFailed(`cannot open SFTP session: ${sftpError.message}`, sftpError));
           return;
         }
 
-        let settled = false;
-        let handle: Buffer | undefined;
+        sftp = sftpStream;
 
-        const finish = (action: () => void) => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          if (handle) {
-            sftp.close(handle, () => sftp.end());
-          } else {
-            sftp.end();
-          }
-          action();
-        };
-        const fail = (error: UpdaterError) => finish(() => reject(error));
-
-        sftp.on("error", (error: Error) => {
+        sftpStream.on("error", (error: Error) => {
           fail(commandFailed(`SFTP session failed: ${error.message}`, error));
         });
 
-        sftp.open(safePath, "r", (openError, openedHandle) => {
+        sftpStream.open(safePath, "r", (openError, openedHandle) => {
+          if (settled) {
+            return;
+          }
           if (openError) {
             fail(commandFailed(`cannot open "${safePath}": ${openError.message}`, openError));
             return;
           }
           handle = openedHandle;
 
-          sftp.fstat(openedHandle, (statError, stats) => {
+          sftpStream.fstat(openedHandle, (statError, stats) => {
+            if (settled) {
+              return;
+            }
             if (statError) {
               fail(commandFailed(`cannot stat "${safePath}": ${statError.message}`, statError));
               return;
@@ -181,7 +241,7 @@ export class SshRemoteExecutor implements RemoteExecutor {
 
               const length = Math.min(64 * 1024, remaining);
               const buffer = Buffer.alloc(length);
-              sftp.read(openedHandle, buffer, 0, length, position, (readError, bytesRead) => {
+              sftpStream.read(openedHandle, buffer, 0, length, position, (readError, bytesRead) => {
                 if (settled) {
                   return;
                 }

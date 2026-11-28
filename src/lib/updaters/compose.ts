@@ -108,6 +108,27 @@ function isNotARepository(result: ExecResult): boolean {
   return /not a git repository/i.test(`${result.stderr}\n${result.stdout}`);
 }
 
+/**
+ * Probes whether `workdir` is inside a git work tree at apply time. Preview is
+ * synchronous and cannot probe, so its git steps are best-effort: when the
+ * workdir is not a git repository the git pull step is skipped at runtime and
+ * the plan proceeds straight to pull/build/up. Any other failure (for example
+ * git not installed) keeps the git steps so a real error still surfaces.
+ */
+async function isGitRepository(ctx: ExecContext, workdir: string): Promise<boolean> {
+  const result = await runUpdaterCommand(
+    ctx,
+    `git -C ${shellQuote(workdir)} rev-parse --is-inside-work-tree`,
+  );
+  if (result.code === 0) {
+    return result.stdout.trim() === "true";
+  }
+  if (isNotARepository(result)) {
+    return false;
+  }
+  return true;
+}
+
 function buildCheck(service: string, values: Omit<BuildCheck, "service">): BuildCheck {
   return { service, ...values };
 }
@@ -342,7 +363,28 @@ export async function applyCompose(
   log: LogSink,
 ): Promise<ApplyResult> {
   assertComposeService(service);
-  const steps = composeApplySteps(service);
+  const allSteps = composeApplySteps(service);
+
+  let steps: ApplyStep[] = allSteps;
+  if (service.config.buildServices.length > 0) {
+    const workdir = assertSafeAbsolutePath(service.config.workdir, "compose workdir");
+    let repo = true;
+    try {
+      repo = await isGitRepository(ctx, workdir);
+    } catch (error) {
+      if (ctx.signal.aborted) {
+        throw error;
+      }
+      // Keep the git steps on transport failure so the error still surfaces.
+      repo = true;
+    }
+    if (!repo) {
+      log.info("Working directory is not a git repository; skipping git pull");
+      steps = allSteps.filter(
+        (step) => step.role !== "check-dirty" && step.role !== "git-pull",
+      );
+    }
+  }
 
   try {
     return await runApplyPlan(ctx, log, steps, (step, result) => {

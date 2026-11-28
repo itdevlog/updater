@@ -117,6 +117,48 @@ describe("inspectImages", () => {
     expect(result.images[0]?.updateAvailable).toBe(false);
   });
 
+  it("reports ok for a multi-arch pull whose RepoDigests is the index digest but config digest matches", async () => {
+    const ctx = fakeCtx({
+      commands: [
+        [ARCH_COMMAND, { stdout: "amd64\n" }],
+        [
+          LOCAL_DIGEST_COMMAND,
+          { stdout: `["nginx@sha256:indexdigest"] sha256:amd64config` },
+        ],
+        [REMOTE_DIGEST_COMMAND, { stdout: multiArch }],
+      ],
+    });
+
+    const result = await inspectImages(ctx, ["nginx:1.25"]);
+
+    expect(result.status).toBe("ok");
+    expect(result.images[0]).toMatchObject({
+      image: "nginx:1.25",
+      localDigests: ["sha256:indexdigest"],
+      remoteDigest: "sha256:amd64digest",
+      updateAvailable: false,
+      status: "ok",
+    });
+  });
+
+  it("keeps update_available when neither the repo digest nor the config digest match", async () => {
+    const ctx = fakeCtx({
+      commands: [
+        [ARCH_COMMAND, { stdout: "amd64\n" }],
+        [
+          LOCAL_DIGEST_COMMAND,
+          { stdout: `["nginx@sha256:indexdigest"] sha256:oldconfig` },
+        ],
+        [REMOTE_DIGEST_COMMAND, { stdout: multiArch }],
+      ],
+    });
+
+    const result = await inspectImages(ctx, ["nginx:1.25"]);
+
+    expect(result.status).toBe("update_available");
+    expect(result.images[0]?.updateAvailable).toBe(true);
+  });
+
   it("uses the server architecture from docker info and normalizes x86_64", async () => {
     const ctx = fakeCtx({
       commands: [

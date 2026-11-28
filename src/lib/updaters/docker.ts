@@ -1,5 +1,10 @@
 import { shellQuote } from "@/lib/domain/command";
-import { parseDockerManifest, parseDockerRepoDigests } from "@/lib/discovery/parsers/docker";
+import {
+  parseDockerImageInspect,
+  parseDockerManifest,
+  parseDockerRepoDigests,
+  type LocalImageInfo,
+} from "@/lib/discovery/parsers/docker";
 import { UpdaterError } from "@/lib/errors";
 import {
   DEFAULT_EXEC_TIMEOUT_MS,
@@ -112,6 +117,27 @@ export async function getLocalDigests(ctx: ExecContext, image: string): Promise<
 }
 
 /**
+ * Reads a local image's repository digests together with its content (config)
+ * digest (`.Id`). The config digest is the fallback used for multi-arch pulls,
+ * where `RepoDigests` records the index/manifest-list digest rather than the
+ * per-platform manifest digest.
+ */
+export async function getLocalImageInfo(ctx: ExecContext, image: string): Promise<LocalImageInfo> {
+  const result = await runUpdaterCommand(
+    ctx,
+    `docker image inspect --format '{{json .RepoDigests}} {{.Id}}' ${shellQuote(image)}`,
+  );
+  if (result.code !== 0) {
+    throw new UpdaterError(
+      "COMMAND_FAILED",
+      `docker image inspect for "${image}" failed with exit code ${result.code}${failureDetail(result)}`,
+    );
+  }
+
+  return parseDockerImageInspect(result.stdout);
+}
+
+/**
  * Reads the remote digest for `image` and `arch` via `docker manifest inspect`.
  * Returns `null` when the manifest has no entry for the architecture (unknown
  * platform), and raises `COMMAND_FAILED` when the registry cannot be queried.
@@ -121,6 +147,25 @@ export async function getRemoteDigest(
   image: string,
   arch: string,
 ): Promise<string | null> {
+  return (await getRemoteImageInfo(ctx, image, arch)).digest;
+}
+
+/** Remote digest + content (config) digest selected for one architecture. */
+export interface RemoteImageInfo {
+  digest: string | null;
+  configDigest: string | null;
+}
+
+/**
+ * Reads the selected platform's manifest and config digests from
+ * `docker manifest inspect --verbose`. `digest` is `null` when the manifest has
+ * no entry for the architecture.
+ */
+export async function getRemoteImageInfo(
+  ctx: ExecContext,
+  image: string,
+  arch: string,
+): Promise<RemoteImageInfo> {
   const normalizedArch = normalizeArch(arch);
   const result = await runUpdaterCommand(
     ctx,
@@ -134,7 +179,10 @@ export async function getRemoteDigest(
   }
 
   const manifest = parseDockerManifest(result.stdout, normalizedArch);
-  return manifest?.digest ?? null;
+  return {
+    digest: manifest?.digest ?? null,
+    configDigest: manifest?.configDigest ?? null,
+  };
 }
 
 function unknownImage(image: string, localDigests: string[], error: string): ImageCheck {
@@ -208,14 +256,15 @@ export async function inspectImages(
   for (const image of unique) {
     let localDigests: string[] = [];
     try {
-      localDigests = await getLocalDigests(ctx, image);
+      const local = await getLocalImageInfo(ctx, image);
+      localDigests = local.digests;
       if (localDigests.length === 0) {
         checked.push(unknownImage(image, localDigests, "local image has no repository digests"));
         continue;
       }
 
-      const remoteDigest = await getRemoteDigest(ctx, image, resolvedArch);
-      if (remoteDigest === null) {
+      const remote = await getRemoteImageInfo(ctx, image, resolvedArch);
+      if (remote.digest === null) {
         checked.push(
           unknownImage(
             image,
@@ -226,11 +275,17 @@ export async function inspectImages(
         continue;
       }
 
-      const updateAvailable = !localDigests.includes(remoteDigest);
+      // Up to date when either a local repo digest matches the platform digest
+      // (single-arch pull) or the local config digest matches the platform
+      // config digest (multi-arch pull, where RepoDigests is the index digest).
+      const digestMatches = localDigests.includes(remote.digest);
+      const configMatches =
+        remote.configDigest !== null && remote.configDigest === local.configDigest;
+      const updateAvailable = !(digestMatches || configMatches);
       checked.push({
         image,
         localDigests,
-        remoteDigest,
+        remoteDigest: remote.digest,
         updateAvailable,
         status: updateAvailable ? "update_available" : "ok",
       });

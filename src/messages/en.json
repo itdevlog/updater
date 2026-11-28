@@ -95,6 +95,7 @@
   "jobs.description": "Job history with live execution logs.",
   "jobs.detail.back": "Back to jobs",
   "jobs.detail.batch": "Batch",
+  "jobs.detail.buildFailedFilesUpdated": "The source files on the server were already updated, but the build failed — the service is still running the previous version.",
   "jobs.detail.created": "Created",
   "jobs.detail.createdBy": "Created by",
   "jobs.detail.duration": "Duration",

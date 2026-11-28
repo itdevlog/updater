@@ -28,6 +28,10 @@ export interface MockSshServerOptions {
   files?: Record<string, string | Buffer>;
   /** Reject every authentication attempt to exercise SSH_AUTH_FAILED. */
   rejectAuth?: boolean;
+  /** Never respond to SFTP READ requests, to exercise client timeouts/aborts. */
+  hangSftpReads?: boolean;
+  /** Called when an SFTP READ request arrives (used to time a client abort). */
+  onSftpRead?: () => void;
 }
 
 export interface MockSshServer {
@@ -97,7 +101,10 @@ export async function startMockSshServer(options: MockSshServerOptions): Promise
 
         session.on("sftp", (acceptSftp) => {
           const sftp = acceptSftp();
-          serveSftp(sftp, files);
+          serveSftp(sftp, files, {
+            hangReads: options.hangSftpReads ?? false,
+            onRead: options.onSftpRead,
+          });
         });
       });
     });
@@ -167,7 +174,11 @@ async function handleCommand(
   }
 }
 
-function serveSftp(sftp: SFTPWrapper, files: Map<string, Buffer>): void {
+function serveSftp(
+  sftp: SFTPWrapper,
+  files: Map<string, Buffer>,
+  options: { hangReads: boolean; onRead?: () => void },
+): void {
   const handles = new Map<number, { path: string; content: Buffer }>();
   let nextHandle = 1;
 
@@ -185,6 +196,10 @@ function serveSftp(sftp: SFTPWrapper, files: Map<string, Buffer>): void {
   });
 
   sftp.on("READ", (reqid: number, handle: Buffer, offset: number, length: number) => {
+    options.onRead?.();
+    if (options.hangReads) {
+      return;
+    }
     const file = lookupHandle(handles, handle);
     if (!file) {
       sftp.status(reqid, SFTP_FAILURE);

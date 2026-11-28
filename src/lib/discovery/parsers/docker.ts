@@ -124,6 +124,34 @@ export function parseDockerRepoDigests(json: unknown): string[] {
   return [...digests];
 }
 
+/** Local image digests plus the content (config) digest from `.Id`. */
+export interface LocalImageInfo {
+  digests: string[];
+  configDigest: string | null;
+}
+
+/**
+ * Parses the combined output of
+ * `docker image inspect --format '{{json .RepoDigests}} {{.Id}}'`: the compact
+ * JSON array of repository digests followed by the `sha256:<hex>` config digest.
+ */
+export function parseDockerImageInspect(json: unknown): LocalImageInfo {
+  const text = typeof json === "string" ? json.trim() : "";
+  if (text === "") {
+    return { digests: [], configDigest: null };
+  }
+
+  const close = text.indexOf("]");
+  const digestsJson = close >= 0 ? text.slice(0, close + 1) : text;
+  const rest = close >= 0 ? text.slice(close + 1).trim() : "";
+  const configMatch = /^(sha256:\S+)$/.exec(rest);
+
+  return {
+    digests: parseDockerRepoDigests(digestsJson),
+    configDigest: configMatch?.[1] ?? null,
+  };
+}
+
 function descriptorOf(entry: Record<string, unknown>): Record<string, unknown> | null {
   for (const key of ["Descriptor", "descriptor"]) {
     const descriptor = entry[key];
@@ -164,6 +192,39 @@ function digestOf(
   return null;
 }
 
+/**
+ * Reads the content (config) digest of the selected platform. A single
+ * manifest stores it under `config.digest`; a `docker manifest inspect
+ * --verbose` multi-arch entry nests it under `SchemaV2Manifest.config.digest`
+ * or `OCIManifest.config.digest`.
+ */
+function configDigestOf(entry: Record<string, unknown>): string | null {
+  const direct = entry.config;
+  if (isRecord(direct)) {
+    const digest = stringField(direct, "digest");
+    if (digest !== null && digest !== "") {
+      return digest;
+    }
+  }
+
+  for (const key of ["SchemaV2Manifest", "OCIManifest"]) {
+    const manifest = entry[key];
+    if (!isRecord(manifest)) {
+      continue;
+    }
+    const config = manifest.config;
+    if (!isRecord(config)) {
+      continue;
+    }
+    const digest = stringField(config, "digest");
+    if (digest !== null && digest !== "") {
+      return digest;
+    }
+  }
+
+  return null;
+}
+
 function manifestInfo(
   entry: Record<string, unknown>,
   descriptor: Record<string, unknown> | null,
@@ -176,6 +237,7 @@ function manifestInfo(
   const platform = platformOf(entry, descriptor);
   return {
     digest,
+    configDigest: configDigestOf(entry),
     architecture: platform === null ? null : stringField(platform, "architecture"),
     os: platform === null ? null : stringField(platform, "os"),
   };

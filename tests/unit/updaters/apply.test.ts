@@ -83,6 +83,7 @@ function systemdService(config: Partial<SystemdConfig> = {}): Service {
 
 const GIT_STATUS = /git -C .* status --porcelain=v1$/;
 const GIT_PULL = /git -C .* pull --ff-only$/;
+const GIT_REV_PARSE = /git -C .* rev-parse --is-inside-work-tree/;
 const COMPOSE_PULL = /docker compose .* pull$/;
 const COMPOSE_BUILD = /docker compose .* build$/;
 const COMPOSE_UP = /docker compose .* up -d$/;
@@ -93,6 +94,7 @@ const SYSTEMD_STATUS = /systemctl status --no-pager -n 5/;
 
 function composeCommands(): FakeCommandSpec[] {
   return [
+    [GIT_REV_PARSE, { stdout: "true\n" }],
     [GIT_STATUS, { stdout: "" }],
     [GIT_PULL, { code: 0 }],
     [COMPOSE_PULL, { code: 0 }],
@@ -121,8 +123,37 @@ describe("applyCompose", () => {
     expect(result.success).toBe(true);
     expect(ctx.commands.join("\n")).toMatch(/pull[\s\S]*build[\s\S]*up -d/);
     expect(ctx.commands).toEqual([
+      "git -C '/srv/a b' rev-parse --is-inside-work-tree",
       "git -C '/srv/a b' status --porcelain=v1",
       "git -C '/srv/a b' pull --ff-only",
+      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' pull",
+      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' build",
+      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' up -d",
+      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' ps --format json",
+    ]);
+  });
+
+  it("skips the git steps and proceeds to pull/build/up when the workdir is not a git repository", async () => {
+    const service = composeService({ buildServices: ["web"] });
+    const ctx = fakeCtx({
+      commands: [
+        [GIT_REV_PARSE, { code: 128, stderr: "fatal: not a git repository" }],
+        [COMPOSE_PULL, { code: 0 }],
+        [COMPOSE_BUILD, { code: 0 }],
+        [COMPOSE_UP, { code: 0 }],
+        [COMPOSE_PS, { code: 0 }],
+      ],
+    });
+
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+
+    expect(result.success).toBe(true);
+    expect(ctx.commands.some((command) => command.includes("git pull"))).toBe(false);
+    expect(ctx.commands.some((command) => command.includes("git -C") && command.includes("status"))).toBe(
+      false,
+    );
+    expect(ctx.commands).toEqual([
+      "git -C '/srv/a b' rev-parse --is-inside-work-tree",
       "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' pull",
       "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' build",
       "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' up -d",
@@ -133,19 +164,26 @@ describe("applyCompose", () => {
   it("stops before any pull when the build worktree is dirty", async () => {
     const service = composeService({ buildServices: ["web"] });
     const ctx = fakeCtx({
-      commands: [[GIT_STATUS, { stdout: " M compose.yml\n" }]],
+      commands: [
+        [GIT_REV_PARSE, { stdout: "true\n" }],
+        [GIT_STATUS, { stdout: " M compose.yml\n" }],
+      ],
     });
 
     const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
 
     expect(result).toMatchObject({ success: false, errorCode: "GIT_DIRTY" });
-    expect(ctx.commands).toEqual(["git -C '/srv/a b' status --porcelain=v1"]);
+    expect(ctx.commands).toEqual([
+      "git -C '/srv/a b' rev-parse --is-inside-work-tree",
+      "git -C '/srv/a b' status --porcelain=v1",
+    ]);
   });
 
   it("maps a diverged fast-forward pull to GIT_DIVERGED", async () => {
     const service = composeService({ buildServices: ["web"] });
     const ctx = fakeCtx({
       commands: [
+        [GIT_REV_PARSE, { stdout: "true\n" }],
         [GIT_STATUS, { stdout: "" }],
         [GIT_PULL, { code: 1, stderr: "fatal: Not possible to fast-forward, aborting." }],
       ],
@@ -161,6 +199,7 @@ describe("applyCompose", () => {
     const service = composeService({ buildServices: ["web"] });
     const ctx = fakeCtx({
       commands: [
+        [GIT_REV_PARSE, { stdout: "true\n" }],
         [GIT_STATUS, { stdout: "" }],
         [GIT_PULL, { code: 1, stderr: "fatal: couldn't find remote ref main" }],
       ],
@@ -187,6 +226,7 @@ describe("applyCompose", () => {
     const service = composeService({ buildServices: ["web"] });
     const ctx = fakeCtx({
       commands: [
+        [GIT_REV_PARSE, { stdout: "true\n" }],
         [GIT_STATUS, { stdout: "" }],
         [GIT_PULL, { code: 0 }],
         [COMPOSE_PULL, { code: 0 }],
@@ -229,7 +269,7 @@ describe("applyCompose", () => {
     expect(result.success).toBe(true);
   });
 
-  it("previews exactly the commands apply executes", async () => {
+  it("previews exactly the commands apply executes (after the runtime git probe)", async () => {
     const service = composeService({ buildServices: ["web"] });
     if (service.type !== "compose") {
       throw new Error("expected compose service");
@@ -238,7 +278,10 @@ describe("applyCompose", () => {
 
     await strategyFor(service).apply(ctx, service, new FakeLogSink());
 
-    expect(previewCompose(service).map((item) => item.command)).toEqual(ctx.commands);
+    // The first command is the synchronous-preview-invisible git probe; the
+    // rest must match the preview exactly.
+    expect(ctx.commands[0]).toBe("git -C '/srv/a b' rev-parse --is-inside-work-tree");
+    expect(ctx.commands.slice(1)).toEqual(previewCompose(service).map((item) => item.command));
   });
 });
 

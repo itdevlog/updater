@@ -76,7 +76,7 @@ describe("container check strategy", () => {
       remoteDigest: "sha256:amd64digest",
     });
     expect(ctx.commands).toEqual([
-      "docker image inspect --format '{{json .RepoDigests}}' 'postgres:16'",
+      "docker image inspect --format '{{json .RepoDigests}} {{.Id}}' 'postgres:16'",
       "docker manifest inspect --verbose 'postgres:16'",
     ]);
   });
@@ -90,6 +90,23 @@ describe("container check strategy", () => {
     expect(result.status).toBe("ok");
     expect(result.updateAvailable).toBe(false);
     expect(result.currentVersion).toBe("sha256:amd64digest");
+    expect(result.availableVersion).toBe("sha256:amd64digest");
+  });
+
+  it("returns ok for a multi-arch pull when the local config digest matches the platform config digest", async () => {
+    const container = containerService();
+    const ctx = fakeCtx({
+      commands: [
+        [LOCAL_DIGEST, { stdout: `["postgres@sha256:indexdigest"] sha256:amd64config` }],
+        [REMOTE_DIGEST, { stdout: multiArch }],
+      ],
+    });
+
+    const result = await strategyFor(container).check(ctx, container);
+
+    expect(result.status).toBe("ok");
+    expect(result.updateAvailable).toBe(false);
+    expect(result.currentVersion).toBe("sha256:indexdigest");
     expect(result.availableVersion).toBe("sha256:amd64digest");
   });
 

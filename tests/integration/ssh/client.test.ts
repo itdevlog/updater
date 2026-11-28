@@ -468,6 +468,51 @@ describe("RemoteExecutor.readFile", () => {
     });
     executor.close();
   });
+
+  it("aborts an in-flight read when the AbortSignal fires", async () => {
+    let notifyRead: (() => void) | undefined;
+    const readReceived = new Promise<void>((resolve) => {
+      notifyRead = resolve;
+    });
+    const server = await startServer(responder(() => ({ stdout: "" })), {
+      files: { "/etc/os-release": "ID=debian\nVERSION_ID=12\n" },
+      hangSftpReads: true,
+      onSftpRead: () => notifyRead?.(),
+    });
+    const { executor } = await connectServer(
+      { ...input(server), hostKeyFingerprint: server.fingerprint },
+      { keysDir },
+    );
+    const controller = new AbortController();
+
+    const pending = executor.readFile("/etc/os-release", undefined, {
+      signal: controller.signal,
+    });
+    await readReceived;
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ code: "COMMAND_FAILED" });
+    executor.close();
+    await vi.waitFor(() => expect(server.activeConnections()).toBe(0));
+  });
+
+  it("rejects a stalled read with COMMAND_TIMEOUT and ends the SFTP session", async () => {
+    const server = await startServer(responder(() => ({ stdout: "" })), {
+      files: { "/etc/os-release": "ID=debian\nVERSION_ID=12\n" },
+      hangSftpReads: true,
+    });
+    const { executor } = await connectServer(
+      { ...input(server), hostKeyFingerprint: server.fingerprint },
+      { keysDir },
+    );
+
+    await expect(
+      executor.readFile("/etc/os-release", undefined, { timeoutMs: 50 }),
+    ).rejects.toMatchObject({ code: "COMMAND_TIMEOUT" });
+
+    executor.close();
+    await vi.waitFor(() => expect(server.activeConnections()).toBe(0));
+  });
 });
 
 describe("probeServer", () => {
