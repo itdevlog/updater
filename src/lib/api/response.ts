@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import type { ZodError } from "zod";
 
 import { isUpdaterError, type ErrorCode } from "@/lib/errors";
 
@@ -58,6 +59,34 @@ export function jsonError(
   status: number = statusForErrorCode(code),
 ): NextResponse<ApiErrorPayload> {
   return NextResponse.json({ error: { code, message } }, { status });
+}
+
+/**
+ * Reads a JSON request body, returning `undefined` for an empty or malformed
+ * body. Route handlers map that to the shared VALIDATION_ERROR response.
+ */
+export async function readJsonBody(request: Request): Promise<unknown | undefined> {
+  try {
+    return await request.json();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Converts the first Zod issue into the shared validation error envelope. The
+ * field path and message stay useful to the UI without echoing the payload.
+ */
+export function jsonValidationError(error: ZodError): NextResponse<ApiErrorPayload> {
+  const issue = error.issues[0];
+  const path = issue?.path.join(".");
+  const message = issue?.message ?? "Invalid request body";
+
+  return jsonError(
+    "VALIDATION_ERROR",
+    path === undefined || path === "" ? message : `${path}: ${message}`,
+    400,
+  );
 }
 
 /**
