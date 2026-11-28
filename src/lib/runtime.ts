@@ -33,6 +33,7 @@ export interface StartRuntimeOptions {
 interface RuntimeGlobal {
   __updaterRuntime?: AppRuntime;
   __updaterRuntimeStarting?: Promise<AppRuntime>;
+  __updaterRuntimeStopping?: Promise<void>;
 }
 
 const globals = globalThis as typeof globalThis & RuntimeGlobal;
@@ -93,6 +94,13 @@ async function boot(options: StartRuntimeOptions): Promise<AppRuntime> {
  * one SQLite handle.
  */
 export async function startRuntime(options: StartRuntimeOptions = {}): Promise<AppRuntime> {
+  // Serialize against an in-progress stop: a start requested while stopping
+  // must create a fresh runtime only after the old loops are fully stopped.
+  const stopping = globals.__updaterRuntimeStopping;
+  if (stopping !== undefined) {
+    await stopping;
+  }
+
   if (globals.__updaterRuntime !== undefined) {
     return globals.__updaterRuntime;
   }
@@ -118,17 +126,57 @@ export function getRuntime(): AppRuntime | undefined {
 }
 
 /**
- * Stops the scheduler and retention timers, drains in-flight jobs, and clears
- * the singleton. Safe to call more than once; intended for tests/shutdown.
+ * Stops everything the current runtime started. If a boot is still in flight,
+ * it is awaited first: its worker/scheduler/retention must never publish live
+ * timers after the stop promise resolves.
  */
-export async function stopRuntime(): Promise<void> {
+async function stopRuntimeNow(): Promise<void> {
   const runtime = globals.__updaterRuntime;
+  const starting = globals.__updaterRuntimeStarting;
+
   globals.__updaterRuntime = undefined;
   globals.__updaterRuntimeStarting = undefined;
 
-  if (runtime !== undefined) {
-    runtime.scheduler.stop();
-    runtime.retention.stop();
-    await runtime.worker.stop();
+  let booted: AppRuntime | undefined;
+  if (starting !== undefined) {
+    try {
+      booted = await starting;
+    } catch {
+      // A failed boot has no loops to stop.
+      booted = undefined;
+    }
+
+    // boot() publishes in its `.then`; remove that publication because this
+    // stop now owns the runtime.
+    if (globals.__updaterRuntime === booted) {
+      globals.__updaterRuntime = undefined;
+    }
   }
+
+  const target = runtime ?? booted;
+  if (target !== undefined) {
+    target.scheduler.stop();
+    target.retention.stop();
+    await target.worker.stop();
+  }
+}
+
+/**
+ * Stops the scheduler and retention timers, drains in-flight jobs, and clears
+ * the singleton. Joins a boot that is still in flight and is safe to call more
+ * than once; intended for tests/shutdown.
+ */
+export function stopRuntime(): Promise<void> {
+  const existing = globals.__updaterRuntimeStopping;
+  if (existing !== undefined) {
+    return existing;
+  }
+
+  const stopping = stopRuntimeNow().finally(() => {
+    if (globals.__updaterRuntimeStopping === stopping) {
+      globals.__updaterRuntimeStopping = undefined;
+    }
+  });
+  globals.__updaterRuntimeStopping = stopping;
+  return stopping;
 }

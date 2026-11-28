@@ -73,6 +73,28 @@ describe("startRuntime", () => {
     expect(runtime.db).toBe(db);
   });
 
+  it("waits for an in-flight boot before stopping so no loops survive", async () => {
+    const db = createTestDb();
+    const starting = startRuntime({ db, env: testEnv(), settings: DEFAULT_SETTINGS });
+    // Call stop before boot's promise callbacks have published the runtime.
+    const stopping = stopRuntime();
+
+    const runtime = await starting;
+    await stopping;
+
+    expect(getRuntime()).toBeUndefined();
+    expect(runtime.worker.isRunning()).toBe(false);
+    expect(runtime.scheduler.isRunning()).toBe(false);
+    expect(runtime.retention.isRunning()).toBe(false);
+
+    // A subsequent start after the stop still creates a fresh, running runtime.
+    const restarted = await startRuntime({ db, env: testEnv(), settings: DEFAULT_SETTINGS });
+    expect(restarted).not.toBe(runtime);
+    expect(restarted.worker.isRunning()).toBe(true);
+    expect(restarted.scheduler.isRunning()).toBe(true);
+    expect(restarted.retention.isRunning()).toBe(true);
+  });
+
   it("runs retention at startup", async () => {
     const db = createTestDb();
     const server = createServer(db, {
