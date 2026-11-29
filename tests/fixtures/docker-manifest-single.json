@@ -1,0 +1,13 @@
+{
+  "Ref": "docker.io/library/nginx:latest",
+  "Descriptor": {
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "digest": "sha256:singledigest",
+    "size": 999,
+    "platform": {
+      "architecture": "amd64",
+      "os": "linux"
+    }
+  },
+  "SchemaV2Manifest": {}
+}

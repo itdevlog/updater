@@ -1,0 +1,12 @@
+[
+  {
+    "Name": "demo",
+    "Status": "running(2)",
+    "ConfigFiles": "/srv/demo/compose.yml"
+  },
+  {
+    "Name": "stack",
+    "Status": "exited(1)",
+    "ConfigFiles": "/opt/stack/docker-compose.yml, /opt/stack/override.yml"
+  }
+]
