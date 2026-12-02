@@ -35,6 +35,7 @@ describe("settings repository", () => {
       logMaxBytes: 10485760,
       locale: "ru",
       timezone: "UTC",
+      scanNetworks: [],
     });
     expect(getSettings(database)).toEqual(DEFAULT_SETTINGS);
     expect(database.select().from(settings).all()).toHaveLength(0);

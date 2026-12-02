@@ -24,6 +24,7 @@ interface FormValues {
   logMaxBytes: string;
   locale: "ru" | "en";
   timezone: string;
+  scanNetworks: string;
 }
 
 export function SettingsForm({ initialSettings }: { initialSettings: Settings }) {
@@ -136,6 +137,17 @@ export function SettingsForm({ initialSettings }: { initialSettings: Settings })
               value={values.scanRoots}
             />
             <p className="text-muted-foreground text-xs">{t("settings.form.scanRootsHint")}</p>
+          </div>
+          <div className="space-y-1 sm:col-span-2">
+            <Label htmlFor="settings-scan-networks">{t("settings.form.scanNetworks")}</Label>
+            <Textarea
+              {...fieldProps("scanNetworks")}
+              id="settings-scan-networks"
+              onChange={(event) => update("scanNetworks", event.target.value)}
+              rows={3}
+              value={values.scanNetworks}
+            />
+            <p className="text-muted-foreground text-xs">{t("settings.form.scanNetworksHint")}</p>
           </div>
           <NumberField
             hint={t("settings.form.scanMaxDepthHint")}
@@ -279,6 +291,7 @@ function toFormValues(settings: Settings): FormValues {
     logMaxBytes: String(settings.logMaxBytes),
     locale: settings.locale,
     timezone: settings.timezone,
+    scanNetworks: settings.scanNetworks.map(({ cidr, port }) => `${cidr} ${port}`).join("\n"),
   };
 }
 

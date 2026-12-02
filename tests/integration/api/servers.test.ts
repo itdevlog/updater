@@ -19,9 +19,11 @@ import { createSessionToken, SESSION_COOKIE } from "@/lib/auth/session";
 import { getDb, type Database } from "@/lib/db";
 import { createServer, getServer, updateServerStatus } from "@/lib/db/repositories/servers";
 import { jobLogs, jobs, packageUpdates, servers, services } from "@/lib/db/schema";
+import { uploadKey } from "@/lib/ssh/key-store";
 import { startMockSshServer, type MockSshServer } from "../../helpers/ssh-server";
 
 const SECRET = "s".repeat(32);
+const ENCRYPTION_SECRET = "k".repeat(32);
 const MIGRATIONS_DIR = path.resolve(process.cwd(), "drizzle");
 const BASE_URL = "http://updater.local";
 
@@ -69,6 +71,7 @@ beforeAll(async () => {
 
   process.env.ADMIN_PASSWORD = "admin-password-123";
   process.env.SESSION_SECRET = SECRET;
+  process.env.KEY_ENCRYPTION_SECRET = ENCRYPTION_SECRET;
   process.env.DATABASE_PATH = path.join(dataDir, "updater.db");
   process.env.KEYS_DIR = keysDir;
   process.env.MIGRATIONS_DIR = MIGRATIONS_DIR;
@@ -296,6 +299,74 @@ describe("server create API", () => {
       tags: ["prod", "eu"],
     });
     expect(getServer(db, body.server.id)?.hostKeyFingerprint).toBe(fingerprint);
+    expect(server.authAttempts).toBeGreaterThan(0);
+    expect(server.commands.some((command) => command.includes("id -u"))).toBe(true);
+  });
+
+  it("authenticates a server with an encrypted key stored through the key metadata", async () => {
+    const server = await startServer();
+    const keyFile = `encrypted-${nanoid(8)}`;
+    const passphrase = "stored-passphrase";
+    uploadKey(db, keysDir, ENCRYPTION_SECRET, {
+      name: keyFile,
+      privateKey: utils.generateKeyPairSync("ed25519", {
+        passphrase,
+        cipher: "aes256-ctr",
+        rounds: 16,
+      }).private,
+      passphrase,
+    });
+    const fingerprint = await probeHost(server.port);
+
+    const response = await createServerRoute(
+      jsonRequest("/api/servers", {
+        name: "encrypted-server",
+        host: "127.0.0.1",
+        port: server.port,
+        username: "root",
+        keyFile,
+        hostKeyFingerprint: fingerprint,
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(server.authAttempts).toBeGreaterThan(0);
+    expect(server.commands.some((command) => command.includes("id -u"))).toBe(true);
+    expect(getServer(db, ((await response.json()) as ServerBody).server.id)?.keyFile).toBe(keyFile);
+  });
+
+  it("confirms a stored server with an encrypted key", async () => {
+    const server = await startServer();
+    const keyFile = `confirm-${nanoid(8)}`;
+    const passphrase = "confirm-passphrase";
+    uploadKey(db, keysDir, ENCRYPTION_SECRET, {
+      name: keyFile,
+      privateKey: utils.generateKeyPairSync("ed25519", {
+        passphrase,
+        cipher: "aes256-ctr",
+        rounds: 16,
+      }).private,
+      passphrase,
+    });
+    const row = insertServer({
+      name: "confirm-encrypted",
+      port: server.port,
+      keyFile,
+      hostKeyFingerprint: server.fingerprint,
+    });
+
+    const response = await confirmServerRoute(
+      jsonRequest(`/api/servers/${row.id}/confirm`, {
+        hostKeyFingerprint: server.fingerprint,
+      }),
+      routeContext(row.id),
+    );
+
+    expect(response.status).toBe(200);
+    expect(getServer(db, row.id)).toMatchObject({
+      hostKeyFingerprint: server.fingerprint,
+      status: "online",
+    });
     expect(server.authAttempts).toBeGreaterThan(0);
     expect(server.commands.some((command) => command.includes("id -u"))).toBe(true);
   });

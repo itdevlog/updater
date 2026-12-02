@@ -7,6 +7,7 @@ import type { Settings } from "@/lib/domain/settings";
 import { scanServer } from "@/lib/discovery";
 import { strategyFor } from "@/lib/updaters";
 import { connectServer } from "@/lib/ssh/connection";
+import { createKeyPassphraseResolver } from "@/lib/ssh/key-passphrase";
 import type { RemoteExecutor } from "@/lib/ssh/types";
 import type { JobDeps } from "./jobs/execute";
 import type { JobLogBus } from "./jobs/bus";
@@ -170,8 +171,9 @@ async function createRuntime(options: StartRuntimeOptions): Promise<AppRuntime> 
   return runtime;
 }
 
-function createDefaultDeps(db: Database, env: AppEnv): JobDeps {
+export function createDefaultDeps(db: Database, env: AppEnv): JobDeps {
   const settings = getSettings(db);
+  const keyPassphrase = createKeyPassphraseResolver(db, env.keyEncryptionSecret);
 
   return {
     db,
@@ -184,7 +186,7 @@ function createDefaultDeps(db: Database, env: AppEnv): JobDeps {
           keyFile: server.keyFile,
           hostKeyFingerprint: server.hostKeyFingerprint ?? "",
         },
-        { keysDir: env.keysDir },
+        { keysDir: env.keysDir, keyPassphrase },
         signal,
       );
 

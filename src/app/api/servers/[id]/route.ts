@@ -4,6 +4,7 @@ import { mutationRateLimiter } from "@/lib/auth/rate-limit";
 import { deleteServer, getServer, updateServer } from "@/lib/db/repositories/servers";
 import { UpdaterError } from "@/lib/errors";
 import { resolveKeyPath } from "@/lib/ssh/keys";
+import { withKeyLock } from "@/lib/ssh/key-lock";
 import { getServerRouteContext, rethrowConstraint } from "@/lib/servers/api";
 import { toServerDto } from "@/lib/servers/serialize";
 import { serverIdSchema, serverPatchSchema } from "@/lib/validation/server";
@@ -42,24 +43,28 @@ export const PATCH = apiHandler(
       (body.host !== undefined && body.host !== existing.host) ||
       (body.port !== undefined && body.port !== existing.port);
 
-    try {
-      const server = updateServer(db, params.id, {
-        ...body,
-        ...(identityChanged
-          ? {
-              hostKeyFingerprint: null,
-              // A stale mismatch/offline message described the old identity.
-              status: "unknown",
-              lastSeenAt: null,
-              lastError: null,
-            }
-          : {}),
-      });
+    const update = () => {
+      try {
+        return updateServer(db, params.id, {
+          ...body,
+          ...(identityChanged
+            ? {
+                hostKeyFingerprint: null,
+                // A stale mismatch/offline message described the old identity.
+                status: "unknown",
+                lastSeenAt: null,
+                lastError: null,
+              }
+            : {}),
+        });
+      } catch (error) {
+        return rethrowConstraint(error);
+      }
+    };
 
-      return jsonOk({ server: toServerDto(server) });
-    } catch (error) {
-      return rethrowConstraint(error);
-    }
+    const server = body.keyFile === undefined ? update() : await withKeyLock(body.keyFile, update);
+
+    return jsonOk({ server: toServerDto(server) });
   },
 );
 

@@ -2,6 +2,7 @@ import { apiHandler } from "@/lib/api/handler";
 import { jsonOk } from "@/lib/api/response";
 import { mutationRateLimiter } from "@/lib/auth/rate-limit";
 import { createServer, listServers } from "@/lib/db/repositories/servers";
+import { withKeyLock } from "@/lib/ssh/key-lock";
 import { resolveKeyPath } from "@/lib/ssh/keys";
 import {
   getServerRouteContext,
@@ -20,22 +21,28 @@ export const GET = apiHandler({}, async () => {
 export const POST = apiHandler(
   { body: serverCreateSchema, rateLimit: mutationRateLimiter },
   async ({ body }) => {
-    const { db, keysDir } = getServerRouteContext();
+    const { db, keysDir, keyPassphrase } = getServerRouteContext();
     const { hostKeyFingerprint, ...input } = body;
 
-    resolveKeyPath(keysDir, input.keyFile);
+    const server = await withKeyLock(input.keyFile, async () => {
+      resolveKeyPath(keysDir, input.keyFile);
 
-    const fingerprint = await verifyServerConnection({ ...input, hostKeyFingerprint }, keysDir);
+      const fingerprint = await verifyServerConnection(
+        { ...input, hostKeyFingerprint },
+        keysDir,
+        keyPassphrase,
+      );
 
-    try {
-      const server = createServer(db, {
-        ...input,
-        hostKeyFingerprint: fingerprint,
-      });
+      try {
+        return createServer(db, {
+          ...input,
+          hostKeyFingerprint: fingerprint,
+        });
+      } catch (error) {
+        return rethrowConstraint(error);
+      }
+    });
 
-      return jsonOk({ server: toServerDto(server) });
-    } catch (error) {
-      return rethrowConstraint(error);
-    }
+    return jsonOk({ server: toServerDto(server) });
   },
 );

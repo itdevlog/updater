@@ -22,6 +22,8 @@ export interface ApiHandlerOptions<TBody = undefined, TQuery = undefined, TParam
   body?: z.ZodType<TBody>;
   query?: z.ZodType<TQuery>;
   params?: z.ZodType<TParams>;
+  /** Reject JSON bodies whose UTF-8 byte length exceeds this limit. */
+  maxBodyBytes?: number;
   /** Force the Origin check for handlers that are mutations despite their method. */
   mutation?: boolean;
   rateLimit?: BucketedRateLimiter | RateLimitOptions;
@@ -74,7 +76,7 @@ export function apiHandler<TBody = undefined, TQuery = undefined, TParams = unde
       const body =
         options.body === undefined
           ? (undefined as TBody)
-          : parseInput(options.body, await readJson(request), "body");
+          : parseInput(options.body, await readJson(request, options.maxBodyBytes), "body");
 
       const params =
         options.params === undefined
@@ -88,11 +90,14 @@ export function apiHandler<TBody = undefined, TQuery = undefined, TParams = unde
   };
 }
 
-async function readJson(request: Request): Promise<unknown> {
+async function readJson(request: Request, maxBodyBytes?: number): Promise<unknown> {
   let text: string;
   try {
-    text = await request.text();
-  } catch {
+    text = await readText(request, maxBodyBytes);
+  } catch (error) {
+    if (error instanceof UpdaterError) {
+      throw error;
+    }
     throw new UpdaterError("VALIDATION_ERROR", "Invalid JSON body");
   }
 
@@ -105,6 +110,52 @@ async function readJson(request: Request): Promise<unknown> {
   } catch {
     throw new UpdaterError("VALIDATION_ERROR", "Invalid JSON body");
   }
+}
+
+/**
+ * Reads the body incrementally so a declared or chunked payload cannot consume
+ * unbounded memory. The limit is enforced in UTF-8 bytes, matching the wire
+ * representation rather than JavaScript string length.
+ */
+async function readText(request: Request, maxBodyBytes: number | undefined): Promise<string> {
+  if (maxBodyBytes === undefined) {
+    return request.text();
+  }
+
+  const declared = request.headers.get("content-length");
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > maxBodyBytes) {
+    throw bodyTooLarge();
+  }
+  if (request.body === null) {
+    return "";
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      total += value.byteLength;
+      if (total > maxBodyBytes) {
+        await reader.cancel();
+        throw bodyTooLarge();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
+}
+
+function bodyTooLarge(): UpdaterError {
+  return new UpdaterError("VALIDATION_ERROR", "Request body is too large");
 }
 
 function parseInput<T>(schema: z.ZodType<T>, value: unknown, label: string): T {

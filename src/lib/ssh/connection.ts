@@ -15,6 +15,8 @@ const KEEPALIVE_COUNT_MAX = 3;
 export interface ConnectServerDeps {
   keysDir: string;
   connectTimeoutMs?: number;
+  /** Resolves a stored passphrase for the key file, if one is configured. */
+  keyPassphrase?: (keyFile: string) => string | undefined;
 }
 
 export interface ProbeServerDeps {
@@ -35,7 +37,7 @@ export async function connectServer(
     throw abortedError();
   }
 
-  const privateKey = readPrivateKey(deps.keysDir, server.keyFile);
+  const credentials = readPrivateKey(deps.keysDir, server.keyFile, deps.keyPassphrase);
   const timeoutMs = bounded(deps.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
   const client = new Client();
   const executor = new SshExecutor(client);
@@ -168,7 +170,8 @@ export async function connectServer(
       host: server.host,
       port: server.port,
       username: server.username,
-      privateKey,
+      privateKey: credentials.privateKey,
+      ...(credentials.passphrase === undefined ? {} : { passphrase: credentials.passphrase }),
       readyTimeout: timeoutMs,
       keepaliveInterval: KEEPALIVE_INTERVAL_MS,
       keepaliveCountMax: KEEPALIVE_COUNT_MAX,
@@ -297,7 +300,11 @@ export async function probeServer(
   });
 }
 
-function readPrivateKey(keysDir: string, keyFile: string): Buffer {
+function readPrivateKey(
+  keysDir: string,
+  keyFile: string,
+  keyPassphrase?: (keyFile: string) => string | undefined,
+): { privateKey: Buffer; passphrase?: string } {
   const keyPath = resolveKeyPath(keysDir, keyFile);
   let contents: Buffer;
 
@@ -309,17 +316,18 @@ function readPrivateKey(keysDir: string, keyFile: string): Buffer {
     });
   }
 
-  const parsed = utils.parseKey(contents);
+  const passphrase = keyPassphrase?.(keyFile);
+  const parsed = utils.parseKey(contents, passphrase);
 
   if (parsed instanceof Error || !parsed.isPrivateKey()) {
     throw new UpdaterError(
       "KEY_DECRYPT_FAILED",
-      `SSH key "${keyFile}" could not be decrypted; passphrase-protected keys are not supported`,
+      `SSH key "${keyFile}" could not be decrypted; upload the key through the SSH keys page`,
       parsed instanceof Error ? { cause: parsed } : undefined,
     );
   }
 
-  return contents;
+  return { privateKey: contents, passphrase };
 }
 
 function connectionFailure(

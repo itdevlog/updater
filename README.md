@@ -21,8 +21,10 @@ confirmed command plan.
   never contacted and remain `unknown`, so image strings cannot reach internal
   HTTPS services. Manifest and token responses are size-capped and redirects
   are restricted to the same allowlisted host.
-- SSH private keys live only as files in `KEYS_DIR`; the database stores only the
-  key file name. Keys must be owned by the runtime user with mode `0600`.
+- SSH private keys live only as files in `KEYS_DIR`; the database stores only
+  the key file name and optional metadata. Encrypted passphrases are stored in
+  SQLite with AES-256-GCM and are never returned by the API. Keys must be owned
+  by the runtime user with mode `0600`.
 - Trust on first use (TOFU): the first probe is host-key-only. A server is saved
   only after the administrator confirms the SHA256 fingerprint out of band. A
   changed host key blocks authentication and every remote command until a new
@@ -33,8 +35,10 @@ confirmed command plan.
 - Docker Engine and Docker Compose v2 for deployment.
 - Node.js 22 for development, tests and E2E.
 - Network SSH access from the Updater host to every managed server.
-- An SSH private key per credential, placed in `KEYS_DIR` (passphrase-protected
-  keys are not supported).
+- An SSH private key per credential. Upload keys through the **SSH keys**
+  (`/keys`) page or place unencrypted files directly in `KEYS_DIR`.
+  Passphrase-protected keys must be uploaded through the UI so the passphrase
+  can be stored encrypted.
 
 ## Configuration
 
@@ -47,16 +51,17 @@ Required:
 
 Optional application variables:
 
-| Variable         | Default                | Meaning                                                       |
-| ---------------- | ---------------------- | ------------------------------------------------------------- |
-| `DATABASE_PATH`  | `/app/data/updater.db` | SQLite database path.                                         |
-| `KEYS_DIR`       | `/app/keys`            | Directory containing SSH private keys.                        |
-| `MIGRATIONS_DIR` | `/app/drizzle`         | Drizzle migration folder shipped in the image.                |
-| `TZ`             | `UTC`                  | Scheduler timezone (IANA name).                               |
-| `COOKIE_SECURE`  | `true`                 | Secure flag on the session cookie. Use `true` with HTTPS.     |
-| `TRUST_PROXY`    | `false`                | Trust one reverse proxy for `X-Forwarded-For`/proto.          |
-| `PORT`           | `3000`                 | Application listen port inside the container.                 |
-| `LOG_LEVEL`      | `info`                 | `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. |
+| Variable                | Default                | Meaning                                                       |
+| ----------------------- | ---------------------- | ------------------------------------------------------------- |
+| `DATABASE_PATH`         | `/app/data/updater.db` | SQLite database path.                                         |
+| `KEYS_DIR`              | `/app/keys`            | Directory containing SSH private keys.                        |
+| `KEY_ENCRYPTION_SECRET` | `SESSION_SECRET`       | Optional >= 32 char secret for stored SSH passphrases.        |
+| `MIGRATIONS_DIR`        | `/app/drizzle`         | Drizzle migration folder shipped in the image.                |
+| `TZ`                    | `UTC`                  | Scheduler timezone (IANA name).                               |
+| `COOKIE_SECURE`         | `true`                 | Secure flag on the session cookie. Use `true` with HTTPS.     |
+| `TRUST_PROXY`           | `false`                | Trust one reverse proxy for `X-Forwarded-For`/proto.          |
+| `PORT`                  | `3000`                 | Application listen port inside the container.                 |
+| `LOG_LEVEL`             | `info`                 | `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. |
 
 Compose-only variables (not read by the app process):
 
@@ -73,6 +78,7 @@ Compose's `${VAR:?}` interpolation refuses to start with an unset or empty value
 cp .env.example .env
 openssl rand -base64 24   # paste the output into ADMIN_PASSWORD (>= 12 chars)
 openssl rand -base64 48   # paste the output into SESSION_SECRET (>= 32 chars)
+openssl rand -base64 48   # optional: paste into KEY_ENCRYPTION_SECRET (>= 32 chars)
 chmod 600 .env
 ```
 
@@ -128,9 +134,21 @@ client IPs for rate limiting, set `TRUST_PROXY=true`.
 
 ### Adding SSH keys
 
-The container runs as uid/gid 1001. Install the directory and key with that
-ownership and restrictive modes, otherwise the app cannot read the key and
-reports `KEY_NOT_FOUND`:
+The recommended path is the **SSH keys** page (`/keys`). It accepts a file or
+pasted private key, an optional passphrase, and lists only safe metadata. The
+private key is written to `KEYS_DIR` with mode `0600`; key contents and
+passphrases are never returned by the API. A key that is used by a server cannot
+be deleted until that server is changed or removed.
+
+Encrypted passphrases are stored in SQLite using AES-256-GCM. The encryption key
+is derived with HKDF-SHA256 from `KEY_ENCRYPTION_SECRET`, or from
+`SESSION_SECRET` when it is unset. Changing that secret makes existing stored
+passphrases unreadable; upload those keys again to continue using them. The
+database backup therefore contains encrypted passphrases.
+
+You can still install an unencrypted key manually. The container runs as
+uid/gid 1001. Install the directory and key with that ownership and restrictive
+modes, otherwise the app cannot read the key and reports `KEY_NOT_FOUND`:
 
 ```bash
 sudo install -d -m 700 -o 1001 -g 1001 keys
@@ -148,10 +166,37 @@ and group/world-readable keys are rejected. After adding a server, compare the
 proposed SHA256 fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
 run on the managed host, then confirm it in the UI.
 
+### LAN server discovery
+
+Settings → Discovery → **Scan networks** accepts one `CIDR [PORT]` pair per
+line; the port defaults to `22` when omitted. Up to eight unique pairs are
+stored and normalized to the network address. Only private, loopback and
+link-local IPv4 ranges are allowed, and the prefix must be `/24`–`/32`:
+
+```text
+192.168.1.0/24 22
+10.10.0.0/24 2222
+```
+
+The add-server dialog offers **Network scan** only for a new server. It can scan
+exactly the configured `CIDR:PORT` pairs; arbitrary networks, ports and parallel
+scans are rejected. The scan only opens TCP connections and never sends SSH
+keys, authenticates or reads banners. Results are candidates, not trusted
+servers: selecting a host only fills the host and port, after which the normal
+host-key probe and explicit fingerprint confirmation are still required. Results
+are not stored.
+
+Scanning runs from the application container through the Docker bridge. Outbound
+access to the target LAN must be allowed; a host firewall that drops those
+connections produces an empty result rather than an error. Host networking is
+not required. There is no environment variable for scan networks — configure
+them in Settings.
+
 ## Backups
 
 SQLite runs in WAL mode. Back up with SQLite's online backup command, not by
-copying a live database file:
+copying a live database file. The database backup includes encrypted SSH
+passphrases, so protect it together with the encryption secret:
 
 ```bash
 mkdir -p backups
@@ -178,7 +223,8 @@ npm run dev
 
 Required environment for local runs: `ADMIN_PASSWORD`, `SESSION_SECRET`, and
 usually `COOKIE_SECURE=false` plus `DATABASE_PATH`/`KEYS_DIR` pointing at local
-directories. The app applies pending Drizzle migrations at startup.
+directories. `KEY_ENCRYPTION_SECRET` is optional and falls back to
+`SESSION_SECRET`. The app applies pending Drizzle migrations at startup.
 
 Verification commands:
 

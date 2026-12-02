@@ -54,6 +54,56 @@ describe("settingsFormSchema", () => {
       false,
     );
   });
+
+  it("converts scan network textarea lines with a default port of 22", () => {
+    const parsed = settingsFormSchema.parse({
+      ...DEFAULT_SETTINGS,
+      scanNetworks: "\n192.168.1.42/24\n  10.10.0.0/24 2222  \n\t169.254.1.1/32\t\n",
+    });
+
+    expect(parsed.scanNetworks).toEqual([
+      { cidr: "192.168.1.0/24", port: 22 },
+      { cidr: "10.10.0.0/24", port: 2222 },
+      { cidr: "169.254.1.1/32", port: 22 },
+    ]);
+  });
+
+  it("normalizes an array of scan networks sent as JSON", () => {
+    const parsed = settingsFormSchema.parse({
+      ...DEFAULT_SETTINGS,
+      scanNetworks: [{ cidr: "192.168.1.99/24", port: 22 }],
+    });
+
+    expect(parsed.scanNetworks).toEqual([{ cidr: "192.168.1.0/24", port: 22 }]);
+  });
+
+  it("treats an empty scan network textarea as no networks", () => {
+    const parsed = settingsFormSchema.parse({ ...DEFAULT_SETTINGS, scanNetworks: "\n \n" });
+
+    expect(parsed.scanNetworks).toEqual([]);
+  });
+
+  it.each([
+    ["a too-wide network", "192.168.1.0/23 22"],
+    ["a public network", "8.8.8.0/24 22"],
+    ["IPv6", "::1/128 22"],
+    ["an invalid port", "192.168.1.0/24 0"],
+    ["a non-numeric port", "192.168.1.0/24 ssh"],
+    ["too many columns", "192.168.1.0/24 22 extra"],
+    ["duplicate normalized entries", "192.168.1.1/24 22\n192.168.1.2/24 22"],
+    [
+      "more than eight entries",
+      Array.from({ length: 9 }, (_, index) => `192.168.${index}.0/24 22`).join("\n"),
+    ],
+  ])("rejects scan network text with %s", (_label, scanNetworks) => {
+    expect(settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, scanNetworks }).success).toBe(false);
+  });
+
+  it("accepts scan networks in a partial settings patch", () => {
+    expect(settingsPatchSchema.parse({ scanNetworks: "192.168.1.42/24" })).toEqual({
+      scanNetworks: [{ cidr: "192.168.1.0/24", port: 22 }],
+    });
+  });
 });
 
 describe("settingsPatchSchema", () => {

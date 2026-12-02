@@ -31,6 +31,8 @@ export interface MockSshServerOptions {
   files?: Record<string, string | Buffer>;
   /** Pre-generated OpenSSH ed25519 private key. */
   hostKey?: string;
+  /** Delay successful public-key acceptance to exercise in-flight races. */
+  authDelayMs?: number;
 }
 
 export interface MockSshServer {
@@ -217,7 +219,19 @@ export async function startMockSshServer(
           authAttempts += 1;
 
           if (context.method === "publickey") {
-            context.accept();
+            const accept = (): void => {
+              try {
+                context.accept();
+              } catch {
+                // The peer may have gone away while the test delayed auth.
+              }
+            };
+
+            if (options.authDelayMs !== undefined && options.authDelayMs > 0) {
+              setTimeout(accept, options.authDelayMs);
+            } else {
+              accept();
+            }
           } else {
             context.reject(["publickey"]);
           }

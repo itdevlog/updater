@@ -203,6 +203,19 @@ export const settings = sqliteTable("settings", {
   updatedAt: integer("updatedAt").notNull(),
 });
 
+/**
+ * Metadata for SSH private keys that live as files in `KEYS_DIR`. The private
+ * key itself is never stored in SQLite; only an optional AES-256-GCM encrypted
+ * passphrase is persisted here.
+ */
+export const sshKeys = sqliteTable("ssh_keys", {
+  name: text("name").primaryKey(),
+  keyType: text("keyType"),
+  passphraseEncrypted: text("passphraseEncrypted"),
+  createdAt: integer("createdAt").notNull(),
+  updatedAt: integer("updatedAt").notNull(),
+});
+
 export type ServerRow = typeof servers.$inferSelect;
 export type NewServerRow = typeof servers.$inferInsert;
 export type ServiceRow = typeof services.$inferSelect;
@@ -212,3 +225,5 @@ export type PackageUpdateRow = typeof packageUpdates.$inferSelect;
 export type ServiceCheckRow = typeof serviceChecks.$inferSelect;
 export type BatchItemRow = typeof batchItems.$inferSelect;
 export type SettingsRow = typeof settings.$inferSelect;
+export type SshKeyRow = typeof sshKeys.$inferSelect;
+export type NewSshKeyRow = typeof sshKeys.$inferInsert;

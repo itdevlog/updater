@@ -2,11 +2,14 @@ import { loadEnv } from "@/lib/config/env";
 import { getDb, type Database } from "@/lib/db";
 import { UpdaterError } from "@/lib/errors";
 import { connectServer } from "@/lib/ssh/connection";
+import { createKeyPassphraseResolver, type KeyPassphraseResolver } from "@/lib/ssh/key-passphrase";
 import type { ServerConnectionInput } from "@/lib/ssh/types";
 
 export interface ServerRouteContext {
   db: Database;
   keysDir: string;
+  keyEncryptionSecret: string;
+  keyPassphrase: KeyPassphraseResolver;
 }
 
 export interface ServerFingerprintState {
@@ -34,11 +37,17 @@ export function assertServerConfirmed(
   requireConfirmedFingerprint(server);
 }
 
-/** Resolves the single-process DB and the configured read-only keys directory. */
+/** Resolves the single-process DB and the configured keys directory. */
 export function getServerRouteContext(): ServerRouteContext {
   const env = loadEnv();
+  const db = getDb();
 
-  return { db: getDb(), keysDir: env.keysDir };
+  return {
+    db,
+    keysDir: env.keysDir,
+    keyEncryptionSecret: env.keyEncryptionSecret,
+    keyPassphrase: createKeyPassphraseResolver(db, env.keyEncryptionSecret),
+  };
 }
 
 /**
@@ -49,8 +58,9 @@ export function getServerRouteContext(): ServerRouteContext {
 export async function verifyServerConnection(
   server: ServerConnectionInput & { hostKeyFingerprint: string },
   keysDir: string,
+  keyPassphrase?: (keyFile: string) => string | undefined,
 ): Promise<string> {
-  const connection = await connectServer(server, { keysDir });
+  const connection = await connectServer(server, { keysDir, keyPassphrase });
 
   try {
     return connection.fingerprint;
