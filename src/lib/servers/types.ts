@@ -1,10 +1,15 @@
+export type ServerAuthMethod = "key" | "password";
+
 export interface ServerDto {
   id: string;
   name: string;
   host: string;
   port: number;
   username: string;
-  keyFile: string;
+  authMethod: ServerAuthMethod;
+  keyFile: string | null;
+  /** True when an encrypted password is stored; the password itself is never exposed. */
+  hasPassword: boolean;
   hostKeyFingerprint: string | null;
   tags: string[];
   osName: string | null;

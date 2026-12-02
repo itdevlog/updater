@@ -22,6 +22,9 @@ describe("createLogger", () => {
         cookie: "updater_session=secret-cookie",
         authorization: "Bearer secret-token",
         password: "secret-password",
+        sshPassword: "secret-ssh-password",
+        passwordEncrypted: "v1:secret:ciphertext",
+        credentials: { password: "nested-secret-password" },
         env: { ADMIN_PASSWORD: "secret-admin-password" },
         requestBody: { sessionSecret: "secret-session" },
         privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----",
@@ -39,6 +42,9 @@ describe("createLogger", () => {
       "cookie",
       "authorization",
       "password",
+      "sshPassword",
+      "passwordEncrypted",
+      "credentials",
       "env",
       "requestBody",
       "privateKey",
@@ -48,6 +54,9 @@ describe("createLogger", () => {
     }
     expect(raw).not.toContain("secret-cookie");
     expect(raw).not.toContain("secret-token");
+    expect(raw).not.toContain("secret-ssh-password");
+    expect(raw).not.toContain("nested-secret-password");
+    expect(raw).not.toContain("v1:secret:ciphertext");
     expect(raw).not.toContain("secret-admin-password");
     expect(raw).not.toContain("remote secret output");
   });

@@ -25,7 +25,13 @@ import {
   serverFormShowsScanTab,
   type ServerFormTab,
 } from "@/lib/servers/scan-ui";
-import type { KeyFileDto, ServerDto } from "@/lib/servers/types";
+import {
+  initialServerAuthState,
+  serverAuthFormError,
+  serverAuthPayload,
+  serverIdentityCredentialConflict,
+} from "@/lib/servers/auth-form";
+import type { KeyFileDto, ServerAuthMethod, ServerDto } from "@/lib/servers/types";
 import { serverAfterPatchConfirm } from "@/lib/servers/ui-state";
 import { FingerprintDialog } from "./FingerprintDialog";
 
@@ -66,7 +72,12 @@ export function ServerFormDialog({
   const [host, setHost] = useState(server?.host ?? "");
   const [portText, setPortText] = useState(String(server?.port ?? 22));
   const [username, setUsername] = useState(server?.username ?? "");
+  const [authMethod, setAuthMethod] = useState<ServerAuthMethod>(
+    initialServerAuthState(server).authMethod,
+  );
   const [keyFile, setKeyFile] = useState(server?.keyFile ?? keys[0]?.name ?? "");
+  const [password, setPassword] = useState(initialServerAuthState(server).password);
+  const [showPassword, setShowPassword] = useState(false);
   const [tagsText, setTagsText] = useState(server?.tags.join(", ") ?? "");
   const [pending, setPending] = useState<PendingState>("idle");
   const [errorKey, setErrorKey] = useState<string | null>(null);
@@ -99,8 +110,21 @@ export function ServerFormDialog({
       setErrorKey("servers.form.invalidPort");
       return false;
     }
-    if (keyFile.length === 0) {
-      setErrorKey("servers.form.noKeys");
+    const conflict = serverIdentityCredentialConflict({
+      server,
+      identityChanged,
+      authMethod,
+      keyFile,
+      password,
+    });
+    if (conflict !== null) {
+      setErrorKey(conflict);
+      return false;
+    }
+
+    const authError = serverAuthFormError({ server, authMethod, keyFile, password });
+    if (authError !== null) {
+      setErrorKey(authError);
       return false;
     }
 
@@ -113,12 +137,24 @@ export function ServerFormDialog({
       host: host.trim(),
       port,
       username: username.trim(),
-      keyFile,
+      ...serverAuthPayload({ authMethod, keyFile, password }),
       tags: tagsText
         .split(",")
         .map((tag) => tag.trim())
         .filter((tag) => tag.length > 0),
     };
+  }
+
+  function clearPassword() {
+    setPassword("");
+    setShowPassword(false);
+  }
+
+  function handleOpenChange(nextOpen: boolean) {
+    if (!nextOpen) {
+      clearPassword();
+    }
+    onOpenChange(nextOpen);
   }
 
   async function probe() {
@@ -174,7 +210,7 @@ export function ServerFormDialog({
   function complete(saved: ServerDto) {
     closeFingerprint();
     onSaved(saved);
-    onOpenChange(false);
+    handleOpenChange(false);
   }
 
   async function saveDirect() {
@@ -209,6 +245,7 @@ export function ServerFormDialog({
     } catch {
       setErrorKey("servers.form.error");
     } finally {
+      clearPassword();
       setPending("idle");
     }
   }
@@ -289,6 +326,7 @@ export function ServerFormDialog({
     } catch {
       setErrorKey("servers.form.error");
     } finally {
+      clearPassword();
       setPending("idle");
     }
   }
@@ -417,33 +455,78 @@ export function ServerFormDialog({
       </div>
 
       <div className="space-y-2">
-        <Label htmlFor="server-key">{t("servers.form.keyFile")}</Label>
+        <Label htmlFor="server-auth-method">{t("servers.form.authMethod")}</Label>
         <select
           className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3 disabled:opacity-50"
-          disabled={pending !== "idle" || keyOptions.length === 0}
-          id="server-key"
-          onChange={(event) => setKeyFile(event.target.value)}
-          required
-          value={keyFile}
+          disabled={pending !== "idle"}
+          id="server-auth-method"
+          onChange={(event) => setAuthMethod(event.target.value as ServerAuthMethod)}
+          value={authMethod}
         >
-          {keyOptions.length === 0 && (
-            <option value="">{t("servers.form.keyFilePlaceholder")}</option>
-          )}
-          {keyOptions.map((key) => (
-            <option key={key} value={key}>
-              {key}
-            </option>
-          ))}
+          <option value="key">{t("servers.auth.key")}</option>
+          <option value="password">{t("servers.auth.password")}</option>
         </select>
-        {keyOptions.length === 0 && (
-          <p className="text-muted-foreground text-xs">
-            {t("servers.form.noKeys")}{" "}
-            <Link className="text-foreground underline underline-offset-4" href="/keys">
-              {t("servers.form.manageKeys")}
-            </Link>
-          </p>
-        )}
       </div>
+
+      {authMethod === "key" ? (
+        <div className="space-y-2">
+          <Label htmlFor="server-key">{t("servers.form.keyFile")}</Label>
+          <select
+            className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3 disabled:opacity-50"
+            disabled={pending !== "idle" || keyOptions.length === 0}
+            id="server-key"
+            onChange={(event) => setKeyFile(event.target.value)}
+            required
+            value={keyFile}
+          >
+            {keyOptions.length === 0 && (
+              <option value="">{t("servers.form.keyFilePlaceholder")}</option>
+            )}
+            {keyOptions.map((key) => (
+              <option key={key} value={key}>
+                {key}
+              </option>
+            ))}
+          </select>
+          {keyOptions.length === 0 && (
+            <p className="text-muted-foreground text-xs">
+              {t("servers.form.noKeys")}{" "}
+              <Link className="text-foreground underline underline-offset-4" href="/keys">
+                {t("servers.form.manageKeys")}
+              </Link>
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <Label htmlFor="server-password">{t("servers.form.password")}</Label>
+          <div className="flex gap-2">
+            <Input
+              autoComplete="new-password"
+              disabled={pending !== "idle"}
+              id="server-password"
+              onChange={(event) => setPassword(event.target.value)}
+              spellCheck={false}
+              type={showPassword ? "text" : "password"}
+              value={password}
+            />
+            <Button
+              aria-pressed={showPassword}
+              disabled={pending !== "idle"}
+              onClick={() => setShowPassword((visible) => !visible)}
+              size="sm"
+              type="button"
+              variant="outline"
+            >
+              {t(showPassword ? "servers.form.passwordHide" : "servers.form.passwordShow")}
+            </Button>
+          </div>
+          <p className="text-muted-foreground text-xs">{t("servers.form.passwordHint")}</p>
+          {server !== null && server.authMethod === "password" && server.hasPassword && (
+            <p className="text-muted-foreground text-xs">{t("servers.form.passwordKeep")}</p>
+          )}
+        </div>
+      )}
 
       <div className="space-y-2">
         <Label htmlFor="server-tags">{t("servers.form.tags")}</Label>
@@ -566,7 +649,7 @@ export function ServerFormDialog({
 
   return (
     <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
+      <Dialog open={open} onOpenChange={handleOpenChange}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>
@@ -594,7 +677,7 @@ export function ServerFormDialog({
           <DialogFooter className="gap-2">
             <Button
               disabled={pending !== "idle"}
-              onClick={() => onOpenChange(false)}
+              onClick={() => handleOpenChange(false)}
               type="button"
               variant="outline"
             >
@@ -602,7 +685,7 @@ export function ServerFormDialog({
             </Button>
             {server !== null && !identityChanged && (
               <Button
-                disabled={pending !== "idle" || keyOptions.length === 0}
+                disabled={pending !== "idle" || (authMethod === "key" && keyOptions.length === 0)}
                 onClick={saveDirect}
                 type="button"
                 variant="secondary"
@@ -612,7 +695,7 @@ export function ServerFormDialog({
             )}
             {(server !== null || tab === MANUAL_TAB) && (
               <Button
-                disabled={pending !== "idle" || keyOptions.length === 0}
+                disabled={pending !== "idle" || (authMethod === "key" && keyOptions.length === 0)}
                 onClick={probe}
                 type="button"
               >
@@ -644,10 +727,10 @@ export function ServerFormDialog({
   );
 }
 
-function uniqueKeyNames(keys: KeyFileDto[], current: string | undefined): string[] {
+function uniqueKeyNames(keys: KeyFileDto[], current: string | null | undefined): string[] {
   const names = keys.map((key) => key.name);
 
-  if (current !== undefined && current.length > 0 && !names.includes(current)) {
+  if (current !== null && current !== undefined && current.length > 0 && !names.includes(current)) {
     names.push(current);
   }
 

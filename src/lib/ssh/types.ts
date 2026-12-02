@@ -45,12 +45,21 @@ export interface ExecContext {
   signal: AbortSignal;
 }
 
-/** The connection fields needed to reach a configured server. */
+export type ServerAuthMethod = "key" | "password";
+
+/**
+ * The connection fields needed to reach a configured server. `password` is the
+ * decrypted plaintext and exists only in memory directly before connecting.
+ * Password auth never reads a key file; key auth never uses `password`.
+ */
 export interface ServerConnectionInput {
   host: string;
   port: number;
   username: string;
-  keyFile: string;
+  /** Defaults to key for compatibility with existing callers. */
+  authMethod?: ServerAuthMethod;
+  keyFile?: string | null;
+  password?: string;
 }
 
 export interface KeyFile {

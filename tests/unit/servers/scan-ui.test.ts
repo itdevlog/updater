@@ -15,6 +15,8 @@ function server(): ServerDto {
     port: 22,
     username: "root",
     keyFile: "id_ed25519",
+    authMethod: "key",
+    hasPassword: false,
     hostKeyFingerprint: null,
     tags: [],
     osName: null,

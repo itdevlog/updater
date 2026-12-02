@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useI18n } from "@/lib/i18n/client";
+import { authMethodLabelKey } from "@/lib/servers/auth-form";
 import type { KeyFileDto, ServerDto } from "@/lib/servers/types";
 import type { HostKeyView } from "@/lib/views/server-detail-state";
 import { ServerFormDialog } from "./ServerFormDialog";
@@ -84,9 +85,22 @@ export function ServerSettingsPanel({ server, keys, hostKey }: ServerSettingsPan
             </dd>
           </div>
           <div>
-            <dt className="text-muted-foreground text-xs">{t("serverDetail.settings.keyFile")}</dt>
-            <dd className="font-mono text-xs">{visibleServer.keyFile}</dd>
+            <dt className="text-muted-foreground text-xs">{t("servers.form.authMethod")}</dt>
+            <dd>{t(authMethodLabelKey(visibleServer.authMethod))}</dd>
           </div>
+          {visibleServer.authMethod === "key" ? (
+            <div>
+              <dt className="text-muted-foreground text-xs">
+                {t("serverDetail.settings.keyFile")}
+              </dt>
+              <dd className="font-mono text-xs">{visibleServer.keyFile ?? "—"}</dd>
+            </div>
+          ) : (
+            <div>
+              <dt className="text-muted-foreground text-xs">{t("servers.form.password")}</dt>
+              <dd>{visibleServer.hasPassword ? t("servers.form.passwordStored") : "—"}</dd>
+            </div>
+          )}
           <div>
             <dt className="text-muted-foreground text-xs">{t("serverDetail.settings.tags")}</dt>
             <dd>{visibleServer.tags.length === 0 ? "—" : visibleServer.tags.join(", ")}</dd>
