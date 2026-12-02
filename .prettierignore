@@ -1,0 +1,12 @@
+node_modules
+.next
+out
+build
+coverage
+test-results
+playwright-report
+tsconfig.tsbuildinfo
+
+# Internal SDD scratch/history and plan/spec history are not product source.
+.superpowers
+docs/superpowers

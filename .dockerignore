@@ -7,9 +7,9 @@ coverage
 .github
 docs
 .superpowers
-tests
 test-results
 playwright-report
+playwright/.cache
 data
 keys
 .env

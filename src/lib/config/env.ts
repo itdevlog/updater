@@ -12,8 +12,8 @@ export interface AppEnv {
   keysDir: string;
   timezone: string;
   cookieSecure: boolean;
-  /** Trusted-proxy support is intentionally unavailable in Task 1. */
-  trustProxy: false;
+  /** Only enable when the app is reachable exclusively through a trusted reverse proxy. */
+  trustProxy: boolean;
   port: number;
   logLevel: LogLevel;
   migrationsDir: string;
@@ -35,7 +35,7 @@ export function loadEnv(source: EnvSource = process.env): AppEnv {
     keysDir: assertSafeAbsolutePath(source.KEYS_DIR ?? "/app/keys", "KEYS_DIR"),
     timezone: parseTimezone(source.TZ),
     cookieSecure: parseBoolean(source.COOKIE_SECURE, "COOKIE_SECURE", true),
-    trustProxy: false,
+    trustProxy: parseBoolean(source.TRUST_PROXY, "TRUST_PROXY", false),
     port: parsePort(source.PORT),
     logLevel: parseLogLevel(source.LOG_LEVEL),
     migrationsDir: assertSafeAbsolutePath(

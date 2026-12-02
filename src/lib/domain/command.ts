@@ -1,12 +1,16 @@
 import path from "node:path";
 import { UpdaterError } from "@/lib/errors";
 
+export { shellQuote } from "./shell-quote";
+
 /**
- * Quotes a value as a single POSIX shell word. Every metacharacter, including
- * single quotes, stays inside the resulting literal.
+ * Builds a command that is safe on both root-only and sudo-capable hosts
+ * without knowing the remote user at plan time. Root executes directly; every
+ * other user uses non-interactive sudo. The resulting string is deterministic,
+ * so preview and apply hashes stay identical.
  */
-export function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
+export function privilegedCommand(command: string): string {
+  return `if [ "$(id -u)" -eq 0 ]; then ${command}; else sudo -n ${command}; fi`;
 }
 
 /**

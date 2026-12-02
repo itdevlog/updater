@@ -48,3 +48,24 @@ export function createLogger(level: string, destination?: pino.DestinationStream
     destination,
   );
 }
+
+let applicationLogger: Logger | undefined;
+let fallbackLogger: Logger | undefined;
+
+/** Installs the process logger created from validated `env.logLevel`. */
+export function setLogger(logger: Logger): void {
+  applicationLogger = logger;
+}
+
+/**
+ * Returns the process logger. Before runtime initialization (for example in a
+ * unit test) it is silent so background catches still have a safe sink.
+ */
+export function getLogger(): Logger {
+  return (applicationLogger ??= fallbackLogger ?? (fallbackLogger = createLogger("silent")));
+}
+
+/** Test-only seam; production configures the logger once during startup. */
+export function resetLoggerForTests(): void {
+  applicationLogger = undefined;
+}

@@ -1,0 +1,26 @@
+{
+  "name": "demo",
+  "services": {
+    "web": {
+      "image": "nginx:1.25",
+      "ports": ["80:80"]
+    },
+    "api": {
+      "build": {
+        "context": ".",
+        "dockerfile": "Dockerfile"
+      },
+      "image": "demo-api:latest",
+      "environment": {
+        "NODE_ENV": "production"
+      }
+    },
+    "worker": {
+      "build": "./worker"
+    }
+  },
+  "networks": {
+    "default": {}
+  },
+  "volumes": {}
+}

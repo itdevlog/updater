@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadEnv } from "@/lib/config/env";
 
@@ -7,6 +9,24 @@ const VALID = {
 };
 
 describe("loadEnv", () => {
+  it("rejects empty required secrets", () => {
+    expect(() => loadEnv({ ADMIN_PASSWORD: "", SESSION_SECRET: "s".repeat(32) })).toThrow(
+      /ADMIN_PASSWORD is required/,
+    );
+    expect(() => loadEnv({ ADMIN_PASSWORD: "123456789012", SESSION_SECRET: "" })).toThrow(
+      /SESSION_SECRET is required/,
+    );
+  });
+
+  it("keeps required example credentials empty so Compose fails closed", () => {
+    const example = readFileSync(path.resolve(process.cwd(), ".env.example"), "utf8");
+
+    expect(example).toMatch(/^ADMIN_PASSWORD=\s*$/m);
+    expect(example).toMatch(/^SESSION_SECRET=\s*$/m);
+    expect(example).not.toContain("change-me-at-least-12-chars");
+    expect(example).not.toContain("change-me-to-a-random-32-character-secret");
+  });
+
   it("requires ADMIN_PASSWORD of at least 12 characters", () => {
     expect(() => loadEnv({ SESSION_SECRET: "s".repeat(32) })).toThrow(/ADMIN_PASSWORD/);
     expect(() => loadEnv({ ADMIN_PASSWORD: "short", SESSION_SECRET: "s".repeat(32) })).toThrow(
@@ -25,7 +45,7 @@ describe("loadEnv", () => {
     expect(env.databasePath).toBe("/app/data/updater.db");
   });
 
-  it("defaults paths, timezone, log level, and never trusts a proxy", () => {
+  it("defaults paths, timezone, log level, and proxy trust", () => {
     const env = loadEnv(VALID);
     expect(env.keysDir).toBe("/app/keys");
     expect(env.migrationsDir).toBe("/app/drizzle");
@@ -33,6 +53,13 @@ describe("loadEnv", () => {
     expect(env.logLevel).toBe("info");
     expect(env.cookieSecure).toBe(true);
     expect(env.trustProxy).toBe(false);
+  });
+
+  it("parses TRUST_PROXY strictly as true or false", () => {
+    expect(loadEnv({ ...VALID, TRUST_PROXY: "true" }).trustProxy).toBe(true);
+    expect(loadEnv({ ...VALID, TRUST_PROXY: "false" }).trustProxy).toBe(false);
+    expect(() => loadEnv({ ...VALID, TRUST_PROXY: "1" })).toThrow(/TRUST_PROXY/);
+    expect(() => loadEnv({ ...VALID, TRUST_PROXY: "yes" })).toThrow(/TRUST_PROXY/);
   });
 
   it("requires SESSION_SECRET of at least 32 characters", () => {
