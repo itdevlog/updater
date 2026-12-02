@@ -2,17 +2,11 @@ node_modules
 .next
 out
 build
-dist
 coverage
-playwright-report
 test-results
-blob-report
-.e2e
-package-lock.json
+playwright-report
+tsconfig.tsbuildinfo
+
+# Internal SDD scratch/history and plan/spec history are not product source.
 .superpowers
-docs
-drizzle
-.env
-.env.*
-.gitignore
-.dockerignore
+docs/superpowers

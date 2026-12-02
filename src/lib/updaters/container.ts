@@ -1,90 +1,85 @@
-import type { Service } from "@/lib/domain/service";
+import type { CommandPlan } from "@/lib/domain/command-plan";
+import type { ServiceOfType } from "@/lib/domain/service";
 import type { CheckResult } from "@/lib/domain/types";
 import { UpdaterError } from "@/lib/errors";
 import type { ExecContext, LogSink } from "@/lib/ssh/types";
-
 import { inspectImages } from "./docker";
-import type { ApplyResult, CommandPreview } from "./types";
-
-export type ContainerService = Extract<Service, { type: "container" }>;
-
-/** Narrows a generic service to the standalone-container variant. */
-export function assertContainerService(service: Service): ContainerService {
-  if (service.type !== "container") {
-    throw new UpdaterError("CONFIG_INVALID", `expected a container service, got "${service.type}"`);
-  }
-  return service;
-}
-
-function requireValue(value: string, field: string): string {
-  const text = typeof value === "string" ? value.trim() : "";
-  if (text === "" || text.includes("\0")) {
-    throw new UpdaterError("CONFIG_INVALID", `${field} must be a non-empty value`);
-  }
-  return text;
-}
+import type { ApplyResult } from "./types";
 
 /**
- * Checks a standalone container by comparing the local image digest with the
- * registry digest for the server architecture. Registry, local-image and
- * platform failures stay `unknown`; they never become "no updates".
+ * Standalone containers are read-only. Their check reuses the strict Docker
+ * digest rule: only an explicit index digest is comparable with RepoDigests.
  */
 export async function checkContainer(
   ctx: ExecContext,
-  service: ContainerService,
+  service: ServiceOfType<"container">,
 ): Promise<CheckResult> {
-  const containerName = requireValue(service.config.containerName, "container name");
-  const image = requireValue(service.config.image, "container image");
+  const config = service.config;
+  const result = await inspectImages(ctx, [config.image], ctx.arch);
+  const image = result.images[0];
 
-  const arch = ctx.arch.trim();
-  const result =
-    arch === "" ? await inspectImages(ctx, [image]) : await inspectImages(ctx, [image], arch);
-  const check = result.images[0];
-
-  const currentVersion = check?.localDigests[0] ?? null;
-  const availableVersion = check?.remoteDigest ?? null;
+  if (image === undefined) {
+    return {
+      status: "unknown",
+      currentVersion: null,
+      availableVersion: null,
+      updateAvailable: false,
+      details: {
+        containerName: config.containerName,
+        image: config.image,
+        arch: result.arch,
+        status: "unknown",
+        localDigest: null,
+        localDigests: [],
+        remoteDigest: null,
+        remoteKind: null,
+      },
+      errorCode: "COMMAND_FAILED",
+      errorMessage: "Container image check produced no result",
+    };
+  }
 
   return {
-    status: result.status,
-    currentVersion,
-    availableVersion,
-    updateAvailable: check?.updateAvailable ?? false,
+    status: image.status,
+    currentVersion: image.localDigest,
+    availableVersion: image.remoteKind === "index" ? image.remoteDigest : null,
+    updateAvailable: image.status === "update_available",
     details: {
-      containerName,
-      image,
+      containerName: config.containerName,
+      image: image.image,
       arch: result.arch,
-      localDigests: check?.localDigests ?? [],
-      remoteDigest: availableVersion,
-      ...(check?.error === undefined ? {} : { error: check.error }),
+      status: image.status,
+      localDigest: image.localDigest,
+      localDigests: image.localDigests,
+      remoteDigest: image.remoteDigest,
+      remoteKind: image.remoteKind,
     },
+    ...(image.errorCode === undefined ? {} : { errorCode: image.errorCode }),
+    ...(image.errorMessage === undefined ? {} : { errorMessage: image.errorMessage }),
   };
 }
 
-/**
- * Standalone containers are monitoring-only in this version; there is no safe
- * automatic update path, so preview returns no commands.
- */
-export function previewContainer(service: ContainerService): CommandPreview[] {
-  assertContainerService(service);
-  return [];
+/** Containers are monitoring-only, so their immutable plan has no commands. */
+export function previewContainer(service: ServiceOfType<"container">): CommandPlan {
+  void service;
+
+  return { version: 1, steps: [] };
 }
 
-/**
- * Standalone container updates are intentionally unsupported: the spec requires
- * monitoring only until the container is moved to Compose or updated manually.
- */
-export function applyContainer(
+/** Standalone containers are read-only in the MVP. */
+export async function applyContainer(
   ctx: ExecContext,
-  service: ContainerService,
+  service: ServiceOfType<"container">,
   log: LogSink,
+  plan: CommandPlan,
 ): Promise<ApplyResult> {
   void ctx;
+  void service;
   void log;
-  assertContainerService(service);
-  return Promise.reject(
-    new UpdaterError(
-      "APPLY_NOT_SUPPORTED",
-      "Standalone containers are monitoring-only; update them manually or move them to Compose",
-    ),
+  void plan;
+
+  throw new UpdaterError(
+    "APPLY_NOT_SUPPORTED",
+    "Standalone container updates are read-only and cannot be applied",
   );
 }

@@ -29,33 +29,20 @@ export const ERROR_CODES = [
   "APPLY_NOT_SUPPORTED",
   "SERVICE_ENABLED",
   "JOB_NOT_CANCELLABLE",
+  "PREVIEW_STALE",
+  "APPLY_RETRY_REQUIRES_PREVIEW",
   "NOT_IMPLEMENTED",
   "INTERNAL",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
-export interface UpdaterErrorOptions {
-  cause?: unknown;
-  details?: unknown;
-}
-
 export class UpdaterError extends Error {
   readonly code: ErrorCode;
-  readonly details?: unknown;
 
-  constructor(code: ErrorCode, message?: string, options: UpdaterErrorOptions = {}) {
-    super(message ?? code, options.cause === undefined ? undefined : { cause: options.cause });
+  constructor(code: ErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
     this.name = "UpdaterError";
     this.code = code;
-    this.details = options.details;
   }
-}
-
-export function isUpdaterError(value: unknown): value is UpdaterError {
-  return value instanceof UpdaterError;
-}
-
-export function errorCodeOf(value: unknown): ErrorCode {
-  return isUpdaterError(value) ? value.code : "INTERNAL";
 }

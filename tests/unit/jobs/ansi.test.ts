@@ -1,38 +1,41 @@
 import { describe, expect, it } from "vitest";
+import { ansiToHtml, ansiToPlainText, stripAnsi } from "@/lib/jobs/ansi";
 
-import { escapeHtml, renderAnsiToHtml } from "@/lib/jobs/ansi";
+describe("ANSI log rendering", () => {
+  it("renders ANSI colors as HTML", () => {
+    const html = ansiToHtml("\u001b[31mred\u001b[0m and \u001b[1mbold\u001b[0m");
 
-describe("escapeHtml", () => {
-  it("escapes every HTML metacharacter", () => {
-    expect(escapeHtml(`<script>"x" & 'y'</script>`)).toBe(
-      "&lt;script&gt;&quot;x&quot; &amp; &#x27;y&#x27;&lt;/script&gt;",
-    );
-  });
-});
-
-describe("renderAnsiToHtml", () => {
-  it("escapes raw HTML from logs", () => {
-    const html = renderAnsiToHtml(`<img src=x onerror="alert(1)"> & <b>bold</b>`);
-
-    expect(html).not.toContain("<img");
-    expect(html).not.toContain("<b>");
-    expect(html).toContain("&lt;img");
-    expect(html).toContain("&amp;");
-    expect(html).toContain("&lt;b&gt;");
+    expect(html).toContain("red");
+    expect(html).toContain("bold");
+    expect(html).toContain("span");
+    expect(html).not.toContain("\u001b");
   });
 
-  it("converts ANSI colour sequences to spans", () => {
-    const html = renderAnsiToHtml("\u001b[31mred\u001b[0m plain");
+  it("escapes untrusted HTML in log output", () => {
+    const html = ansiToHtml('<script>alert("x")</script> & <img src=x onerror=alert(1)>');
 
-    expect(html).toContain('<span style="color:rgb(187,0,0)">red</span>');
-    expect(html).toContain(" plain");
-  });
-
-  it("keeps ANSI output escaped when conversion is applied twice", () => {
-    const html = renderAnsiToHtml("\u001b[32mok\u001b[0m & <script>");
-
-    expect(html).toContain("&amp;");
     expect(html).not.toContain("<script>");
-    expect(html).not.toContain("&amp;amp;");
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("&amp;");
+  });
+
+  it("keeps escaped HTML safe even when ANSI styling surrounds it", () => {
+    const html = ansiToHtml("\u001b[32m<script>bad()</script>\u001b[0m");
+
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("style=");
+  });
+
+  it("returns plain text without escape sequences or HTML markup", () => {
+    const text = ansiToPlainText("\u001b[31mred\u001b[0m <b>literal</b>");
+
+    expect(text).toBe("red <b>literal</b>");
+    expect(text).not.toContain("\u001b");
+  });
+
+  it("strips common ANSI control sequences from copied text", () => {
+    expect(stripAnsi("\u001b[1;32mok\u001b[0m\u001b[K")).toBe("ok");
   });
 });

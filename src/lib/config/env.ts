@@ -1,16 +1,9 @@
-import { isAbsolute } from "node:path";
-
+import { assertSafeAbsolutePath } from "@/lib/domain/command";
 import { UpdaterError } from "@/lib/errors";
 
 export const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"] as const;
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
-
-/**
- * Environment values accepted by `loadEnv`. Deliberately broader than
- * `NodeJS.ProcessEnv` so tests and callers can pass partial objects.
- */
-export type EnvSource = Readonly<Record<string, string | undefined>>;
 
 export interface AppEnv {
   adminPassword: string;
@@ -19,118 +12,104 @@ export interface AppEnv {
   keysDir: string;
   timezone: string;
   cookieSecure: boolean;
+  /** Only enable when the app is reachable exclusively through a trusted reverse proxy. */
+  trustProxy: boolean;
   port: number;
   logLevel: LogLevel;
   migrationsDir: string;
 }
 
-const DEFAULTS = {
-  databasePath: "/app/data/updater.db",
-  keysDir: "/app/keys",
-  timezone: "UTC",
-  cookieSecure: "true",
-  port: "3000",
-  logLevel: "info",
-  migrationsDir: "/app/drizzle",
-} as const;
+export type EnvSource = Record<string, string | undefined>;
 
-function fail(message: string): never {
-  throw new UpdaterError("CONFIG_INVALID", message);
+export function loadEnv(source: EnvSource = process.env): AppEnv {
+  const adminPassword = required(source, "ADMIN_PASSWORD", 12);
+  const sessionSecret = required(source, "SESSION_SECRET", 32);
+
+  return {
+    adminPassword,
+    sessionSecret,
+    databasePath: assertSafeAbsolutePath(
+      source.DATABASE_PATH ?? "/app/data/updater.db",
+      "DATABASE_PATH",
+    ),
+    keysDir: assertSafeAbsolutePath(source.KEYS_DIR ?? "/app/keys", "KEYS_DIR"),
+    timezone: parseTimezone(source.TZ),
+    cookieSecure: parseBoolean(source.COOKIE_SECURE, "COOKIE_SECURE", true),
+    trustProxy: parseBoolean(source.TRUST_PROXY, "TRUST_PROXY", false),
+    port: parsePort(source.PORT),
+    logLevel: parseLogLevel(source.LOG_LEVEL),
+    migrationsDir: assertSafeAbsolutePath(
+      source.MIGRATIONS_DIR ?? "/app/drizzle",
+      "MIGRATIONS_DIR",
+    ),
+  };
 }
 
-function readOptional(source: EnvSource, key: string): string | undefined {
-  const value = source[key];
-  if (typeof value !== "string") {
-    return undefined;
+function required(source: EnvSource, name: string, minimumLength: number): string {
+  const value = source[name];
+
+  if (value === undefined || value.length === 0) {
+    throw configError(`${name} is required`);
+  }
+  if (value.length < minimumLength) {
+    throw configError(`${name} must be at least ${minimumLength} characters`);
   }
 
-  const trimmed = value.trim();
-  return trimmed === "" ? undefined : trimmed;
+  return value;
 }
 
-function readSecret(source: EnvSource, key: string): string | undefined {
-  const value = source[key];
-  return typeof value === "string" && value !== "" ? value : undefined;
-}
-
-function requireSecret(source: EnvSource, key: string): string {
-  const value = readSecret(source, key);
+function parseBoolean(value: string | undefined, name: string, fallback: boolean): boolean {
   if (value === undefined) {
-    fail(`${key} is required`);
+    return fallback;
   }
-  return value;
-}
-
-function parseAbsolutePath(source: EnvSource, key: string, fallback: string): string {
-  const value = readOptional(source, key) ?? fallback;
-  if (!isAbsolute(value) || value.includes("\0")) {
-    fail(`${key} must be an absolute path`);
-  }
-  return value;
-}
-
-function parseCookieSecure(source: EnvSource): boolean {
-  const value = readOptional(source, "COOKIE_SECURE") ?? DEFAULTS.cookieSecure;
   if (value === "true") {
     return true;
   }
   if (value === "false") {
     return false;
   }
-  return fail(`COOKIE_SECURE must be "true" or "false"`);
+
+  throw configError(`${name} must be exactly "true" or "false"`);
 }
 
-function parsePort(source: EnvSource): number {
-  const value = readOptional(source, "PORT") ?? DEFAULTS.port;
+function parsePort(value: string | undefined): number {
+  if (value === undefined) {
+    return 3000;
+  }
   if (!/^\d+$/.test(value)) {
-    fail("PORT must be an integer between 1 and 65535");
+    throw configError("PORT must be an integer between 1 and 65535");
   }
 
   const port = Number(value);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    fail("PORT must be an integer between 1 and 65535");
+  if (port < 1 || port > 65535) {
+    throw configError("PORT must be an integer between 1 and 65535");
   }
+
   return port;
 }
 
-function parseLogLevel(source: EnvSource): LogLevel {
-  const value = readOptional(source, "LOG_LEVEL") ?? DEFAULTS.logLevel;
-  if (!(LOG_LEVELS as readonly string[]).includes(value)) {
-    fail(`LOG_LEVEL must be one of: ${LOG_LEVELS.join(", ")}`);
+function parseLogLevel(value: string | undefined): LogLevel {
+  const level = value ?? "info";
+
+  if (!(LOG_LEVELS as readonly string[]).includes(level)) {
+    throw configError(`LOG_LEVEL must be one of: ${LOG_LEVELS.join(", ")}`);
   }
-  return value as LogLevel;
+
+  return level as LogLevel;
 }
 
-function parseTimezone(source: EnvSource): string {
-  const value = readOptional(source, "TIMEZONE") ?? DEFAULTS.timezone;
+function parseTimezone(value: string | undefined): string {
+  const timezone = value ?? "UTC";
+
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value });
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
   } catch {
-    fail(`TIMEZONE must be a valid IANA timezone, got "${value}"`);
+    throw configError(`TZ must be a valid IANA timezone, received "${timezone}"`);
   }
-  return value;
+
+  return timezone;
 }
 
-export function loadEnv(source: EnvSource = process.env): AppEnv {
-  const adminPassword = requireSecret(source, "ADMIN_PASSWORD");
-  if (adminPassword.length < 12) {
-    fail("ADMIN_PASSWORD must be at least 12 characters");
-  }
-
-  const sessionSecret = requireSecret(source, "SESSION_SECRET");
-  if (sessionSecret.length < 32) {
-    fail("SESSION_SECRET must be at least 32 characters");
-  }
-
-  return {
-    adminPassword,
-    sessionSecret,
-    databasePath: parseAbsolutePath(source, "DATABASE_PATH", DEFAULTS.databasePath),
-    keysDir: parseAbsolutePath(source, "KEYS_DIR", DEFAULTS.keysDir),
-    timezone: parseTimezone(source),
-    cookieSecure: parseCookieSecure(source),
-    port: parsePort(source),
-    logLevel: parseLogLevel(source),
-    migrationsDir: parseAbsolutePath(source, "MIGRATIONS_DIR", DEFAULTS.migrationsDir),
-  };
+function configError(message: string): UpdaterError {
+  return new UpdaterError("CONFIG_INVALID", message);
 }

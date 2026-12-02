@@ -1,9 +1,10 @@
 "use client";
 
-import { EyeOff, Play, Power, RefreshCw, Trash2 } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
-
+import { useState } from "react";
+import { toast } from "sonner";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -14,217 +15,354 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { Service } from "@/lib/domain/service";
+import type { ServiceState } from "@/lib/domain/types";
 import { useI18n } from "@/lib/i18n/client";
-
-import { actionErrorKey } from "../servers/api-error";
-import { ApplyConfirmDialog, type ApplyTarget } from "./ApplyConfirmDialog";
-
-type PendingAction = "check" | "delete" | "enable" | "disable" | "ignore";
-
-function applyBlockReason(service: Service): string | null {
-  if (service.type === "container") {
-    return "services.actions.applyBlockedContainer";
-  }
-  if (service.state === "missing") {
-    return "services.actions.applyBlockedMissing";
-  }
-  if (service.state !== "enabled") {
-    return "services.actions.applyBlockedNotEnabled";
-  }
-  return null;
-}
+import type { ApplyRiskView } from "@/lib/views/service-detail-state";
+import {
+  ApplyConfirmDialog,
+  type ApplyConfirmItem,
+  type ApplyPreviewPayload,
+  type ApplyQueuedResult,
+} from "./ApplyConfirmDialog";
 
 export interface ServiceActionsProps {
   service: Service;
+  serverName: string;
+  eligibility: {
+    eligible: boolean;
+    code: string | null;
+    reasonKey: string | null;
+  };
+  lastSuccessfulCheckAt: number | null;
+  risks: ApplyRiskView[];
+  timezone: string;
+}
+
+interface QueueNotice {
+  jobId?: string;
+  batchId: string | null;
+  duplicate: boolean;
 }
 
 /**
- * Check/apply/state/delete actions for one service. Apply is only possible for
- * enabled, non-container services; delete is only possible when the service is
- * not enabled. The preview dialog owns the confirmation step.
+ * Lifecycle and update actions for one service. Apply always opens the preview
+ * dialog first; the queued notice links to the job/batch and never implies the
+ * remote update has completed.
  */
-export function ServiceActions({ service }: ServiceActionsProps) {
+export function ServiceActions({
+  service,
+  serverName,
+  eligibility,
+  lastSuccessfulCheckAt,
+  risks,
+  timezone,
+}: ServiceActionsProps) {
   const { t } = useI18n();
   const router = useRouter();
-  const [pending, setPending] = useState<PendingAction | null>(null);
+  const [busy, setBusy] = useState<"check" | "state" | "delete" | null>(null);
   const [errorKey, setErrorKey] = useState<string | null>(null);
-  const [applyOpen, setApplyOpen] = useState(false);
+  const [notice, setNotice] = useState<QueueNotice | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [preview, setPreview] = useState<ApplyPreviewPayload | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
 
-  const blockedReason = applyBlockReason(service);
-  const canDelete = service.state !== "enabled";
-  const targets = useMemo<ApplyTarget[]>(
-    () => [{ id: service.id, name: service.name, type: service.type }],
-    [service.id, service.name, service.type],
-  );
-
-  async function run(
-    action: PendingAction,
-    endpoint: string,
-    body?: unknown,
-    method = "POST",
-  ): Promise<void> {
+  async function checkNow() {
+    setBusy("check");
     setErrorKey(null);
-    setPending(action);
+    setNotice(null);
+
     try {
-      const response = await fetch(`/api/services/${service.id}/${endpoint}`, {
-        method,
-        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
+      const response = await fetch(`/api/services/${service.id}/check`, { method: "POST" });
       if (!response.ok) {
-        setErrorKey(await actionErrorKey(response, "services.actions.error"));
+        setErrorKey(await errorKeyFor(response, "serviceDetail.actions.error"));
         return;
       }
+
+      const body = (await response.json()) as {
+        outcome: string;
+        job: { id: string };
+      };
+      setNotice({
+        jobId: body.job.id,
+        batchId: null,
+        duplicate: body.outcome === "duplicate",
+      });
       router.refresh();
     } catch {
-      setErrorKey("services.actions.error");
+      setErrorKey("serviceDetail.actions.error");
     } finally {
-      setPending(null);
+      setBusy(null);
     }
   }
 
-  async function remove(): Promise<void> {
+  async function openPreview() {
+    if (!eligibility.eligible) {
+      return;
+    }
+
+    setPreviewLoading(true);
     setErrorKey(null);
-    setPending("delete");
+    setNotice(null);
+    try {
+      const response = await fetch(`/api/services/${service.id}/preview`, {
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        setErrorKey(await errorKeyFor(response, "serviceDetail.apply.error"));
+        return;
+      }
+
+      setPreview((await response.json()) as ApplyPreviewPayload);
+      setPreviewOpen(true);
+    } catch {
+      setErrorKey("serviceDetail.apply.error");
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
+
+  async function changeState(state: ServiceState) {
+    setBusy("state");
+    setErrorKey(null);
+    setNotice(null);
+
+    try {
+      const response = await fetch(`/api/services/${service.id}/state`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state }),
+      });
+      if (!response.ok) {
+        setErrorKey(await errorKeyFor(response, "serviceDetail.actions.error"));
+        return;
+      }
+
+      router.refresh();
+    } catch {
+      setErrorKey("serviceDetail.actions.error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function removeService() {
+    setBusy("delete");
+    setErrorKey(null);
+
     try {
       const response = await fetch(`/api/services/${service.id}`, { method: "DELETE" });
       if (!response.ok) {
-        setErrorKey(await actionErrorKey(response, "services.actions.deleteError"));
+        setErrorKey(await errorKeyFor(response, "serviceDetail.actions.error"));
         return;
       }
+
       setDeleteOpen(false);
-      router.push(`/servers/${encodeURIComponent(service.serverId)}?tab=services`);
+      router.push(`/servers/${service.serverId}`);
       router.refresh();
     } catch {
-      setErrorKey("services.actions.deleteError");
+      setErrorKey("serviceDetail.actions.error");
     } finally {
-      setPending(null);
+      setBusy(null);
     }
   }
 
+  function queued(result: ApplyQueuedResult) {
+    const duplicate =
+      result.createdCount === 0 && result.items.every((item) => item.outcome === "skipped");
+    setNotice({
+      jobId: result.jobId,
+      batchId: result.batchId,
+      duplicate,
+    });
+    const href =
+      result.batchId !== null
+        ? `/jobs?batchId=${encodeURIComponent(result.batchId)}`
+        : result.jobId === undefined
+          ? null
+          : `/jobs/${encodeURIComponent(result.jobId)}`;
+    toast.success(t("serviceDetail.actions.queued"), {
+      description: duplicate ? t("serviceDetail.actions.duplicate") : undefined,
+      action:
+        href === null
+          ? undefined
+          : {
+              label:
+                result.batchId !== null
+                  ? t("serviceDetail.apply.openBatch")
+                  : t("serviceDetail.actions.openJob"),
+              onClick: () => router.push(href),
+            },
+    });
+    router.refresh();
+  }
+
+  const item: ApplyConfirmItem = {
+    id: service.id,
+    serviceName: service.name,
+    serverName,
+    type: service.type,
+    eligible: eligibility.eligible,
+    reasonKey: eligibility.reasonKey,
+    lastSuccessfulCheckAt,
+    risks,
+    preview,
+  };
+
   return (
-    <div className="space-y-3">
+    <section className="space-y-3 rounded-xl border p-4">
+      <h2 className="text-sm font-medium">{t("serviceDetail.actions.title")}</h2>
+
       <div className="flex flex-wrap gap-2">
-        <Button
-          disabled={pending !== null}
-          onClick={() => void run("check", "check")}
-          type="button"
-          variant="outline"
-        >
-          <RefreshCw aria-hidden="true" />
-          {pending === "check" ? t("services.actions.checking") : t("services.actions.check")}
+        <Button disabled={busy !== null} onClick={checkNow} type="button" variant="outline">
+          {busy === "check"
+            ? t("serviceDetail.actions.checking")
+            : t("serviceDetail.actions.check")}
         </Button>
-
         <Button
-          disabled={pending !== null || blockedReason !== null}
-          onClick={() => setApplyOpen(true)}
-          title={blockedReason === null ? undefined : t(blockedReason)}
+          disabled={!eligibility.eligible || previewLoading || busy !== null}
+          onClick={openPreview}
           type="button"
         >
-          <Play aria-hidden="true" />
-          {t("services.actions.apply")}
+          {previewLoading ? t("serviceDetail.apply.confirming") : t("serviceDetail.actions.apply")}
         </Button>
-
-        {service.state !== "enabled" ? (
+        {service.state !== "enabled" && (
           <Button
-            disabled={pending !== null}
-            onClick={() => void run("enable", "state", { state: "enabled" })}
+            disabled={busy !== null}
+            onClick={() => changeState("enabled")}
             type="button"
             variant="outline"
           >
-            <Power aria-hidden="true" />
-            {pending === "enable" ? t("services.actions.enabling") : t("services.actions.enable")}
-          </Button>
-        ) : (
-          <Button
-            disabled={pending !== null}
-            onClick={() => void run("disable", "state", { state: "disabled" })}
-            type="button"
-            variant="outline"
-          >
-            <Power aria-hidden="true" />
-            {pending === "disable"
-              ? t("services.actions.disabling")
-              : t("services.actions.disable")}
+            {t("serviceDetail.actions.enable")}
           </Button>
         )}
-
-        {service.state !== "ignored" ? (
+        {service.state !== "disabled" && (
           <Button
-            disabled={pending !== null}
-            onClick={() => void run("ignore", "state", { state: "ignored" })}
+            disabled={busy !== null}
+            onClick={() => changeState("disabled")}
             type="button"
-            variant="ghost"
+            variant="outline"
           >
-            <EyeOff aria-hidden="true" />
-            {pending === "ignore" ? t("services.actions.ignoring") : t("services.actions.ignore")}
+            {t("serviceDetail.actions.disable")}
           </Button>
-        ) : null}
-
-        <Button
-          disabled={pending !== null || !canDelete}
-          onClick={() => {
-            setErrorKey(null);
-            setDeleteOpen(true);
-          }}
-          title={canDelete ? undefined : t("services.actions.deleteDisabled")}
-          type="button"
-          variant="destructive"
-        >
-          <Trash2 aria-hidden="true" />
-          {t("services.actions.delete")}
-        </Button>
+        )}
+        {service.state !== "ignored" && (
+          <Button
+            disabled={busy !== null}
+            onClick={() => changeState("ignored")}
+            type="button"
+            variant="outline"
+          >
+            {t("serviceDetail.actions.ignore")}
+          </Button>
+        )}
+        {service.state !== "enabled" && (
+          <Button
+            disabled={busy !== null}
+            onClick={() => setDeleteOpen(true)}
+            type="button"
+            variant="destructive"
+          >
+            {t("serviceDetail.actions.delete")}
+          </Button>
+        )}
       </div>
 
-      {errorKey !== null ? (
-        <p className="text-destructive text-sm" role="alert">
-          {t(errorKey)}
-        </p>
-      ) : null}
+      {!eligibility.eligible && eligibility.reasonKey !== null && (
+        <p className="text-muted-foreground text-sm">{t(eligibility.reasonKey)}</p>
+      )}
+
+      {notice !== null && (
+        <Alert>
+          <AlertDescription className="space-y-1">
+            <p>
+              {notice.duplicate
+                ? t("serviceDetail.actions.duplicate")
+                : t("serviceDetail.actions.queued")}
+            </p>
+            <p className="flex flex-wrap gap-3">
+              {notice.jobId !== undefined && (
+                <Link
+                  className="underline underline-offset-4"
+                  href={`/jobs/${encodeURIComponent(notice.jobId)}`}
+                >
+                  {t("serviceDetail.actions.openJob")}
+                </Link>
+              )}
+              {notice.batchId !== null && (
+                <Link
+                  className="underline underline-offset-4"
+                  href={`/jobs?batchId=${encodeURIComponent(notice.batchId)}`}
+                >
+                  {t("serviceDetail.apply.openBatch")}
+                </Link>
+              )}
+            </p>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {errorKey !== null && (
+        <Alert aria-live="polite" variant="destructive">
+          <AlertDescription>{t(errorKey)}</AlertDescription>
+        </Alert>
+      )}
 
       <ApplyConfirmDialog
-        onOpenChange={setApplyOpen}
-        onStarted={() => router.refresh()}
-        open={applyOpen}
-        targets={targets}
+        items={[item]}
+        onOpenChange={setPreviewOpen}
+        onQueued={queued}
+        open={previewOpen}
+        timezone={timezone}
       />
 
-      <Dialog onOpenChange={setDeleteOpen} open={deleteOpen}>
+      <Dialog
+        open={deleteOpen}
+        onOpenChange={(open) => {
+          if (!open && busy !== "delete") {
+            setDeleteOpen(false);
+          }
+        }}
+      >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{t("services.actions.deleteTitle")}</DialogTitle>
+            <DialogTitle>{t("serviceDetail.actions.deleteTitle")}</DialogTitle>
             <DialogDescription>
-              {t("services.actions.deleteDescription", { name: service.name })}
+              {t("serviceDetail.actions.deleteDescription", { name: service.name })}
             </DialogDescription>
           </DialogHeader>
-
-          {errorKey !== null ? (
-            <p className="text-destructive text-sm" role="alert">
-              {t(errorKey)}
-            </p>
-          ) : null}
-
-          <DialogFooter>
+          <DialogFooter className="gap-2">
             <Button
-              disabled={pending === "delete"}
+              autoFocus
+              disabled={busy === "delete"}
               onClick={() => setDeleteOpen(false)}
               type="button"
               variant="outline"
             >
-              {t("common.cancel")}
+              {t("serviceDetail.actions.deleteCancel")}
             </Button>
             <Button
-              disabled={pending === "delete"}
-              onClick={() => void remove()}
+              disabled={busy === "delete"}
+              onClick={removeService}
               type="button"
               variant="destructive"
             >
-              {pending === "delete" ? t("services.actions.deleting") : t("services.actions.delete")}
+              {busy === "delete"
+                ? t("serviceDetail.actions.deleting")
+                : t("serviceDetail.actions.deleteConfirm")}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+    </section>
   );
+}
+
+async function errorKeyFor(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: { code?: string } };
+    return body.error?.code === undefined ? fallback : `errors.${body.error.code}`;
+  } catch {
+    return fallback;
+  }
 }

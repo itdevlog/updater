@@ -1,60 +1,89 @@
-import type { ServiceRow } from "@/lib/db/schema";
+import type { InferSelectModel } from "drizzle-orm";
+import type { services } from "@/lib/db/schema";
+import {
+  parseServiceConfig,
+  type ComposeConfig,
+  type ContainerConfig,
+  type GitConfig,
+  type ServiceConfigMap,
+  type SystemdConfig,
+} from "@/lib/domain/service-config";
+import {
+  isServiceState,
+  isServiceStatus,
+  isServiceType,
+  type ServiceCandidate,
+  type ServiceState,
+  type ServiceStatus,
+  type ServiceType,
+} from "@/lib/domain/types";
 import { UpdaterError } from "@/lib/errors";
 
-import { parseServiceConfig, type ServiceConfigFor } from "./service-config";
-import { isServiceState, isServiceStatus, isServiceType } from "./types";
-import type { ServiceState, ServiceStatus, ServiceType } from "./types";
+export type { ServiceCandidate };
 
-export type { ServiceRow } from "@/lib/db/schema";
+export type ServiceRow = InferSelectModel<typeof services>;
 
-type ServiceBaseRow = Omit<ServiceRow, "type" | "config" | "state" | "status">;
+type ServiceBase = Omit<ServiceRow, "type" | "config" | "state" | "status"> & {
+  state: ServiceState;
+  status: ServiceStatus;
+};
 
-/**
- * A service with its `config` JSON parsed into the shape matching `type`.
- */
-export type Service = {
-  [T in ServiceType]: ServiceBaseRow & {
-    type: T;
-    config: ServiceConfigFor<T>;
-    state: ServiceState;
-    status: ServiceStatus;
-  };
-}[ServiceType];
+export type Service =
+  | (ServiceBase & { type: "compose"; config: ComposeConfig })
+  | (ServiceBase & { type: "git"; config: GitConfig })
+  | (ServiceBase & { type: "systemd"; config: SystemdConfig })
+  | (ServiceBase & { type: "container"; config: ContainerConfig });
 
-/**
- * Converts a raw DB row into a domain service. Stored config JSON is validated
- * on every read so corrupted data fails loudly instead of reaching a strategy.
- */
+export type ServiceOfType<T extends ServiceType> = Extract<Service, { type: T }>;
+
 export function hydrateService(row: ServiceRow): Service {
   if (!isServiceType(row.type)) {
-    throw new UpdaterError("INTERNAL", `Service "${row.id}" has unknown type "${row.type}"`);
+    throw new UpdaterError(
+      "CONFIG_INVALID",
+      `CONFIG_INVALID: unknown stored service type "${row.type}" for ${row.id}`,
+    );
+  }
+  if (!isServiceState(row.state)) {
+    throw new UpdaterError(
+      "VALIDATION_ERROR",
+      `Invalid stored service state "${row.state}" for ${row.id}`,
+    );
+  }
+  if (!isServiceStatus(row.status)) {
+    throw new UpdaterError(
+      "VALIDATION_ERROR",
+      `Invalid stored service status "${row.status}" for ${row.id}`,
+    );
   }
 
-  let rawConfig: unknown;
+  const base: ServiceBase = { ...row, state: row.state, status: row.status };
+
+  switch (row.type) {
+    case "compose":
+      return { ...base, type: "compose", config: parseStoredConfig("compose", row) };
+    case "git":
+      return { ...base, type: "git", config: parseStoredConfig("git", row) };
+    case "systemd":
+      return { ...base, type: "systemd", config: parseStoredConfig("systemd", row) };
+    case "container":
+      return { ...base, type: "container", config: parseStoredConfig("container", row) };
+  }
+}
+
+function parseStoredConfig<T extends ServiceType>(
+  type: T,
+  row: Pick<ServiceRow, "id" | "config">,
+): ServiceConfigMap[T] {
+  let value: unknown;
   try {
-    rawConfig = JSON.parse(row.config);
+    value = JSON.parse(row.config);
   } catch (cause) {
     throw new UpdaterError(
       "CONFIG_INVALID",
-      `CONFIG_INVALID: service "${row.id}" has invalid config JSON`,
+      `CONFIG_INVALID: invalid stored ${type} config JSON for ${row.id}`,
       { cause },
     );
   }
 
-  if (!isServiceState(row.state)) {
-    throw new UpdaterError("INTERNAL", `Service "${row.id}" has unknown state "${row.state}"`);
-  }
-  if (!isServiceStatus(row.status)) {
-    throw new UpdaterError("INTERNAL", `Service "${row.id}" has unknown status "${row.status}"`);
-  }
-
-  const config = parseServiceConfig(row.type, rawConfig);
-
-  return {
-    ...row,
-    type: row.type,
-    config,
-    state: row.state,
-    status: row.status,
-  } as Service;
+  return parseServiceConfig(type, value);
 }

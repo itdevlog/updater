@@ -1,66 +1,114 @@
 import { z } from "zod";
 
-import {
-  parseServiceConfig,
-  serviceConfigSchema,
-  type ServiceConfig,
-} from "@/lib/domain/service-config";
-import type { ServiceState } from "@/lib/domain/types";
-
-/** States an administrator may assign through the UI/API. */
-export const USER_SERVICE_STATES = ["enabled", "disabled", "ignored"] as const;
-
-export type UserServiceState = (typeof USER_SERVICE_STATES)[number];
-
-/** Maximum number of services in one bulk action. */
-export const MAX_BULK_SERVICES = 100;
-
-export const BULK_ACTIONS = ["check", "apply"] as const;
-
-export type BulkAction = (typeof BULK_ACTIONS)[number];
-
-export const serviceNameSchema = z
+const idSchema = z.string().trim().min(1).max(128);
+const hashSchema = z
   .string()
   .trim()
-  .min(1, "Name is required")
-  .max(100, "Name must be at most 100 characters");
+  .regex(/^[a-f0-9]{64}$/, "must be a lowercase SHA-256 hex digest");
+
+export { serviceConfigSchema } from "@/lib/domain/service-config";
+
+export const BULK_MAX_IDS = 100;
+
+/** States an administrator may choose from the UI. `missing` is discovery-only. */
+export const SERVICE_USER_STATES = ["discovered", "enabled", "disabled", "ignored"] as const;
+export type ServiceUserState = (typeof SERVICE_USER_STATES)[number];
+
+const serviceNameSchema = z
+  .string()
+  .refine((value) => !/[\0\r\n\t]/.test(value), "must not contain control characters")
+  .trim()
+  .min(1)
+  .max(100);
+
+export const serviceIdSchema = z.object({
+  id: idSchema,
+});
+
+export const unsavedServicePreviewSchema = z
+  .object({
+    serviceId: idSchema,
+    config: z.record(z.string(), z.unknown()),
+  })
+  .strict();
+
+export const serviceApplySchema = z
+  .object({
+    serviceUpdatedAt: z.number().int().nonnegative(),
+    commandPlanHash: hashSchema,
+  })
+  .strict();
 
 /**
- * Body of `PATCH /api/services/:id`. `config` stays `unknown` because its
- * shape depends on the stored service type; the route validates it through
- * `serviceConfigSchema(type)` before writing.
+ * Editable service fields. `config` is intentionally a generic object here:
+ * the route validates it against the stored service type before persisting.
  */
 export const servicePatchSchema = z
   .object({
     name: serviceNameSchema.optional(),
-    config: z.unknown().optional(),
+    config: z.record(z.string(), z.unknown()).optional(),
   })
   .strict()
-  .refine((value) => value.name !== undefined || value.config !== undefined, {
-    message: "Provide name or config",
+  .refine((patch) => patch.name !== undefined || patch.config !== undefined, {
+    message: "patch must contain at least one field",
   });
 
 export const serviceStateSchema = z
   .object({
-    state: z.enum(USER_SERVICE_STATES),
+    state: z.enum(SERVICE_USER_STATES),
   })
   .strict();
 
-export const bulkActionSchema = z
+const bulkConfirmationSchema = z
   .object({
-    action: z.enum(BULK_ACTIONS),
-    ids: z
-      .array(z.string().trim().min(1, "Service id must not be empty"))
-      .min(1, "ids must contain at least one service id")
-      .max(MAX_BULK_SERVICES, `A bulk action accepts at most ${MAX_BULK_SERVICES} service ids`),
+    id: idSchema,
+    serviceUpdatedAt: z.number().int().nonnegative(),
+    commandPlanHash: hashSchema,
   })
   .strict();
 
-/** Narrows a persisted state to the states the state route accepts. */
-export function isUserServiceState(value: string): value is UserServiceState {
-  return (USER_SERVICE_STATES as readonly string[]).includes(value);
-}
+/**
+ * `ids` keeps request order and is capped at 100. Apply confirmations are
+ * optional at the schema level so the route can still return a per-item
+ * `failed` result for an item whose preview was omitted. When present, every
+ * confirmation must refer to a requested id and ids must be unique.
+ */
+export const bulkServiceSchema = z
+  .object({
+    action: z.enum(["check", "apply"]),
+    ids: z.array(idSchema).min(1).max(BULK_MAX_IDS),
+    confirmations: z.array(bulkConfirmationSchema).max(BULK_MAX_IDS).optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (new Set(value.ids).size !== value.ids.length) {
+      ctx.addIssue({ code: "custom", message: "ids must be unique", path: ["ids"] });
+    }
 
-/** Re-exported so callers use the single shared config schema. */
-export { parseServiceConfig, serviceConfigSchema };
-export type { ServiceConfig, ServiceState };
+    const confirmations = value.confirmations ?? [];
+    if (new Set(confirmations.map((item) => item.id)).size !== confirmations.length) {
+      ctx.addIssue({
+        code: "custom",
+        message: "confirmation ids must be unique",
+        path: ["confirmations"],
+      });
+    }
+
+    const requested = new Set(value.ids);
+    for (const confirmation of confirmations) {
+      if (!requested.has(confirmation.id)) {
+        ctx.addIssue({
+          code: "custom",
+          message: "confirmation id must be present in ids",
+          path: ["confirmations"],
+        });
+      }
+    }
+  });
+
+export type UnsavedServicePreviewInput = z.infer<typeof unsavedServicePreviewSchema>;
+export type ServiceApplyInput = z.infer<typeof serviceApplySchema>;
+export type ServicePatchInput = z.infer<typeof servicePatchSchema>;
+export type ServiceStateInput = z.infer<typeof serviceStateSchema>;
+export type BulkServiceInput = z.infer<typeof bulkServiceSchema>;
+export type BulkConfirmation = z.infer<typeof bulkConfirmationSchema>;

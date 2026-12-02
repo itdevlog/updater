@@ -1,304 +1,158 @@
-import { parse as parseYaml } from "yaml";
-
-import { assertSafeAbsolutePath, shellQuote } from "@/lib/domain/command";
-import type { ComposeConfig, GitConfig } from "@/lib/domain/service-config";
-import { UpdaterError } from "@/lib/errors";
-
-import { isRecord } from "./parsers/json";
-import type { FileProbe, GitRepoInfo, RestartTarget, RestartTargetKind } from "./types";
+import path from "node:path";
+import { shellQuote } from "@/lib/domain/command";
+import { buildComposeRestartCommand } from "@/lib/domain/restart";
+import type { GitConfig } from "@/lib/domain/service-config";
+import type { FileProbe, GitRepoInfo, RestartTarget } from "@/lib/discovery/types";
 
 const COMPOSE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"];
-const MAX_METADATA_BYTES = 256 * 1024;
+const NPM_LOCK_FILES = ["package-lock.json", "npm-shrinkwrap.json"];
+const BUILD_TARGET = /^build\s*:/m;
 
-interface ComposeCommandConfig {
-  /** `null` means Compose derives the project name from `--project-directory`. */
-  projectName: string | null;
-  configFiles: string[];
-  workdir: string;
-}
+export { buildComposeRestartCommand };
 
-type NormalizedRestartTarget =
-  | { kind: "systemd"; unit?: string; isRoot?: boolean }
-  | { kind: "compose"; projectName?: string; configFiles?: string[]; workdir?: string }
-  | { kind: "custom"; command?: string | null };
-
-interface RestartResolution {
-  kind: RestartTargetKind;
-  unit: string | null;
-  project: string | null;
-  command: string | null;
-}
-
-function normalizeRestartTarget(target: RestartTarget): NormalizedRestartTarget {
-  return typeof target === "string" ? { kind: target } : target;
-}
-
-function childPath(repoPath: string, name: string): string {
-  return repoPath.endsWith("/") ? `${repoPath}${name}` : `${repoPath}/${name}`;
-}
-
-async function findComposeFile(probe: FileProbe, repoPath: string): Promise<string | null> {
-  for (const name of COMPOSE_FILES) {
-    const candidate = childPath(repoPath, name);
-    if (await probe.exists(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
-/**
- * Returns the explicit top-level `name:` from a compose file, or `null` when
- * Compose should derive the project name from the project directory. The
- * directory basename is intentionally not used: Compose normalizes it and an
- * explicit `-p` with an unnormalized name would target a different project.
- */
-async function composeProjectName(probe: FileProbe, composeFile: string): Promise<string | null> {
-  try {
-    const text = await probe.read(composeFile, MAX_METADATA_BYTES);
-    const parsed: unknown = parseYaml(text);
-    if (isRecord(parsed) && typeof parsed.name === "string") {
-      const name = parsed.name.trim();
-      if (name !== "" && !name.includes("${")) {
-        return name;
-      }
-    }
-  } catch {
-    // An unreadable or invalid compose file still identifies a compose project;
-    // the build/restart command will report the real error.
-  }
-
-  return null;
-}
-
-function composeBaseCommand(config: ComposeCommandConfig): string {
-  const projectName = config.projectName === null ? null : config.projectName.trim();
-  if (projectName !== null && (projectName === "" || projectName.includes("\0"))) {
-    throw new UpdaterError("CONFIG_INVALID", "compose project name must be a non-empty value");
-  }
-  if (config.configFiles.length === 0) {
-    throw new UpdaterError("CONFIG_INVALID", "compose configFiles must contain at least one path");
-  }
-
-  const workdir = assertSafeAbsolutePath(config.workdir, "compose workdir");
-  const parts = ["docker", "compose"];
-  if (projectName !== null) {
-    parts.push("-p", shellQuote(projectName));
-  }
-  for (const file of config.configFiles) {
-    parts.push("-f", shellQuote(assertSafeAbsolutePath(file, "compose configFiles")));
-  }
-  parts.push("--project-directory", shellQuote(workdir));
-
-  return parts.join(" ");
-}
-
-function buildComposeUpCommand(config: ComposeCommandConfig): string {
-  return `${composeBaseCommand(config)} up -d`;
-}
-
-/** Builds the exact, safely quoted command that recreates a compose project. */
-export function buildComposeRestartCommand(config: ComposeConfig): string {
-  return buildComposeUpCommand(config);
-}
-
-function buildComposeBuildCommand(config: ComposeCommandConfig): string {
-  return `${composeBaseCommand(config)} build`;
-}
-
-/**
- * Returns explicit compose details from the restart target, or `null` when
- * the target is a bare `"compose"` and details should be inferred. Supplying
- * only part of the details is a configuration error.
- */
-function composeConfigFromTarget(target: NormalizedRestartTarget): ComposeConfig | null {
-  if (target.kind !== "compose") {
-    return null;
-  }
-
-  const { projectName, configFiles, workdir } = target;
-  const provided = [projectName, configFiles, workdir].filter(
-    (value) => value !== undefined,
-  ).length;
-  if (provided === 0) {
-    return null;
-  }
-  if (projectName === undefined || configFiles === undefined || workdir === undefined) {
-    throw new UpdaterError(
-      "CONFIG_INVALID",
-      "compose restart target requires projectName, configFiles and workdir together",
-    );
-  }
-  if (projectName.trim() === "" || configFiles.length === 0 || workdir.trim() === "") {
-    throw new UpdaterError(
-      "CONFIG_INVALID",
-      "compose restart target requires a project name, config files and workdir",
-    );
-  }
-
-  return { projectName, configFiles, workdir, buildServices: [] };
-}
-
-function packageHasBuildScript(content: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(content);
-    if (!isRecord(parsed) || !isRecord(parsed.scripts)) {
-      return false;
-    }
-    const script = parsed.scripts.build;
-    return typeof script === "string" && script.trim() !== "";
-  } catch {
-    return false;
-  }
-}
-
-async function inferBuildCommand(
+export async function inferGitConfig(
   probe: FileProbe,
-  repoPath: string,
-  composeConfig: ComposeConfig | null,
-): Promise<string | null> {
-  if (composeConfig !== null) {
-    return buildComposeBuildCommand(composeConfig);
-  }
+  repo: GitRepoInfo,
+  restartTarget: RestartTarget | null,
+): Promise<GitConfig> {
+  const buildCommand = await inferBuildCommand(probe, repo.repoPath);
+  const restart = resolveRestart(restartTarget);
 
-  const composeFile = await findComposeFile(probe, repoPath);
-  if (composeFile !== null) {
-    const projectName = await composeProjectName(probe, composeFile);
-    return buildComposeBuildCommand({
-      projectName,
-      configFiles: [composeFile],
-      workdir: repoPath,
-    });
-  }
+  return {
+    repoPath: repo.repoPath,
+    branch: repo.branch ?? null,
+    remote: repo.remote ?? null,
+    buildCommand,
+    restartCommand: restart.command,
+    restartKind: restart.kind,
+    systemdUnit: restart.systemdUnit,
+    composeProject: restart.composeProject,
+  };
+}
 
-  const packageJson = childPath(repoPath, "package.json");
-  if (await probe.exists(packageJson)) {
-    const content = await probe.read(packageJson, MAX_METADATA_BYTES);
-    const hasLock =
-      (await probe.exists(childPath(repoPath, "package-lock.json"))) ||
-      (await probe.exists(childPath(repoPath, "npm-shrinkwrap.json")));
-    const install = hasLock ? "npm ci" : "npm install";
-    return packageHasBuildScript(content) ? `${install} && npm run build` : install;
-  }
-
-  const makefile = childPath(repoPath, "Makefile");
-  if (await probe.exists(makefile)) {
-    const content = await probe.read(makefile, MAX_METADATA_BYTES);
-    if (/^build\s*:/m.test(content)) {
-      return "make build";
+async function inferBuildCommand(probe: FileProbe, repoPath: string): Promise<string | null> {
+  for (const composeFile of COMPOSE_FILES) {
+    if (await fileExists(probe, joinPath(repoPath, composeFile))) {
+      return "docker compose build";
     }
   }
 
-  if (await probe.exists(childPath(repoPath, "go.mod"))) {
+  const npmCommand = await inferNpmBuild(probe, repoPath);
+  if (npmCommand !== null) {
+    return npmCommand;
+  }
+
+  const makefile = await readOptional(probe, joinPath(repoPath, "Makefile"));
+  if (makefile !== null && BUILD_TARGET.test(makefile)) {
+    return "make build";
+  }
+
+  if (await fileExists(probe, joinPath(repoPath, "go.mod"))) {
     return "go build ./...";
   }
 
-  if (await probe.exists(childPath(repoPath, "pyproject.toml"))) {
+  if (await fileExists(probe, joinPath(repoPath, "pyproject.toml"))) {
     return "python3 -m pip install -e .";
   }
 
   return null;
 }
 
-async function inferRestart(
-  probe: FileProbe,
-  repoPath: string,
-  target: NormalizedRestartTarget,
-  composeConfig: ComposeConfig | null,
-): Promise<RestartResolution> {
+async function inferNpmBuild(probe: FileProbe, repoPath: string): Promise<string | null> {
+  const packageJson = await readOptional(probe, joinPath(repoPath, "package.json"));
+  if (packageJson === null) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(packageJson);
+  } catch {
+    return null;
+  }
+
+  if (!isRecord(parsed) || !isRecord(parsed.scripts)) {
+    return null;
+  }
+
+  const buildScript = parsed.scripts.build;
+  if (typeof buildScript !== "string" || buildScript.trim().length === 0) {
+    return null;
+  }
+
+  let install = "npm install";
+  for (const lockFile of NPM_LOCK_FILES) {
+    if (await fileExists(probe, joinPath(repoPath, lockFile))) {
+      install = "npm ci";
+      break;
+    }
+  }
+
+  return `${install} && npm run build`;
+}
+
+function resolveRestart(target: RestartTarget | null): {
+  command: string | null;
+  kind: GitConfig["restartKind"];
+  systemdUnit: string | null;
+  composeProject: string | null;
+} {
+  if (target === null) {
+    return { command: null, kind: null, systemdUnit: null, composeProject: null };
+  }
+
   switch (target.kind) {
     case "systemd": {
-      const unit = target.unit?.trim() ?? "";
-      if (target.unit !== undefined && unit === "") {
-        throw new UpdaterError("CONFIG_INVALID", "systemd restart unit must not be empty");
-      }
-      if (unit === "") {
-        return { kind: "systemd", unit: null, project: null, command: null };
-      }
-      if (unit.includes("\0")) {
-        throw new UpdaterError("CONFIG_INVALID", "systemd restart unit must not contain NUL");
-      }
-
-      const prefix = target.isRoot === true ? "" : "sudo -n ";
+      const sudo = target.isRoot === true ? "" : "sudo -n ";
       return {
+        command: `${sudo}systemctl restart ${shellQuote(target.unit)}`,
         kind: "systemd",
-        unit,
-        project: null,
-        command: `${prefix}systemctl restart ${shellQuote(unit)}`,
+        systemdUnit: target.unit,
+        composeProject: null,
       };
     }
-
-    case "compose": {
-      if (composeConfig !== null) {
-        return {
-          kind: "compose",
-          unit: null,
-          project: composeConfig.projectName,
-          command: buildComposeRestartCommand(composeConfig),
-        };
-      }
-
-      const composeFile = await findComposeFile(probe, repoPath);
-      if (composeFile === null) {
-        return { kind: "compose", unit: null, project: null, command: null };
-      }
-
-      const projectName = await composeProjectName(probe, composeFile);
+    case "compose":
       return {
+        command: buildComposeRestartCommand(target.config),
         kind: "compose",
-        unit: null,
-        project: projectName,
-        command: buildComposeUpCommand({
-          projectName,
-          configFiles: [composeFile],
-          workdir: repoPath,
-        }),
+        systemdUnit: null,
+        composeProject: target.config.projectName,
       };
-    }
-
     case "custom": {
-      const raw = target.command;
-      const command = typeof raw === "string" ? raw.trim() : "";
-      if (command.includes("\0")) {
-        throw new UpdaterError("CONFIG_INVALID", "custom restart command must not contain NUL");
-      }
+      const command = target.command.trim();
       return {
+        command: command.length > 0 ? command : null,
         kind: "custom",
-        unit: null,
-        project: null,
-        command: command === "" ? null : command,
+        systemdUnit: null,
+        composeProject: null,
       };
     }
   }
 }
 
-/**
- * Infers a git service config from repository contents. Build strategy priority
- * is compose, package.json, Makefile, go.mod, pyproject.toml; restart commands
- * come from the supplied target and are always shell-quoted.
- */
-export async function inferGitConfig(
-  probe: FileProbe,
-  repo: GitRepoInfo,
-  restartTarget: RestartTarget,
-): Promise<GitConfig> {
-  const repoPath = assertSafeAbsolutePath(repo.path, "repo path");
-  const target = normalizeRestartTarget(restartTarget);
-  const composeConfig = composeConfigFromTarget(target);
-  const branch = repo.branch?.trim() ?? "";
-  const remote = repo.remote?.trim() ?? "";
+async function readOptional(probe: FileProbe, filePath: string): Promise<string | null> {
+  try {
+    if (!(await probe.exists(filePath))) {
+      return null;
+    }
+    return await probe.read(filePath);
+  } catch {
+    return null;
+  }
+}
 
-  const buildCommand = await inferBuildCommand(probe, repoPath, composeConfig);
-  const restart = await inferRestart(probe, repoPath, target, composeConfig);
+async function fileExists(probe: FileProbe, filePath: string): Promise<boolean> {
+  try {
+    return await probe.exists(filePath);
+  } catch {
+    return false;
+  }
+}
 
-  return {
-    repoPath,
-    branch: branch === "" ? null : branch,
-    remote: remote === "" ? null : remote,
-    buildCommand,
-    restartCommand: restart.command,
-    restartKind: restart.kind,
-    systemdUnit: restart.unit,
-    composeProject: restart.project,
-  };
+function joinPath(repoPath: string, fileName: string): string {
+  return path.posix.join(repoPath, fileName);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

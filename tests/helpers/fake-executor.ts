@@ -5,136 +5,146 @@ import type {
   LogSink,
   RemoteExecutor,
 } from "@/lib/ssh/types";
-
 import { FakeLogSink } from "./fake-log";
 
-export interface FakeResponse {
-  stdout?: string;
-  stderr?: string;
-  code?: number;
+export type FakeResultFactory = (
+  command: string,
+  opts?: ExecOptions,
+) => Partial<ExecResult> | Promise<Partial<ExecResult>>;
+
+export interface FakeCommandRuleObject {
+  /** Regex or substring matched against the complete remote command. */
+  match: RegExp | string;
+  /** Result returned for a matching command. */
+  result: Partial<ExecResult> | FakeResultFactory;
 }
 
-export type FakeMatcher = string | RegExp;
-
-export type FakeCommandSpec =
-  [matcher: FakeMatcher, response: FakeResponse] | { match: FakeMatcher; result: FakeResponse };
+/** Accepts either an object rule or the terse `[match, result]` tuple form. */
+export type FakeCommandRule =
+  FakeCommandRuleObject | readonly [RegExp | string, Partial<ExecResult> | FakeResultFactory];
 
 export interface FakeExecutorOptions {
-  isRoot?: boolean;
-  /** Response used when no configured command matches. Defaults to exit 0. */
-  defaultResult?: FakeResponse;
-  /** Files returned by `readFile`; unknown paths reject. */
+  commands?: FakeCommandRule[];
+  defaultResult?: Partial<ExecResult>;
   files?: Record<string, string>;
+  isRoot?: boolean;
 }
 
-function matches(matcher: FakeMatcher, command: string): boolean {
-  return typeof matcher === "string" ? command.includes(matcher) : matcher.test(command);
-}
+export const DEFAULT_FAKE_RESULT: ExecResult = { stdout: "", stderr: "", code: 0 };
 
-function normalize(spec: FakeCommandSpec): { match: FakeMatcher; result: FakeResponse } {
-  return Array.isArray(spec) ? { match: spec[0], result: spec[1] } : spec;
-}
-
-/**
- * Scriptable `RemoteExecutor`. Commands are matched in declaration order by
- * substring (string matcher) or regex; every invocation is recorded with its
- * full command and options.
- */
 export class FakeExecutor implements RemoteExecutor {
   readonly commands: string[] = [];
-  readonly calls: Array<{ command: string; options?: ExecOptions }> = [];
-  readonly reads: string[] = [];
-  isRoot: boolean;
+  readonly streamedCommands: string[] = [];
+  readonly readFiles: string[] = [];
+  readonly isRoot: boolean;
+  closed = false;
 
-  private readonly specs: Array<{ match: FakeMatcher; result: FakeResponse }>;
-  private readonly defaultResult: FakeResponse;
-  private readonly files: Record<string, string>;
-
-  constructor(specs: FakeCommandSpec[] = [], options: FakeExecutorOptions = {}) {
-    this.specs = specs.map(normalize);
-    this.defaultResult = options.defaultResult ?? {};
-    this.files = options.files ?? {};
+  constructor(private readonly options: FakeExecutorOptions = {}) {
     this.isRoot = options.isRoot ?? false;
   }
 
-  private responseFor(command: string): Required<FakeResponse> {
-    const spec = this.specs.find((candidate) => matches(candidate.match, command));
-    const result = spec?.result ?? this.defaultResult;
-    return {
-      stdout: result.stdout ?? "",
-      stderr: result.stderr ?? "",
-      code: result.code ?? 0,
-    };
-  }
-
-  exec(command: string, options?: ExecOptions): Promise<ExecResult> {
-    if (options?.signal?.aborted) {
-      return Promise.reject(options.signal.reason ?? new Error("aborted"));
-    }
-
+  async exec(command: string, opts?: ExecOptions): Promise<ExecResult> {
     this.commands.push(command);
-    this.calls.push({ command, options });
-    return Promise.resolve(this.responseFor(command));
+    return this.resolve(command, opts);
   }
 
-  async stream(command: string, sink: LogSink, options?: ExecOptions): Promise<ExecResult> {
+  async stream(command: string, sink: LogSink, opts?: ExecOptions): Promise<ExecResult> {
+    this.streamedCommands.push(command);
     sink.command(command);
-    const result = await this.exec(command, options);
-    if (result.stdout !== "") {
+    const result = await this.exec(command, opts);
+
+    if (result.stdout.length > 0) {
       sink.stdout(result.stdout);
     }
-    if (result.stderr !== "") {
+    if (result.stderr.length > 0) {
       sink.stderr(result.stderr);
     }
+
     return result;
   }
 
-  readFile(path: string, maxBytes?: number, options?: ExecOptions): Promise<string> {
-    void options;
-    this.reads.push(path);
-    if (!Object.hasOwn(this.files, path)) {
-      return Promise.reject(new Error(`unexpected read of ${path}`));
+  async readFile(path: string): Promise<string> {
+    this.readFiles.push(path);
+    const content = this.options.files?.[path];
+
+    if (content === undefined) {
+      throw new Error(`ENOENT: ${path}`);
     }
-    return Promise.resolve(this.files[path] ?? "");
+
+    return content;
   }
 
   close(): void {
-    // Nothing to release in the fake.
+    this.closed = true;
+  }
+
+  private async resolve(command: string, opts?: ExecOptions): Promise<ExecResult> {
+    const rule = this.options.commands?.find((candidate) => matches(ruleMatch(candidate), command));
+    if (rule === undefined) {
+      return { ...DEFAULT_FAKE_RESULT, ...this.options.defaultResult };
+    }
+
+    const result = ruleResult(rule);
+    const value = typeof result === "function" ? await result(command, opts) : result;
+
+    return {
+      ...DEFAULT_FAKE_RESULT,
+      ...value,
+      stdout: value.stdout ?? "",
+      stderr: value.stderr ?? "",
+      code: value.code ?? 0,
+    };
   }
 }
 
+export interface FakeExecContext extends ExecContext {
+  /** Convenience alias for `executor.commands`. */
+  commands: string[];
+  executor: FakeExecutor;
+  log: FakeLogSink;
+}
+
 export interface FakeContextOptions extends FakeExecutorOptions {
-  commands?: FakeCommandSpec[];
   arch?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
-  log?: LogSink;
-  executor?: FakeExecutor;
+  log?: FakeLogSink;
 }
 
-export type FakeContext = ExecContext & {
-  executor: FakeExecutor;
-  /** Full command strings recorded by the executor, shared by reference. */
-  commands: string[];
-};
-
-/** Builds an `ExecContext` backed by `FakeExecutor` for updater tests. */
-export function fakeCtx(options: FakeContextOptions = {}): FakeContext {
-  const executor =
-    options.executor ??
-    new FakeExecutor(options.commands ?? [], {
-      isRoot: options.isRoot,
-      defaultResult: options.defaultResult,
-      files: options.files,
-    });
+export function fakeCtx(options: FakeContextOptions = {}): FakeExecContext {
+  const executor = new FakeExecutor(options);
+  const log = options.log ?? new FakeLogSink();
 
   return {
     executor,
-    isRoot: options.isRoot ?? executor.isRoot,
-    arch: options.arch ?? "x86_64",
-    log: options.log ?? new FakeLogSink(),
-    timeoutMs: options.timeoutMs ?? 300_000,
-    signal: options.signal ?? new AbortController().signal,
     commands: executor.commands,
+    isRoot: options.isRoot ?? false,
+    arch: options.arch ?? "amd64",
+    log,
+    timeoutMs: options.timeoutMs ?? 60_000,
+    signal: options.signal ?? new AbortController().signal,
   };
+}
+
+function isTupleRule(
+  rule: FakeCommandRule,
+): rule is readonly [RegExp | string, Partial<ExecResult> | FakeResultFactory] {
+  return Array.isArray(rule);
+}
+
+function ruleMatch(rule: FakeCommandRule): RegExp | string {
+  return isTupleRule(rule) ? rule[0] : rule.match;
+}
+
+function ruleResult(rule: FakeCommandRule): Partial<ExecResult> | FakeResultFactory {
+  return isTupleRule(rule) ? rule[1] : rule.result;
+}
+
+function matches(pattern: RegExp | string, command: string): boolean {
+  if (typeof pattern === "string") {
+    return command.includes(pattern);
+  }
+
+  pattern.lastIndex = 0;
+  return pattern.test(command);
 }

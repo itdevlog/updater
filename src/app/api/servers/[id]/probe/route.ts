@@ -1,48 +1,37 @@
-import type { NextResponse } from "next/server";
-
-import { jsonError, jsonOk, toErrorResponse } from "@/lib/api/response";
-import { assertSameOrigin } from "@/lib/auth/origin";
-import { loadEnv } from "@/lib/config/env";
-import { getDb } from "@/lib/db";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
+import { probeRateLimiter } from "@/lib/auth/rate-limit";
 import { getServer } from "@/lib/db/repositories/servers";
+import { UpdaterError } from "@/lib/errors";
 import { probeServer } from "@/lib/ssh/connection";
+import { getServerRouteContext } from "@/lib/servers/api";
+import { serverIdSchema } from "@/lib/validation/server";
 
-export const runtime = "nodejs";
+export const POST = apiHandler(
+  {
+    params: serverIdSchema,
+    rateLimit: {
+      limiter: probeRateLimiter,
+      key: ({ ip }) => ip,
+    },
+  },
+  async ({ params }) => {
+    const { db } = getServerRouteContext();
+    const server = getServer(db, params.id);
 
-export interface ServerProbeRouteContext {
-  params: Promise<{ id: string }>;
-}
-
-/**
- * Re-probes a saved server with its stored connection settings. The returned
- * fingerprint is only a proposal; `POST /api/servers/[id]/confirm` persists it.
- */
-export async function POST(
-  request: Request,
-  context: ServerProbeRouteContext,
-): Promise<NextResponse> {
-  try {
-    assertSameOrigin(request);
-
-    const { id } = await context.params;
-    const server = getServer(getDb(), id);
     if (server === undefined) {
-      return jsonError("NOT_FOUND", "Server not found", 404);
+      throw new UpdaterError("NOT_FOUND", `Server ${params.id} not found`);
     }
 
-    const env = loadEnv();
-    const probe = await probeServer(
-      {
-        host: server.host,
-        port: server.port,
-        username: server.username,
-        keyFile: server.keyFile,
-      },
-      { keysDir: env.keysDir },
-    );
+    const { fingerprint } = await probeServer({
+      host: server.host,
+      port: server.port,
+      username: server.username,
+    });
 
-    return jsonOk({ fingerprint: probe.fingerprint });
-  } catch (error) {
-    return toErrorResponse(error);
-  }
-}
+    return jsonOk({
+      fingerprint,
+      currentFingerprint: server.hostKeyFingerprint,
+    });
+  },
+);

@@ -1,431 +1,366 @@
-import { describe, expect, it } from "vitest";
-
-import { createJob, getJob } from "@/lib/db/repositories/jobs";
-import { getJobLogText } from "@/lib/db/repositories/logs";
-import { createServer } from "@/lib/db/repositories/servers";
-import {
-  getService,
-  setServiceState,
-  upsertDiscoveredService,
-} from "@/lib/db/repositories/services";
-import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
-import { UpdaterError } from "@/lib/errors";
-import { JobLogBus, type JobLogEvent } from "@/lib/jobs/bus";
-import type { JobDeps } from "@/lib/jobs/execute";
-import { JobWorker } from "@/lib/jobs/worker";
-
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDb } from "../../helpers/db";
-import { FakeExecutor } from "../../helpers/fake-executor";
+import type { Database } from "@/lib/db";
+import { getJob, enqueueJob, requestRunningCancellation } from "@/lib/db/repositories/jobs";
+import { createServer } from "@/lib/db/repositories/servers";
+import { upsertDiscoveredService } from "@/lib/db/repositories/services";
+import { hashCommandPlan, type CommandPlan } from "@/lib/domain/command-plan";
+import type { Service } from "@/lib/domain/service";
+import type { JobDeps } from "@/lib/jobs/execute";
+import { JobWorker, type JobRun } from "@/lib/jobs/worker";
 
-function createServerFor(db: ReturnType<typeof createTestDb>, index: number) {
-  return createServer(db, {
-    name: `server-${index}`,
-    host: `198.51.100.${index + 1}`,
-    username: "root",
-    keyFile: "id_ed25519",
-    hostKeyFingerprint: "SHA256:abc",
-  });
-}
+const NOW = 1_700_000_000_000;
 
-function makeDeps(db: ReturnType<typeof createTestDb>): JobDeps {
-  return {
-    db,
-    connect: async () => ({ executor: new FakeExecutor() }),
-    scanServer: async () => ({
-      candidates: [],
-      warnings: [],
-      environment: {
-        os: null,
-        dockerVersion: null,
-        composeVersion: null,
-        systemdAvailable: false,
-        aptAvailable: false,
-      },
-    }),
-    strategyFor: () => {
-      throw new Error("strategyFor should not be called");
+const PLAN: CommandPlan = {
+  version: 1,
+  steps: [
+    {
+      phase: "preflight",
+      command: "true",
+      mutating: false,
+      stopOnFailure: true,
+      labelKey: "apply.preflight",
     },
-    settings: DEFAULT_SETTINGS,
-    now: () => 1_000,
-  };
-}
+    {
+      phase: "mutate",
+      command: "docker compose pull",
+      mutating: true,
+      stopOnFailure: true,
+      labelKey: "apply.pull",
+    },
+  ],
+};
 
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
+class FakeRuns {
+  readonly started: string[] = [];
+  readonly aborted: string[] = [];
+  private readonly pending = new Map<
+    string,
+    { resolve: () => void; reject: (error: Error) => void }
+  >();
 
-function abortableRun(_job: unknown, _log: unknown, signal: AbortSignal): Promise<void> {
-  return new Promise<void>((_resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-  });
-}
+  readonly run: JobRun = (job, context) => {
+    this.started.push(job.id);
 
-describe("JobWorker scheduling", () => {
-  it("respects the global concurrency limit", async () => {
-    const db = createTestDb();
-    const first = createServerFor(db, 0);
-    const second = createServerFor(db, 1);
-    const a = createJob(db, { kind: "check", serverId: first.id });
-    const b = createJob(db, { kind: "check", serverId: second.id });
-
-    const gate = deferred();
-    const started: string[] = [];
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: { globalConcurrency: 1 },
-      run: async (job) => {
-        started.push(job.id);
-        await gate.promise;
-      },
-    });
-
-    expect(worker.tick()).toBe(1);
-    expect(started).toEqual([a.id]);
-    expect(getJob(db, a.id)?.status).toBe("running");
-
-    // The limit is reached and the other server's job stays queued.
-    expect(worker.tick()).toBe(0);
-    expect(getJob(db, b.id)?.status).toBe("queued");
-
-    gate.resolve();
-    await worker.waitForIdle();
-    expect(getJob(db, a.id)?.status).toBe("succeeded");
-
-    expect(worker.tick()).toBe(1);
-    expect(started).toEqual([a.id, b.id]);
-    await worker.waitForIdle();
-    expect(getJob(db, b.id)?.status).toBe("succeeded");
-  });
-
-  it("re-evaluates the live settings provider when concurrency changes", async () => {
-    const db = createTestDb();
-    const first = createServerFor(db, 0);
-    const second = createServerFor(db, 1);
-    const a = createJob(db, { kind: "check", serverId: first.id });
-    const b = createJob(db, { kind: "check", serverId: second.id });
-
-    const gate = deferred();
-    const started: string[] = [];
-    let current = { globalConcurrency: 1 };
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: () => current,
-      run: async (job) => {
-        started.push(job.id);
-        await gate.promise;
-      },
-    });
-
-    expect(worker.tick()).toBe(1);
-    expect(started).toEqual([a.id]);
-
-    current = { globalConcurrency: 2 };
-    expect(worker.tick()).toBe(1);
-    expect(started).toEqual([a.id, b.id]);
-
-    gate.resolve();
-    await worker.waitForIdle();
-  });
-
-  it("uses the live log limit for each claimed job", async () => {
-    const db = createTestDb();
-    const first = createServerFor(db, 0);
-    const second = createServerFor(db, 1);
-    const a = createJob(db, { kind: "check", serverId: first.id });
-    const b = createJob(db, { kind: "check", serverId: second.id });
-
-    let current = { globalConcurrency: 1, logMaxBytes: 100 };
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: () => current,
-      run: async (_job, log) => {
-        log.stdout("x".repeat(500));
-      },
-    });
-
-    worker.tick();
-    await worker.waitForIdle();
-    expect(getJobLogText(db, a.id)).toContain("[log truncated]");
-
-    current = { globalConcurrency: 1, logMaxBytes: 5_000 };
-    worker.tick();
-    await worker.waitForIdle();
-    expect(getJobLogText(db, b.id)).not.toContain("[log truncated]");
-  });
-
-  it("never runs two jobs for the same server at once", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const a = createJob(db, { kind: "check", serverId: server.id });
-    const b = createJob(db, { kind: "scan", serverId: server.id });
-
-    const gate = deferred();
-    const started: string[] = [];
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: { globalConcurrency: 4 },
-      run: async (job) => {
-        started.push(job.id);
-        await gate.promise;
-      },
-    });
-
-    expect(worker.tick()).toBe(1);
-    expect(started).toEqual([a.id]);
-    expect(worker.tick()).toBe(0);
-    expect(getJob(db, b.id)?.status).toBe("queued");
-
-    gate.resolve();
-    await worker.waitForIdle();
-    expect(worker.tick()).toBe(1);
-    expect(started).toEqual([a.id, b.id]);
-    await worker.waitForIdle();
-  });
-
-  it("writes logs and publishes an end event when a job finishes", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const job = createJob(db, { kind: "scan", serverId: server.id });
-    const bus = new JobLogBus();
-    const events: JobLogEvent[] = [];
-    bus.subscribe(job.id, (event) => events.push(event));
-
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: { globalConcurrency: 1 },
-      bus,
-      run: async (_job, log) => {
-        log.system("working");
-      },
-    });
-
-    worker.tick();
-    await worker.waitForIdle();
-
-    expect(getJobLogText(db, job.id)).toContain("[system] working");
-    expect(events.some((event) => event.type === "end")).toBe(true);
-    expect(getJob(db, job.id)?.status).toBe("succeeded");
-  });
-
-  it("keeps a check job succeeded when a per-service strategy fails", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const service = upsertDiscoveredService(
-      db,
-      server.id,
-      {
-        type: "systemd",
-        name: "demo.service",
-        identifier: "demo.service",
-        path: null,
-        config: { unit: "demo.service", repoPath: null, updateCommand: null },
-      },
-      500,
-    ).service;
-    setServiceState(db, service.id, "enabled");
-    const job = createJob(db, { kind: "check", serverId: server.id });
-    const deps = makeDeps(db);
-    deps.strategyFor = () => ({
-      type: "systemd",
-      check: async () => {
-        throw new UpdaterError("COMMAND_FAILED", "unit exploded");
-      },
-      apply: async () => ({ success: false, details: {} }),
-      preview: () => [],
-    });
-
-    const worker = new JobWorker({
-      db,
-      deps,
-      settings: { globalConcurrency: 1 },
-    });
-
-    worker.tick();
-    await worker.waitForIdle();
-
-    expect(getJob(db, job.id)?.status).toBe("succeeded");
-    expect(getService(db, service.id)).toMatchObject({
-      status: "error",
-      lastCheckedAt: 1_000,
-      lastError: "unit exploded",
-    });
-  });
-
-  it("does not let a throwing subscriber affect the job or leak an unhandled rejection", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const job = createJob(db, { kind: "scan", serverId: server.id });
-    const bus = new JobLogBus();
-    const received: JobLogEvent[] = [];
-
-    bus.subscribe(job.id, () => {
-      throw new Error("SSE controller closed");
-    });
-    bus.subscribe(job.id, (event) => received.push(event));
-
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown) => {
-      unhandled.push(reason);
-    };
-    process.on("unhandledRejection", onUnhandled);
-
-    try {
-      const worker = new JobWorker({
-        db,
-        deps: makeDeps(db),
-        settings: { globalConcurrency: 1 },
-        bus,
-        run: async (_job, log) => {
-          log.system("working");
-        },
+    return new Promise<void>((resolve, reject) => {
+      this.pending.set(job.id, { resolve, reject });
+      context.signal.addEventListener("abort", () => {
+        this.aborted.push(job.id);
+        resolve();
       });
+    }).finally(() => {
+      this.pending.delete(job.id);
+    });
+  };
 
-      worker.tick();
-      await worker.waitForIdle();
-      // Let Node emit unhandledRejection for any promise that escaped.
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
+  runningJobs(): string[] {
+    return [...this.pending.keys()];
+  }
+
+  finishFirst(): void {
+    const first = this.pending.entries().next();
+    if (!first.done) {
+      first.value[1].resolve();
+      this.pending.delete(first.value[0]);
     }
+  }
 
-    expect(getJob(db, job.id)?.status).toBe("succeeded");
-    expect(received.some((event) => event.type === "log")).toBe(true);
-    expect(received.some((event) => event.type === "end")).toBe(true);
-    expect(unhandled).toEqual([]);
+  finish(jobId: string): void {
+    this.pending.get(jobId)?.resolve();
+    this.pending.delete(jobId);
+  }
+}
+
+describe("JobWorker", () => {
+  const databases: Database[] = [];
+  let hostCounter = 0;
+
+  afterEach(() => {
+    for (const db of databases.splice(0)) {
+      db.$client.close();
+    }
   });
 
-  it("maps strategy errors to failed jobs", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const job = createJob(db, { kind: "scan", serverId: server.id });
+  function db(): Database {
+    const database = createTestDb();
+    databases.push(database);
+    return database;
+  }
 
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
+  function server(database: Database, name = "server") {
+    hostCounter += 1;
+    return createServer(database, {
+      name,
+      host: `203.0.113.${hostCounter}`,
+      username: "root",
+      keyFile: "id_ed25519",
+      hostKeyFingerprint: "SHA256:" + "b".repeat(43),
+    });
+  }
+
+  function service(database: Database, serverId: string, identifier: string): Service {
+    return upsertDiscoveredService(
+      database,
+      serverId,
+      {
+        type: "compose",
+        name: identifier,
+        identifier,
+        path: `/srv/${identifier}`,
+        config: {
+          projectName: identifier,
+          configFiles: [`/srv/${identifier}/compose.yml`],
+          workdir: `/srv/${identifier}`,
+          buildServices: [],
+        },
+      },
+      NOW,
+    ).service;
+  }
+
+  function applyPayload(serviceRow: Service) {
+    return {
+      serviceUpdatedAt: serviceRow.updatedAt,
+      configSnapshot: serviceRow.config,
+      commandPlan: PLAN,
+      commandPlanHash: hashCommandPlan(PLAN),
+    };
+  }
+
+  function deps(database: Database): JobDeps {
+    return {
+      db: database,
+      connect: async () => {
+        throw new Error("Unexpected connect in worker test");
+      },
+      scanServer: async () => {
+        throw new Error("Unexpected scan in worker test");
+      },
+      strategyFor: () => {
+        throw new Error("Unexpected strategy in worker test");
+      },
+    };
+  }
+
+  function worker(database: Database, runs: FakeRuns, globalConcurrency: number): JobWorker {
+    return new JobWorker({
+      db: database,
+      deps: deps(database),
+      settings: { globalConcurrency },
+      run: runs.run,
+      now: () => NOW,
+    });
+  }
+
+  it("honours the global concurrency limit across servers", async () => {
+    const database = db();
+    const runs = new FakeRuns();
+    const jobWorker = worker(database, runs, 2);
+    const servers = [server(database, "one"), server(database, "two"), server(database, "three")];
+    const jobs = servers.map((row) => enqueueJob(database, { kind: "scan", serverId: row.id }).job);
+
+    await jobWorker.tick();
+
+    expect(runs.started).toHaveLength(2);
+    expect(runs.runningJobs()).toHaveLength(2);
+    expect(jobs.filter((job) => getJob(database, job.id)?.status === "running")).toHaveLength(2);
+    expect(jobs.filter((job) => getJob(database, job.id)?.status === "queued")).toHaveLength(1);
+
+    const first = runs.started[0] as string;
+    runs.finishFirst();
+    await jobWorker.waitForJob(first);
+    await jobWorker.tick();
+
+    expect(runs.started).toHaveLength(3);
+    expect(runs.runningJobs()).toHaveLength(2);
+
+    for (const jobId of runs.runningJobs()) {
+      runs.finish(jobId);
+    }
+    await jobWorker.waitForIdle();
+  });
+
+  it("serializes two queued jobs of the same server at claim time", async () => {
+    const database = db();
+    const runs = new FakeRuns();
+    const jobWorker = worker(database, runs, 3);
+    const target = server(database, "same-server");
+    const firstService = service(database, target.id, "first");
+    const secondService = service(database, target.id, "second");
+    const first = enqueueJob(database, {
+      kind: "check",
+      serverId: target.id,
+      serviceId: firstService.id,
+    }).job;
+    const second = enqueueJob(database, {
+      kind: "check",
+      serverId: target.id,
+      serviceId: secondService.id,
+    }).job;
+
+    await jobWorker.tick();
+
+    expect(runs.started).toHaveLength(1);
+    expect(runs.runningJobs()).toHaveLength(1);
+    expect(getJob(database, first.id)?.status).toBe("running");
+    expect(getJob(database, second.id)?.status).toBe("queued");
+
+    runs.finishFirst();
+    await jobWorker.waitForIdle();
+    await jobWorker.tick();
+
+    expect(runs.started).toHaveLength(2);
+    expect(runs.runningJobs()).toHaveLength(1);
+    expect(runs.started[0]).toBe(first.id);
+    expect(runs.started[1]).toBe(second.id);
+
+    runs.finish(second.id);
+    await jobWorker.waitForIdle();
+  });
+
+  it("cancels a running read-only job and never accepts a late success", async () => {
+    const database = db();
+    const runs = new FakeRuns();
+    const jobWorker = worker(database, runs, 1);
+    const target = server(database);
+    const job = enqueueJob(database, { kind: "check", serverId: target.id }).job;
+
+    await jobWorker.tick();
+    expect(getJob(database, job.id)?.status).toBe("running");
+
+    expect(jobWorker.cancel(job.id)).toBe(true);
+    // Simulate the executor resolving successfully after cancellation.
+    runs.finish(job.id);
+    await jobWorker.waitForIdle();
+
+    expect(runs.aborted).toEqual([job.id]);
+    expect(getJob(database, job.id)).toMatchObject({
+      status: "cancelled",
+      cancelRequestedAt: NOW,
+      finishedAt: NOW,
+    });
+  });
+
+  it("aborts an active read-only job when cancelRequestedAt is set by the repository", async () => {
+    const database = db();
+    const runs = new FakeRuns();
+    const jobWorker = worker(database, runs, 1);
+    const target = server(database);
+    const job = enqueueJob(database, { kind: "check", serverId: target.id }).job;
+
+    await jobWorker.tick();
+    expect(requestRunningCancellation(database, job.id, NOW)).toBe(true);
+
+    // The 1-second tick polls cancellation requests; tick() makes it deterministic.
+    await jobWorker.tick();
+    await jobWorker.waitForJob(job.id);
+
+    expect(runs.aborted).toEqual([job.id]);
+    expect(getJob(database, job.id)).toMatchObject({
+      status: "cancelled",
+      cancelRequestedAt: NOW,
+    });
+  });
+
+  it("persists a structured partial server-wide check result as succeeded", async () => {
+    const database = db();
+    const runs = new FakeRuns();
+    const jobWorker = new JobWorker({
+      db: database,
+      deps: deps(database),
       settings: { globalConcurrency: 1 },
-      run: async () => {
-        throw new UpdaterError("COMMAND_FAILED", "cosmic rays");
+      now: () => NOW,
+      run: async (job) => {
+        runs.started.push(job.id);
+        return {
+          partial: true,
+          items: [
+            { serviceId: "one", status: "ok" },
+            { serviceId: "two", status: "error", errorCode: "COMMAND_FAILED" },
+          ],
+          counts: { total: 2, succeeded: 1, failed: 1 },
+        };
       },
     });
+    const target = server(database);
+    const job = enqueueJob(database, { kind: "check", serverId: target.id }).job;
 
-    worker.tick();
-    await worker.waitForIdle();
+    await jobWorker.tick();
+    await jobWorker.waitForJob(job.id);
 
-    expect(getJob(db, job.id)).toMatchObject({
-      status: "failed",
-      errorCode: "COMMAND_FAILED",
-      errorMessage: "cosmic rays",
+    const stored = getJob(database, job.id);
+    expect(stored?.status).toBe("succeeded");
+    expect(JSON.parse(stored?.result ?? "{}")).toMatchObject({
+      partial: true,
+      counts: { total: 2, succeeded: 1, failed: 1 },
     });
+    expect(stored?.result).toContain("COMMAND_FAILED");
   });
 
-  it("cancels a running scan and records the cancelled status", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const job = createJob(db, { kind: "scan", serverId: server.id });
+  it("cancels a queued apply but rejects cancelling a running apply", async () => {
+    const database = db();
+    const runs = new FakeRuns();
+    const jobWorker = worker(database, runs, 1);
+    const target = server(database);
+    const demo = service(database, target.id, "demo");
 
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: { globalConcurrency: 1 },
-      run: abortableRun,
-    });
+    const queued = enqueueJob(database, {
+      kind: "apply",
+      serverId: target.id,
+      serviceId: demo.id,
+      payload: applyPayload(demo),
+    }).job;
+    expect(jobWorker.cancel(queued.id)).toBe(true);
+    expect(getJob(database, queued.id)?.status).toBe("cancelled");
 
-    worker.tick();
-    expect(worker.cancel(job.id)).toBe(true);
-    await worker.waitForIdle();
+    const running = enqueueJob(database, {
+      kind: "apply",
+      serverId: target.id,
+      serviceId: demo.id,
+      payload: applyPayload(demo),
+    }).job;
+    await jobWorker.tick();
+    expect(getJob(database, running.id)?.status).toBe("running");
 
-    expect(getJob(db, job.id)?.status).toBe("cancelled");
-    expect(getJob(db, job.id)?.errorCode).toBeNull();
-  });
-
-  it("cancels a still-queued job without starting it", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const job = createJob(db, { kind: "check", serverId: server.id });
-
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: { globalConcurrency: 1 },
-      run: async () => undefined,
-    });
-
-    expect(worker.cancel(job.id)).toBe(true);
-    expect(getJob(db, job.id)?.status).toBe("cancelled");
-    expect(worker.tick()).toBe(0);
-  });
-
-  it("refuses to cancel apply jobs", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const job = createJob(db, { kind: "apply", serverId: server.id });
-
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: { globalConcurrency: 1 },
-      run: async () => undefined,
-    });
-
-    expect(() => worker.cancel(job.id)).toThrowError(
+    expect(() => jobWorker.cancel(running.id)).toThrow(
       expect.objectContaining({ code: "JOB_NOT_CANCELLABLE" }),
     );
+    expect(getJob(database, running.id)).toMatchObject({
+      status: "running",
+      cancelRequestedAt: null,
+    });
+
+    runs.finish(running.id);
+    await jobWorker.waitForIdle();
   });
 
-  it("times a job out with COMMAND_TIMEOUT", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const job = createJob(db, { kind: "scan", serverId: server.id });
+  it("survives a rejected background tick and keeps the worker usable", async () => {
+    const database = db();
+    const runs = new FakeRuns();
+    const jobWorker = worker(database, runs, 1);
+    const tickOnce = vi
+      .spyOn(jobWorker as unknown as { tickOnce: () => Promise<void> }, "tickOnce")
+      .mockRejectedValueOnce(new Error("database busy"));
 
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: { globalConcurrency: 1 },
-      timeouts: { scan: 5 },
-      run: abortableRun,
-    });
+    jobWorker.start();
+    await new Promise((resolve) => setTimeout(resolve, 20));
 
-    worker.tick();
-    await worker.waitForIdle();
-
-    expect(getJob(db, job.id)).toMatchObject({
-      status: "failed",
-      errorCode: "COMMAND_TIMEOUT",
-    });
+    expect(tickOnce).toHaveBeenCalled();
+    await jobWorker.stop();
   });
 
-  it("stops the loop and marks in-flight jobs interrupted", async () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0);
-    const job = createJob(db, { kind: "scan", serverId: server.id });
+  it("does not tick or start jobs until tick is called and stops cleanly", async () => {
+    const database = db();
+    const runs = new FakeRuns();
+    const jobWorker = worker(database, runs, 1);
+    const target = server(database);
+    enqueueJob(database, { kind: "scan", serverId: target.id });
 
-    const worker = new JobWorker({
-      db,
-      deps: makeDeps(db),
-      settings: { globalConcurrency: 1 },
-      intervalMs: 50,
-      run: abortableRun,
-    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(runs.started).toHaveLength(0);
 
-    worker.start();
-    expect(worker.isRunning()).toBe(true);
-    await worker.stop();
-
-    expect(worker.isRunning()).toBe(false);
-    expect(getJob(db, job.id)?.status).toBe("interrupted");
-    expect(worker.tick()).toBe(0);
+    jobWorker.start();
+    await jobWorker.stop();
+    expect(runs.runningJobs()).toHaveLength(0);
   });
 });

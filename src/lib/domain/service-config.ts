@@ -1,61 +1,67 @@
 import { z } from "zod";
-
+import { assertSafeAbsolutePath } from "@/lib/domain/command";
+import { isServiceType, type ServiceType } from "@/lib/domain/types";
 import { UpdaterError } from "@/lib/errors";
 
-import { assertSafeAbsolutePath } from "./command";
-import type { ServiceType } from "./types";
-
-function absolutePath(field: string) {
-  return z.string().refine(
-    (value) => {
-      try {
-        assertSafeAbsolutePath(value, field);
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    { message: `${field} must be an absolute, normalized path without NUL or ".." segments` },
-  );
+function safeAbsolutePath(field: string) {
+  return z.string().superRefine((value, ctx) => {
+    try {
+      assertSafeAbsolutePath(value, field);
+    } catch (error) {
+      ctx.addIssue({
+        code: "custom",
+        message: error instanceof Error ? error.message : `Invalid ${field}`,
+      });
+    }
+  });
 }
 
-const nonEmptyText = (field: string) => z.string().trim().min(1, `${field} must not be empty`);
+const nonEmptyString = z.string().min(1);
+const nullableString = z.string().min(1).nullable();
 
-export const composeConfigSchema = z.object({
-  projectName: nonEmptyText("projectName"),
-  configFiles: z
-    .array(absolutePath("configFiles"))
-    .min(1, "configFiles must contain at least one path"),
-  workdir: absolutePath("workdir"),
-  buildServices: z.array(nonEmptyText("buildServices")).default([]),
-});
+export const composeConfigSchema = z
+  .object({
+    projectName: nonEmptyString,
+    configFiles: z.array(safeAbsolutePath("configFiles")).min(1),
+    workdir: safeAbsolutePath("workdir"),
+    buildServices: z.array(nonEmptyString),
+  })
+  .strict();
 
-export const gitConfigSchema = z.object({
-  repoPath: absolutePath("repoPath"),
-  branch: z.string().nullable().default(null),
-  remote: z.string().nullable().default(null),
-  buildCommand: z.string().nullable().default(null),
-  restartCommand: z.string().nullable().default(null),
-  restartKind: z.enum(["systemd", "compose", "custom"]).nullable().default(null),
-  systemdUnit: z.string().nullable().default(null),
-  composeProject: z.string().nullable().default(null),
-});
+export const gitConfigSchema = z
+  .object({
+    repoPath: safeAbsolutePath("repoPath"),
+    branch: nullableString,
+    remote: nullableString,
+    buildCommand: nullableString,
+    restartCommand: nullableString,
+    restartKind: z.enum(["systemd", "compose", "custom"]).nullable(),
+    systemdUnit: nullableString,
+    composeProject: nullableString,
+  })
+  .strict();
 
-export const systemdConfigSchema = z.object({
-  unit: nonEmptyText("unit"),
-  repoPath: absolutePath("repoPath").nullable().default(null),
-  updateCommand: z.string().nullable().default(null),
-});
+export const systemdConfigSchema = z
+  .object({
+    unit: nonEmptyString,
+    repoPath: safeAbsolutePath("repoPath").nullable(),
+    updateCommand: nullableString,
+  })
+  .strict();
 
-export const containerConfigSchema = z.object({
-  containerName: nonEmptyText("containerName"),
-  image: nonEmptyText("image"),
-});
+export const containerConfigSchema = z
+  .object({
+    containerName: nonEmptyString,
+    image: nonEmptyString,
+  })
+  .strict();
 
 export type ComposeConfig = z.infer<typeof composeConfigSchema>;
 export type GitConfig = z.infer<typeof gitConfigSchema>;
 export type SystemdConfig = z.infer<typeof systemdConfigSchema>;
 export type ContainerConfig = z.infer<typeof containerConfigSchema>;
+
+export type ServiceConfig = ComposeConfig | GitConfig | SystemdConfig | ContainerConfig;
 
 export interface ServiceConfigMap {
   compose: ComposeConfig;
@@ -64,47 +70,41 @@ export interface ServiceConfigMap {
   container: ContainerConfig;
 }
 
-export type ServiceConfig = ServiceConfigMap[ServiceType];
-export type ServiceConfigFor<T extends ServiceType> = ServiceConfigMap[T];
-
-const configSchemas: { [T in ServiceType]: z.ZodType<ServiceConfigFor<T>> } = {
-  compose: composeConfigSchema,
-  git: gitConfigSchema,
-  systemd: systemdConfigSchema,
-  container: containerConfigSchema,
-};
-
-export function serviceConfigSchema<T extends ServiceType>(
-  type: T,
-): z.ZodType<ServiceConfigFor<T>> {
-  const schema = configSchemas[type];
-  if (schema === undefined) {
-    throw new UpdaterError(
-      "CONFIG_INVALID",
-      `CONFIG_INVALID: unknown service type "${String(type)}"`,
-    );
+export function serviceConfigSchema(type: ServiceType): z.ZodType<ServiceConfig> {
+  switch (type) {
+    case "compose":
+      return composeConfigSchema;
+    case "git":
+      return gitConfigSchema;
+    case "systemd":
+      return systemdConfigSchema;
+    case "container":
+      return containerConfigSchema;
+    default:
+      throw invalidConfig(type, new Error(`Unknown service type: ${String(type)}`));
   }
-
-  return schema;
 }
 
-/**
- * Parses and validates the `config` column for a service type. The returned
- * object is typed for the requested type and has defaults applied.
- */
 export function parseServiceConfig<T extends ServiceType>(
   type: T,
   value: unknown,
-): ServiceConfigFor<T> {
-  const parsed = serviceConfigSchema(type).safeParse(value);
-  if (!parsed.success) {
-    const issues = parsed.error.issues
-      .map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`)
-      .join("; ");
-    throw new UpdaterError("CONFIG_INVALID", `CONFIG_INVALID: invalid ${type} config: ${issues}`, {
-      details: parsed.error.issues,
-    });
+): ServiceConfigMap[T] {
+  if (!isServiceType(type)) {
+    throw invalidConfig(type, new Error(`Unknown service type: ${String(type)}`));
   }
 
-  return parsed.data;
+  const result = serviceConfigSchema(type).safeParse(value);
+  if (!result.success) {
+    throw invalidConfig(type, result.error);
+  }
+
+  return result.data as ServiceConfigMap[T];
+}
+
+function invalidConfig(type: string, cause: unknown): UpdaterError {
+  const detail = cause instanceof Error ? cause.message : String(cause);
+
+  return new UpdaterError("CONFIG_INVALID", `CONFIG_INVALID: invalid ${type} config: ${detail}`, {
+    cause,
+  });
 }

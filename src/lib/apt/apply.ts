@@ -1,47 +1,33 @@
-import {
-  DEFAULT_EXEC_TIMEOUT_MS,
-  DEFAULT_MAX_OUTPUT_BYTES,
-  type ExecContext,
-} from "@/lib/ssh/types";
-
-import {
-  buildAptUpgradeCommand,
-  classifyAptFailure,
-  sudoFailure,
-  thrownAptFailure,
-  type AptFailure,
-} from "./commands";
-import type { AptApplyResult } from "./types";
-
-function failureResult(failure: AptFailure): AptApplyResult {
-  return { success: false, errorCode: failure.code, errorMessage: failure.message };
-}
+import type { CommandPlan, PlannedCommand } from "@/lib/domain/command-plan";
+import type { ErrorCode } from "@/lib/errors";
+import type { ExecContext, ExecResult } from "@/lib/ssh/types";
+import { executePlan } from "@/lib/updaters/execution";
+import type { ApplyResult } from "@/lib/updaters/types";
+import { isAptLockError } from "./parsers";
 
 /**
- * Applies pending apt upgrades with the exact noninteractive command from the
- * design. No dist-upgrade, no autoremove and no automatic reboot are used.
- * Cancellation is rethrown; other errors become a failed result. The
- * post-apply recheck belongs to the job handler so it can persist results.
+ * Executes exactly the supplied immutable apt plan. The plan is never rebuilt,
+ * reconnected, or retried: a transport failure of the upgrade is reported as
+ * `possible`, while a returned apt lock error proves no mutation started.
  */
-export async function applyApt(ctx: ExecContext): Promise<AptApplyResult> {
-  try {
-    const sudo = await sudoFailure(ctx);
-    if (sudo !== null) {
-      return failureResult(sudo);
-    }
+export async function applyApt(ctx: ExecContext, plan: CommandPlan): Promise<ApplyResult> {
+  const result = await executePlan(ctx, ctx.log, plan, aptFailureCode);
 
-    const result = await ctx.executor.stream(buildAptUpgradeCommand(ctx.isRoot), ctx.log, {
-      timeoutMs: ctx.timeoutMs > 0 ? ctx.timeoutMs : DEFAULT_EXEC_TIMEOUT_MS,
-      maxBytes: DEFAULT_MAX_OUTPUT_BYTES,
-      signal: ctx.signal,
-    });
-
-    if (result.code !== 0) {
-      return failureResult(classifyAptFailure(result, "apt-get upgrade"));
-    }
-
-    return { success: true };
-  } catch (error) {
-    return failureResult(thrownAptFailure(ctx, error));
+  if (!result.success && result.errorCode === "APT_LOCKED" && result.remoteChange === "possible") {
+    return { ...result, remoteChange: "none" };
   }
+
+  return result;
+}
+
+function aptFailureCode(step: PlannedCommand, result: ExecResult | null): ErrorCode {
+  if (step.phase === "preflight") {
+    return "SUDO_REQUIRED";
+  }
+
+  if (result !== null && isAptLockError(`${result.stderr}\n${result.stdout}`)) {
+    return "APT_LOCKED";
+  }
+
+  return "APT_FAILED";
 }

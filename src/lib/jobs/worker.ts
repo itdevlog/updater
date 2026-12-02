@@ -1,301 +1,413 @@
 import type { Database } from "@/lib/db/client";
 import type { JobRow } from "@/lib/db/schema";
-import { getJob } from "@/lib/db/repositories/jobs";
-import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
+import {
+  cancelQueuedJob,
+  claimNextJob,
+  finishJob,
+  getJob,
+  requestRunningCancellation,
+} from "@/lib/db/repositories/jobs";
 import type { JobKind, JobResult } from "@/lib/domain/job";
-import { isJobKind } from "@/lib/domain/job";
-import { errorCodeOf, UpdaterError } from "@/lib/errors";
+import { UpdaterError } from "@/lib/errors";
+import { getLogger } from "@/lib/logger";
+import { JobLogBus } from "./bus";
+import { executeJob, JOB_TIMEOUTS_MS, type JobDeps } from "./execute";
+import { JobLogWriter, DEFAULT_LOG_MAX_BYTES } from "./log-writer";
 
-import { jobLogBus, type JobLogBus } from "./bus";
-import { executeJob, JOB_TIMEOUTS, type JobDeps } from "./execute";
-import { JobLogWriter } from "./log-writer";
-import { cancelQueuedJob, claimNextJob, finishJob } from "./queue";
-
-/** Kinds a user may cancel; apply jobs are rejected explicitly. */
-const CANCELLABLE_KINDS: ReadonlySet<JobKind> = new Set(["scan", "check", "apt_check"]);
+const WORKER_INTERVAL_MS = 1_000;
 
 export interface JobWorkerSettings {
   globalConcurrency: number;
   logMaxBytes?: number;
 }
 
-/**
- * A function is re-evaluated on every tick/job, so settings edited from the
- * dashboard apply without restarting the worker.
- */
-export type JobWorkerSettingsSource = JobWorkerSettings | (() => JobWorkerSettings);
+export interface JobRunContext {
+  signal: AbortSignal;
+}
 
-export type JobRun = (job: JobRow, log: JobLogWriter, signal: AbortSignal) => Promise<void>;
+export type JobRun = (job: JobRow, context: JobRunContext) => Promise<JobResult | void>;
 
 export interface JobWorkerOptions {
   db: Database;
   deps: JobDeps;
-  settings: JobWorkerSettingsSource;
-  bus?: JobLogBus;
-  /** Defaults to `executeJob`; injectable for scheduler/unit tests. */
+  settings: JobWorkerSettings;
+  /** Test seam; production uses the built-in executeJob wrapper. */
   run?: JobRun;
-  intervalMs?: number;
-  /** Per-kind overrides, mostly for tests. */
-  timeouts?: Partial<Record<JobKind, number>>;
   now?: () => number;
+  bus?: JobLogBus;
 }
 
+type AbortReason = "timeout" | "cancel" | "stop";
+
 interface ActiveJob {
-  serverId: string;
-  controller: AbortController;
+  readonly job: JobRow;
+  readonly controller: AbortController;
+  abortReason: AbortReason | null;
   promise: Promise<void>;
 }
 
-function errorText(error: unknown): string {
-  if (error instanceof UpdaterError) {
-    return error.message;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** One job per server; the queue claim enforces that across workers too. */
-function timeoutFor(kind: JobKind, overrides?: Partial<Record<JobKind, number>>): number {
-  return overrides?.[kind] ?? JOB_TIMEOUTS[kind];
-}
-
 /**
- * In-process worker. `tick()` claims up to the global concurrency limit while
- * never claiming two jobs for the same server, launches them with an abort
- * controller, and records the terminal status exactly once.
+ * In-process worker. `tick()` is deterministic and interval-free for tests;
+ * `start()` additionally runs it once per second.
  */
 export class JobWorker {
+  readonly bus: JobLogBus;
   private readonly db: Database;
   private readonly deps: JobDeps;
-  private readonly settings: JobWorkerSettingsSource;
-  private readonly bus: JobLogBus;
-  private readonly run: JobRun;
-  private readonly intervalMs: number;
-  private readonly timeouts: Partial<Record<JobKind, number>> | undefined;
+  private readonly globalConcurrency: number;
+  private readonly logMaxBytes: number;
+  private readonly run: JobRun | undefined;
   private readonly now: () => number;
-
   private readonly active = new Map<string, ActiveJob>();
-  private readonly cancelRequested = new Set<string>();
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private running = false;
-  private stopping = false;
-  private disposed = false;
+  private readonly activeServers = new Set<string>();
+  private interval: ReturnType<typeof setInterval> | undefined;
+  private tickPromise: Promise<void> | undefined;
 
   constructor(options: JobWorkerOptions) {
+    if (
+      !Number.isInteger(options.settings.globalConcurrency) ||
+      options.settings.globalConcurrency < 1
+    ) {
+      throw new UpdaterError("CONFIG_INVALID", "globalConcurrency must be a positive integer");
+    }
+
     this.db = options.db;
     this.deps = options.deps;
-    this.settings = options.settings;
-    this.bus = options.bus ?? jobLogBus;
-    this.intervalMs = options.intervalMs ?? 1_000;
-    this.timeouts = options.timeouts;
-    this.now = options.now ?? options.deps.now ?? Date.now;
-    this.run =
-      options.run ??
-      ((job, log, signal) => executeJob(this.deps, job, log, { signal, now: this.now }));
+    this.globalConcurrency = options.settings.globalConcurrency;
+    this.logMaxBytes = options.settings.logMaxBytes ?? DEFAULT_LOG_MAX_BYTES;
+    this.run = options.run;
+    this.now = options.now ?? (() => Date.now());
+    this.bus = options.bus ?? new JobLogBus();
   }
 
+  /** Claims and starts as many jobs as the global and per-server limits allow. */
+  tick(): Promise<void> {
+    if (this.tickPromise !== undefined) {
+      return this.tickPromise;
+    }
+
+    const promise = this.tickOnce().finally(() => {
+      this.tickPromise = undefined;
+    });
+    this.tickPromise = promise;
+
+    return promise;
+  }
+
+  /** Starts the 1-second loop. Jobs are not started before the first tick. */
   start(): void {
-    if (this.running || this.disposed) {
+    if (this.interval !== undefined) {
       return;
     }
 
-    this.running = true;
-    this.tick();
-    this.timer = setInterval(() => {
-      this.tick();
-    }, this.intervalMs);
-    this.timer.unref?.();
+    void this.tick().catch((error: unknown) => this.logTickFailure(error));
+    this.interval = setInterval(() => {
+      void this.tick().catch((error: unknown) => this.logTickFailure(error));
+    }, WORKER_INTERVAL_MS);
+    this.interval.unref?.();
   }
 
+  /** Stops the loop and aborts cancellable in-flight read-only jobs. */
   async stop(): Promise<void> {
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
+    if (this.interval !== undefined) {
+      clearInterval(this.interval);
+      this.interval = undefined;
     }
-    this.running = false;
-    this.stopping = true;
 
-    for (const entry of this.active.values()) {
-      if (!entry.controller.signal.aborted) {
-        entry.controller.abort(new UpdaterError("INTERNAL", "worker is shutting down"));
+    for (const active of this.active.values()) {
+      if (!isCancellable(active.job.kind) || active.abortReason !== null) {
+        continue;
       }
+      active.abortReason = "stop";
+      active.controller.abort();
     }
 
     await this.waitForIdle();
-    this.disposed = true;
-  }
-
-  isRunning(): boolean {
-    return this.running;
   }
 
   /**
-   * Claims and launches as many jobs as the concurrency limit allows. Returns
-   * the number of jobs started. Safe to call without `start()` in tests.
-   */
-  tick(): number {
-    if (this.disposed) {
-      return 0;
-    }
-
-    const concurrency = Math.max(1, Math.trunc(this.currentSettings().globalConcurrency));
-    let available = concurrency - this.active.size;
-    let started = 0;
-
-    while (available > 0) {
-      const activeServers = new Set([...this.active.values()].map((entry) => entry.serverId));
-      const job = claimNextJob(this.db, { activeServers, now: this.now() });
-      if (job === null) {
-        break;
-      }
-
-      this.startJob(job);
-      started += 1;
-      available -= 1;
-    }
-
-    return started;
-  }
-
-  /** Waits until every currently running job has finished and been recorded. */
-  async waitForIdle(): Promise<void> {
-    while (this.active.size > 0) {
-      await Promise.allSettled([...this.active.values()].map((entry) => entry.promise));
-    }
-  }
-
-  /**
-   * Cancels a queued or running scan/check job. Apply and apt-apply jobs are
-   * rejected with `JOB_NOT_CANCELLABLE`.
+   * Cancels a queued job of any kind, or requests cancellation of a running
+   * read-only job. Running apply/apt_apply throw `JOB_NOT_CANCELLABLE`.
    */
   cancel(jobId: string): boolean {
-    const job = getJob(this.db, jobId);
-    if (job === undefined) {
-      throw new UpdaterError("NOT_FOUND", `Job "${jobId}" not found`);
-    }
-    if (!isJobKind(job.kind) || !CANCELLABLE_KINDS.has(job.kind)) {
-      throw new UpdaterError("JOB_NOT_CANCELLABLE", `Job kind "${job.kind}" cannot be cancelled`);
-    }
-
-    const entry = this.active.get(jobId);
-    if (entry !== undefined) {
-      this.cancelRequested.add(jobId);
-      if (!entry.controller.signal.aborted) {
-        entry.controller.abort(new UpdaterError("INTERNAL", "job cancelled"));
-      }
+    const now = this.now();
+    if (cancelQueuedJob(this.db, jobId, now)) {
       return true;
     }
 
-    const cancelled = cancelQueuedJob(this.db, jobId, this.now());
-    if (cancelled) {
-      this.bus.publishEnd(jobId);
+    const job = getJob(this.db, jobId);
+    if (job === undefined || job.status !== "running") {
+      return false;
     }
-    return cancelled;
+
+    // The repository enforces JOB_NOT_CANCELLABLE for running apply/apt_apply.
+    if (!requestRunningCancellation(this.db, jobId, now)) {
+      return false;
+    }
+
+    const active = this.active.get(jobId);
+    if (active !== undefined && active.abortReason === null) {
+      active.abortReason = "cancel";
+      active.controller.abort();
+    }
+
+    return true;
   }
 
-  private startJob(job: JobRow): void {
-    const controller = new AbortController();
-    const maxBytes = this.currentSettings().logMaxBytes ?? DEFAULT_SETTINGS.logMaxBytes;
-    const writer = new JobLogWriter(this.db, job.id, this.bus, maxBytes, this.now);
-    const timeoutMs = timeoutFor(job.kind as JobKind, this.timeouts);
+  /** Resolves when every job started by this worker has settled. */
+  async waitForIdle(): Promise<void> {
+    while (this.active.size > 0) {
+      await Promise.allSettled([...this.active.values()].map((active) => active.promise));
+    }
+  }
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (!controller.signal.aborted) {
-          controller.abort(
-            new UpdaterError(
-              "COMMAND_TIMEOUT",
-              `Job "${job.id}" exceeded its ${timeoutMs} ms timeout`,
-            ),
-          );
-        }
-      }, timeoutMs);
-      timer.unref?.();
+  /** Resolves when one specific job started by this worker has settled. */
+  async waitForJob(jobId: string): Promise<void> {
+    const active = this.active.get(jobId);
+    if (active !== undefined) {
+      await active.promise;
+    }
+  }
+
+  private async tickOnce(): Promise<void> {
+    this.pollCancellations();
+
+    while (this.active.size < this.globalConcurrency) {
+      const job = claimNextJob(this.db, {
+        activeServers: this.activeServers,
+        now: this.now(),
+      });
+      if (job === null) {
+        return;
+      }
+      this.launch(job);
+    }
+  }
+
+  private launch(job: JobRow): void {
+    if (job.cancelRequestedAt !== null && isCancellable(job.kind)) {
+      finishJob(this.db, job.id, { status: "cancelled", finishedAt: this.now() });
+      return;
     }
 
-    const entry: ActiveJob = {
-      serverId: job.serverId,
+    const controller = new AbortController();
+    const active: ActiveJob = {
+      job,
       controller,
+      abortReason: null,
       promise: Promise.resolve(),
     };
-    // Register before the first await so the concurrency and server checks see
-    // this server immediately.
-    this.active.set(job.id, entry);
+    this.active.set(job.id, active);
+    this.activeServers.add(job.serverId);
 
-    entry.promise = (async () => {
-      let result: JobResult | undefined;
-
-      try {
-        this.safeLog(writer, `${job.kind} job started`);
-        await this.run(job, writer, controller.signal);
-
-        if (this.cancelRequested.has(job.id)) {
-          this.safeLog(writer, "Job cancelled");
-          result = { status: "cancelled", finishedAt: this.now() };
-        } else {
-          this.safeLog(writer, "Job succeeded");
-          result = { status: "succeeded", exitCode: 0, finishedAt: this.now() };
+    active.promise = this.runJob(active)
+      .catch((error: unknown) => {
+        // Every terminal path is handled inside runJob; a persistence failure
+        // during shutdown must be logged, not become an unhandled rejection.
+        getLogger().error(
+          { event: "worker.job_persistence_failed", jobId: job.id, error: errorMessage(error) },
+          "job terminal persistence failed",
+        );
+      })
+      .finally(() => {
+        if (this.active.get(job.id) === active) {
+          this.active.delete(job.id);
+          this.activeServers.delete(job.serverId);
         }
-      } catch (error) {
-        const reason: unknown = controller.signal.reason;
-
-        if (this.cancelRequested.has(job.id)) {
-          this.safeLog(writer, "Job cancelled");
-          result = { status: "cancelled", finishedAt: this.now() };
-        } else if (reason instanceof UpdaterError && reason.code === "COMMAND_TIMEOUT") {
-          this.safeLog(writer, `Job timed out: ${reason.message}`);
-          result = {
-            status: "failed",
-            errorCode: "COMMAND_TIMEOUT",
-            errorMessage: reason.message,
-            finishedAt: this.now(),
-          };
-        } else if (this.stopping) {
-          this.safeLog(writer, "Job interrupted by shutdown");
-          result = { status: "interrupted", finishedAt: this.now() };
-        } else {
-          const code = errorCodeOf(error);
-          const message = errorText(error);
-          this.safeLog(writer, `Job failed: ${code}: ${message}`);
-          result = {
-            status: "failed",
-            errorCode: code,
-            errorMessage: message,
-            finishedAt: this.now(),
-          };
-        }
-      } finally {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-        }
-        this.cancelRequested.delete(job.id);
-        this.active.delete(job.id);
-
-        try {
-          if (result !== undefined) {
-            finishJob(this.db, job.id, result);
-          }
-        } catch {
-          // The server (and job) may have been deleted while running.
-        } finally {
-          this.bus.publishEnd(job.id);
-        }
-      }
-    })().catch(() => {
-      // Defensive: job accounting and bus delivery must never produce an
-      // unhandled rejection that terminates the process.
-    });
+      });
   }
 
-  private safeLog(writer: JobLogWriter, message: string): void {
+  private async runJob(active: ActiveJob): Promise<void> {
+    const { job, controller } = active;
+    const timeoutMs = JOB_TIMEOUTS_MS[job.kind as JobKind] ?? JOB_TIMEOUTS_MS.check;
+    const timer = setTimeout(() => {
+      if (active.abortReason === null) {
+        active.abortReason = "timeout";
+        controller.abort();
+      }
+    }, timeoutMs);
+    timer.unref?.();
+
     try {
-      writer.system(message);
-    } catch {
-      // Logging must never change the job outcome.
+      const execution = this.invoke(job, { signal: controller.signal });
+      const result = await raceAbort(execution, controller.signal);
+
+      if (active.abortReason === "stop") {
+        return;
+      }
+      if (active.abortReason === "cancel" || this.hasCancellationRequest(job.id)) {
+        this.finish(active, {
+          status: "cancelled",
+          finishedAt: this.now(),
+        });
+        return;
+      }
+
+      this.finishSucceeded(active, result ?? undefined);
+    } catch (error) {
+      if (active.abortReason === "stop") {
+        return;
+      }
+      if (active.abortReason === "cancel" || this.hasCancellationRequest(job.id)) {
+        this.finish(active, { status: "cancelled", finishedAt: this.now() });
+        return;
+      }
+      if (active.abortReason === "timeout") {
+        this.finish(active, {
+          status: "failed",
+          finishedAt: this.now(),
+          errorCode: "COMMAND_TIMEOUT",
+          errorMessage: `Job ${job.kind} exceeded its ${timeoutMs} ms timeout`,
+        });
+        return;
+      }
+
+      const details = errorDetails(error);
+      this.finish(active, {
+        status: "failed",
+        finishedAt: this.now(),
+        errorCode: details.errorCode,
+        errorMessage: details.errorMessage,
+      });
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  private currentSettings(): JobWorkerSettings {
-    return typeof this.settings === "function" ? this.settings() : this.settings;
+  private invoke(job: JobRow, context: JobRunContext): Promise<JobResult | void> {
+    if (this.run !== undefined) {
+      return this.run(job, context);
+    }
+
+    return this.executeWithLogs(job, context);
   }
+
+  private async executeWithLogs(
+    job: JobRow,
+    context: JobRunContext,
+  ): Promise<JobResult | undefined> {
+    const writer = new JobLogWriter(this.db, job.id, this.bus, this.logMaxBytes, this.now);
+
+    try {
+      writer.info(`Starting ${job.kind} job ${job.id}`);
+      const result = await executeJob(
+        {
+          ...this.deps,
+          signal: context.signal,
+          now: this.now,
+          timeoutMs: JOB_TIMEOUTS_MS[job.kind as JobKind] ?? JOB_TIMEOUTS_MS.check,
+        },
+        job,
+        writer,
+      );
+      writer.info(`Finished ${job.kind} job ${job.id}`);
+
+      return result ?? undefined;
+    } finally {
+      await writer.close();
+    }
+  }
+
+  private finishSucceeded(active: ActiveJob, result: JobResult | undefined): void {
+    if (this.hasCancellationRequest(active.job.id)) {
+      this.finish(active, { status: "cancelled", finishedAt: this.now() });
+      return;
+    }
+
+    const finished = finishJob(this.db, active.job.id, {
+      status: "succeeded",
+      finishedAt: this.now(),
+      ...(result === undefined ? {} : { result }),
+    });
+    if (!finished && this.hasCancellationRequest(active.job.id)) {
+      this.finish(active, { status: "cancelled", finishedAt: this.now() });
+    }
+  }
+
+  private finish(
+    active: ActiveJob,
+    input: {
+      status: "succeeded" | "failed" | "cancelled";
+      finishedAt: number;
+      errorCode?: Parameters<typeof finishJob>[2]["errorCode"];
+      errorMessage?: string;
+      result?: JobResult;
+    },
+  ): void {
+    finishJob(this.db, active.job.id, input);
+  }
+
+  private logTickFailure(error: unknown): void {
+    getLogger().error(
+      { event: "worker.tick_failed", error: errorMessage(error) },
+      "worker tick failed",
+    );
+  }
+
+  private hasCancellationRequest(jobId: string): boolean {
+    const stored = getJob(this.db, jobId);
+    return stored !== undefined && stored.cancelRequestedAt !== null;
+  }
+
+  private pollCancellations(): void {
+    for (const active of this.active.values()) {
+      if (active.abortReason !== null || !isCancellable(active.job.kind)) {
+        continue;
+      }
+      if (this.hasCancellationRequest(active.job.id)) {
+        active.abortReason = "cancel";
+        active.controller.abort();
+      }
+    }
+  }
+}
+
+function isCancellable(kind: string): boolean {
+  return kind !== "apply" && kind !== "apt_apply";
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new UpdaterError("COMMAND_FAILED", "Job was aborted"));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => {
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = (): void => {
+      cleanup();
+      reject(new UpdaterError("COMMAND_FAILED", "Job was aborted"));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function errorDetails(error: unknown): {
+  errorCode: Parameters<typeof finishJob>[2]["errorCode"];
+  errorMessage: string;
+} {
+  if (error instanceof UpdaterError) {
+    return { errorCode: error.code, errorMessage: error.message };
+  }
+
+  return {
+    errorCode: "INTERNAL",
+    errorMessage: error instanceof Error ? error.message : "Internal error",
+  };
 }

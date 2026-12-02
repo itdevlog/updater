@@ -1,136 +1,79 @@
-import { DEFAULT_LOCALE, t, type Locale } from "@/lib/i18n/config";
+import { formatDate, type Locale } from "@/lib/i18n/config";
 
-const PLACEHOLDER = "—";
+const DURATION_UNITS: Record<Locale, readonly [string, string, string, string]> = {
+  ru: ["д", "ч", "м", "с"],
+  en: ["d", "h", "m", "s"],
+};
 
-const BYTE_UNITS = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte"] as const;
-
-function unit(locale: Locale, key: string): string {
-  return t(locale, `format.units.${key}`);
-}
-
-function numberFormatter(locale: Locale): Intl.NumberFormat {
-  return new Intl.NumberFormat(locale === "ru" ? "ru-RU" : "en-US", {
-    maximumFractionDigits: 1,
-  });
-}
+const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const;
 
 /**
- * Formats a timestamp for display in server-side rendered pages. UTC is the
- * default so the server and the hydrated client always produce identical text;
- * callers that show settings-aware times pass the stored IANA timezone.
+ * Human-readable duration using locale-specific short units. The exact brief
+ * value is preserved: `formatDuration(65_000)` → `1м 5с`.
  */
-export function formatDateTime(
-  value: number | Date | null | undefined,
-  locale: Locale = DEFAULT_LOCALE,
-  timeZone = "UTC",
-): string {
-  if (value === null || value === undefined) {
-    return PLACEHOLDER;
+export function formatDuration(milliseconds: number, locale: Locale = "ru"): string {
+  const units = DURATION_UNITS[locale] ?? DURATION_UNITS.ru;
+  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1_000));
+
+  if (totalSeconds === 0) {
+    return `0${units[3]}`;
   }
 
-  const timestamp = value instanceof Date ? value.getTime() : value;
-  if (!Number.isFinite(timestamp)) {
-    return PLACEHOLDER;
-  }
-
-  return new Intl.DateTimeFormat(locale === "ru" ? "ru-RU" : "en-US", {
-    dateStyle: "medium",
-    timeStyle: "short",
-    timeZone,
-  }).format(timestamp);
-}
-
-/**
- * Formats a duration using compact units ("1м 5с"). Only the two most
- * significant non-zero units are shown so table cells stay readable.
- */
-export function formatDuration(ms: number, locale: Locale = DEFAULT_LOCALE): string {
-  if (!Number.isFinite(ms)) {
-    return PLACEHOLDER;
-  }
-
-  const safe = Math.max(0, Math.round(ms));
-  if (safe === 0) {
-    return `0${unit(locale, "second")}`;
-  }
-  if (safe < 1_000) {
-    return `${safe}${unit(locale, "millisecond")}`;
-  }
-
-  const totalSeconds = Math.round(safe / 1_000);
-  if (totalSeconds < 60) {
-    return `${totalSeconds}${unit(locale, "second")}`;
-  }
-
-  const totalMinutes = Math.floor(totalSeconds / 60);
+  const days = Math.floor(totalSeconds / 86_400);
+  const hours = Math.floor((totalSeconds % 86_400) / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
   const seconds = totalSeconds % 60;
-  if (totalMinutes < 60) {
-    return seconds === 0
-      ? `${totalMinutes}${unit(locale, "minute")}`
-      : `${totalMinutes}${unit(locale, "minute")} ${seconds}${unit(locale, "second")}`;
-  }
+  const parts: string[] = [];
 
-  const totalHours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  if (totalHours < 24) {
-    return minutes === 0
-      ? `${totalHours}${unit(locale, "hour")}`
-      : `${totalHours}${unit(locale, "hour")} ${minutes}${unit(locale, "minute")}`;
-  }
-
-  const days = Math.floor(totalHours / 24);
-  const hours = totalHours % 24;
-  const parts = [`${days}${unit(locale, "day")}`];
-  if (hours > 0) {
-    parts.push(`${hours}${unit(locale, "hour")}`);
-  }
-  if (minutes > 0) {
-    parts.push(`${minutes}${unit(locale, "minute")}`);
-  }
+  if (days > 0) parts.push(`${days}${units[0]}`);
+  if (hours > 0) parts.push(`${hours}${units[1]}`);
+  if (minutes > 0) parts.push(`${minutes}${units[2]}`);
+  if (seconds > 0) parts.push(`${seconds}${units[3]}`);
 
   return parts.join(" ");
 }
 
-/** Formats a byte count using binary units (1 КБ = 1024 Б). */
-export function formatBytes(bytes: number, locale: Locale = DEFAULT_LOCALE): string {
-  if (!Number.isFinite(bytes) || bytes < 0) {
-    return PLACEHOLDER;
+/** Locale- and timezone-aware date/time with a dash for an unknown timestamp. */
+export function formatDateTime(
+  value: Date | number | string | null | undefined,
+  locale: Locale = "ru",
+  timezone = "UTC",
+): string {
+  if (value === null || value === undefined) {
+    return "—";
   }
 
-  let value = Math.round(bytes);
-  let index = 0;
-  while (value >= 1024 && index < BYTE_UNITS.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-
-  const formatted =
-    index === 0 ? String(value) : numberFormatter(locale).format(Math.round(value * 10) / 10);
-
-  return `${formatted} ${unit(locale, BYTE_UNITS[index] ?? "byte")}`;
+  return formatDate(value, locale, timezone);
 }
 
-/**
- * Shows the first twelve characters of a digest, dropping an optional image
- * prefix and algorithm (`alpine@sha256:...`, `sha256:...`).
- */
-export function shortDigest(digest: string | null | undefined): string {
-  if (digest === null || digest === undefined) {
-    return PLACEHOLDER;
+/** Byte sizes use Intl number formatting and conventional binary units. */
+export function formatBytes(bytes: number, locale: Locale = "ru"): string {
+  const safe = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+  let value = safe;
+  let unit = 0;
+
+  while (value >= 1_024 && unit < BYTE_UNITS.length - 1) {
+    value /= 1_024;
+    unit += 1;
   }
 
-  let hash = digest.trim();
-  if (hash === "") {
-    return PLACEHOLDER;
+  const formatted = new Intl.NumberFormat(locale, {
+    maximumFractionDigits: value >= 10 || unit === 0 ? 0 : 1,
+  }).format(value);
+
+  return `${formatted} ${BYTE_UNITS[unit]}`;
+}
+
+/** Shortens long image/digest identifiers while leaving short values intact. */
+export function shortDigest(digest: string | null | undefined, length = 12): string {
+  const value = digest?.trim() ?? "";
+
+  if (value.length === 0) {
+    return "—";
+  }
+  if (value.length <= length) {
+    return value;
   }
 
-  const atIndex = hash.lastIndexOf("@");
-  if (atIndex !== -1) {
-    hash = hash.slice(atIndex + 1);
-  }
-  if (/^sha(?:256|512):/i.test(hash)) {
-    hash = hash.slice(hash.indexOf(":") + 1);
-  }
-
-  return hash.slice(0, 12);
+  return `${value.slice(0, length)}…`;
 }

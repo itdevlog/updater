@@ -1,57 +1,46 @@
-import type { NextResponse } from "next/server";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
+import { mutationRateLimiter } from "@/lib/auth/rate-limit";
+import { getServer, setServerFingerprint, updateServerStatus } from "@/lib/db/repositories/servers";
+import { UpdaterError } from "@/lib/errors";
+import { getServerRouteContext, verifyServerConnection } from "@/lib/servers/api";
+import { toServerDto } from "@/lib/servers/serialize";
+import { serverConfirmSchema, serverIdSchema } from "@/lib/validation/server";
 
-import {
-  jsonError,
-  jsonOk,
-  jsonValidationError,
-  readJsonBody,
-  toErrorResponse,
-} from "@/lib/api/response";
-import { assertSameOrigin } from "@/lib/auth/origin";
-import { getDb } from "@/lib/db";
-import { getServer, setServerFingerprint } from "@/lib/db/repositories/servers";
-import { serverConfirmSchema } from "@/lib/validation/server";
+export const POST = apiHandler(
+  {
+    params: serverIdSchema,
+    body: serverConfirmSchema,
+    rateLimit: mutationRateLimiter,
+  },
+  async ({ params, body }) => {
+    const { db, keysDir } = getServerRouteContext();
+    const server = getServer(db, params.id);
 
-export const runtime = "nodejs";
-
-export interface ServerConfirmRouteContext {
-  params: Promise<{ id: string }>;
-}
-
-/**
- * Persists the host key fingerprint that the administrator confirmed after a
- * probe. Confirmation is explicit: no API path saves an unconfirmed key.
- */
-export async function POST(
-  request: Request,
-  context: ServerConfirmRouteContext,
-): Promise<NextResponse> {
-  try {
-    assertSameOrigin(request);
-
-    const { id } = await context.params;
-    const db = getDb();
-    if (getServer(db, id) === undefined) {
-      return jsonError("NOT_FOUND", "Server not found", 404);
-    }
-
-    const body = await readJsonBody(request);
-    if (body === undefined) {
-      return jsonError("VALIDATION_ERROR", "Request body must be valid JSON", 400);
-    }
-
-    const parsed = serverConfirmSchema.safeParse(body);
-    if (!parsed.success) {
-      return jsonValidationError(parsed.error);
-    }
-
-    const server = setServerFingerprint(db, id, parsed.data.hostKeyFingerprint);
     if (server === undefined) {
-      return jsonError("NOT_FOUND", "Server not found", 404);
+      throw new UpdaterError("NOT_FOUND", `Server ${params.id} not found`);
     }
 
-    return jsonOk({ server });
-  } catch (error) {
-    return toErrorResponse(error);
-  }
-}
+    const fingerprint = await verifyServerConnection(
+      {
+        host: server.host,
+        port: server.port,
+        username: server.username,
+        keyFile: server.keyFile,
+        hostKeyFingerprint: body.hostKeyFingerprint,
+      },
+      keysDir,
+    );
+
+    setServerFingerprint(db, server.id, fingerprint);
+    // Successful probe/confirm is real persisted evidence that supersedes a
+    // historical HOST_KEY_MISMATCH without clearing job history.
+    const updated = updateServerStatus(db, server.id, {
+      status: "online",
+      lastSeenAt: Date.now(),
+      lastError: null,
+    });
+
+    return jsonOk({ server: toServerDto(updated) });
+  },
+);

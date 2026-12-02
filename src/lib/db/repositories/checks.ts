@@ -1,70 +1,24 @@
-import { desc, eq, lt } from "drizzle-orm";
-
+import { desc, eq, sql } from "drizzle-orm";
+import { nanoid } from "nanoid";
+import type { Database } from "@/lib/db/client";
+import { serviceChecks, type ServiceCheckRow } from "@/lib/db/schema";
+import { isServiceStatus, type CheckResult } from "@/lib/domain/types";
 import { UpdaterError } from "@/lib/errors";
-import type { CheckResult } from "@/lib/domain/types";
-import { isServiceStatus, type ServiceStatus } from "@/lib/domain/types";
+import { DEFAULT_BATCH_DELETE_OPTIONS, type BatchDeleteOptions } from "@/lib/jobs/types";
 
-import type { Database } from "../client";
-import { serviceChecks, type ServiceCheckRow } from "../schema";
+const DEFAULT_CHECK_LIMIT = 100;
 
-export type { ServiceCheckRow } from "../schema";
-
-export interface ServiceCheck {
-  id: string;
-  serviceId: string;
-  checkedAt: number;
-  status: ServiceStatus;
-  currentVersion: string | null;
-  availableVersion: string | null;
-  details: Record<string, unknown>;
-}
-
-/**
- * Error metadata is not stored in dedicated columns; it lives in `details`
- * alongside strategy-specific information.
- */
-export function checkResultDetails(result: CheckResult): Record<string, unknown> {
-  return {
-    ...result.details,
-    ...(result.errorCode === undefined ? {} : { errorCode: result.errorCode }),
-    ...(result.errorMessage === undefined ? {} : { errorMessage: result.errorMessage }),
-  };
-}
-
-function parseDetails(row: ServiceCheckRow): Record<string, unknown> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(row.details);
-  } catch (cause) {
-    throw new UpdaterError("INTERNAL", `Service check "${row.id}" has invalid details JSON`, {
-      cause,
-    });
-  }
-
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new UpdaterError("INTERNAL", `Service check "${row.id}" details must be an object`);
-  }
-
-  return parsed as Record<string, unknown>;
-}
-
-export function hydrateServiceCheck(row: ServiceCheckRow): ServiceCheck {
-  if (!isServiceStatus(row.status)) {
+export function assertValidCheckStatus(result: CheckResult): void {
+  if (!isServiceStatus(result.status)) {
     throw new UpdaterError(
-      "INTERNAL",
-      `Service check "${row.id}" has unknown status "${row.status}"`,
+      "VALIDATION_ERROR",
+      `Invalid service check status "${String(result.status)}"`,
     );
   }
+}
 
-  return {
-    id: row.id,
-    serviceId: row.serviceId,
-    checkedAt: row.checkedAt,
-    status: row.status,
-    currentVersion: row.currentVersion,
-    availableVersion: row.availableVersion,
-    details: parseDetails(row),
-  };
+export function serializeCheckDetails(result: CheckResult): string {
+  return JSON.stringify(result.details ?? {});
 }
 
 export function insertServiceCheck(
@@ -72,39 +26,95 @@ export function insertServiceCheck(
   serviceId: string,
   result: CheckResult,
   checkedAt: number,
-): ServiceCheck {
-  const row = db
-    .insert(serviceChecks)
+): ServiceCheckRow {
+  assertValidCheckStatus(result);
+
+  const id = nanoid();
+
+  db.insert(serviceChecks)
     .values({
+      id,
       serviceId,
       checkedAt,
       status: result.status,
       currentVersion: result.currentVersion,
       availableVersion: result.availableVersion,
-      details: JSON.stringify(checkResultDetails(result)),
+      details: serializeCheckDetails(result),
     })
-    .returning()
-    .get();
+    .run();
 
+  const row = db.select().from(serviceChecks).where(eq(serviceChecks.id, id)).get();
   if (row === undefined) {
-    throw new UpdaterError("INTERNAL", "Failed to insert service check");
+    throw new Error(`Inserted service check ${id} could not be read back`);
   }
 
-  return hydrateServiceCheck(row);
+  return row;
 }
 
-/** Returns checks for a service, newest first. */
-export function listServiceChecks(db: Database, serviceId: string, limit = 50): ServiceCheck[] {
+export function listServiceChecks(
+  db: Database,
+  serviceId: string,
+  limit = DEFAULT_CHECK_LIMIT,
+): ServiceCheckRow[] {
+  if (!Number.isInteger(limit) || limit <= 0) {
+    return [];
+  }
+
   return db
     .select()
     .from(serviceChecks)
     .where(eq(serviceChecks.serviceId, serviceId))
     .orderBy(desc(serviceChecks.checkedAt), desc(serviceChecks.id))
     .limit(limit)
-    .all()
-    .map(hydrateServiceCheck);
+    .all();
 }
 
-export function deleteServiceChecksBefore(db: Database, before: number): number {
-  return db.delete(serviceChecks).where(lt(serviceChecks.checkedAt, before)).run().changes;
+/**
+ * Deletes old service checks in bounded batches. Each batch is its own short
+ * transaction, so a large history never blocks the process in one long DELETE.
+ */
+export function deleteServiceChecksBefore(
+  db: Database,
+  before: number,
+  options: BatchDeleteOptions = {},
+): number {
+  const batchSize = options.batchSize ?? DEFAULT_BATCH_DELETE_OPTIONS.batchSize;
+  const maxBatches = options.maxBatches ?? DEFAULT_BATCH_DELETE_OPTIONS.maxBatches;
+
+  if (!Number.isInteger(batchSize) || batchSize <= 0) {
+    throw validationError("batchSize must be a positive integer");
+  }
+  if (!Number.isInteger(maxBatches) || maxBatches < 0) {
+    throw validationError("maxBatches must be a non-negative integer");
+  }
+
+  let deleted = 0;
+
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const changes = db.transaction(
+      (tx) =>
+        tx.run(sql`
+          delete from ${serviceChecks}
+          where rowid in (
+            select rowid
+            from ${serviceChecks}
+            where checkedAt < ${before}
+            order by checkedAt asc, id asc
+            limit ${batchSize}
+          )
+        `).changes,
+      { behavior: "immediate" },
+    );
+
+    deleted += changes;
+    if (changes < batchSize) {
+      break;
+    }
+  }
+
+  return deleted;
+}
+
+function validationError(message: string): UpdaterError {
+  return new UpdaterError("VALIDATION_ERROR", message);
 }

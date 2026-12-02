@@ -1,220 +1,286 @@
 import { describe, expect, it } from "vitest";
-
 import {
   buildCandidates,
-  type ComposeCandidateInput,
-  type GitCandidateInput,
+  pickSystemdUnitForRepo,
+  type ComposeCandidateSource,
+  type GitCandidateSource,
+  type SystemdCandidateSource,
 } from "@/lib/discovery/candidates";
-import type { ContainerInfo, SystemdUnitInfo } from "@/lib/discovery/types";
-import type { GitConfig } from "@/lib/domain/service-config";
+import type { ContainerInfo } from "@/lib/discovery/types";
+import type { ServiceCandidate } from "@/lib/domain/types";
 
-function composeAt(
-  path: string,
-  overrides: Partial<ComposeCandidateInput> = {},
-): ComposeCandidateInput {
+function composeAt(workdir: string, name = "demo"): ComposeCandidateSource {
   return {
-    name: "app",
-    workdir: path,
-    configFiles: [`${path}/compose.yml`],
-    services: [
-      { name: "web", image: "ghcr.io/example/app:latest", build: true },
-      { name: "db", image: "postgres:16", build: false },
-    ],
-    ...overrides,
+    name,
+    status: "running(1)",
+    configFiles: [`${workdir}/compose.yml`],
+    workdir,
+    buildServices: [],
   };
 }
 
-function repoAt(path: string, config?: GitConfig): GitCandidateInput {
+function repoAt(repoPath: string): GitCandidateSource {
   return {
-    repo: {
-      path,
-      branch: "main",
-      remote: "git@example.com:example/app.git",
-      head: "abc123",
-      upstream: "origin/main",
-    },
-    config,
-  };
-}
-
-function gitConfigAt(path: string, overrides: Partial<GitConfig> = {}): GitConfig {
-  return {
-    repoPath: path,
+    repoPath,
     branch: "main",
-    remote: "git@example.com:example/app.git",
-    buildCommand: "make build",
-    restartCommand: "sudo -n systemctl restart 'app.service'",
-    restartKind: "systemd",
-    systemdUnit: "app.service",
-    composeProject: null,
-    ...overrides,
+    remote: "origin",
+    head: "4f3a2b1c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a",
+    dirty: false,
   };
 }
 
-function unitIn(path: string | null, unit = "app.service"): SystemdUnitInfo {
+function unitIn(workingDirectory: string, unit = "demo.service"): SystemdCandidateSource {
   return {
     unit,
     load: "loaded",
     active: "active",
     sub: "running",
-    description: "Demo app",
-    fragmentPath: `/etc/systemd/system/${unit}`,
-    workingDirectory: path,
-    execStart: "{ path=/usr/bin/app ; argv[]=/usr/bin/app ; ignore_errors=no }",
+    description: "Demo",
+    workingDirectory,
   };
 }
 
-function container(name: string, overrides: Partial<ContainerInfo> = {}): ContainerInfo {
+function container(name: string, composeProject: string | null = null): ContainerInfo {
   return {
     id: `id-${name}`,
     name,
-    image: `${name}:latest`,
+    image: `${name}:1`,
     state: "running",
-    status: "Up 2 hours",
-    labels: {},
-    composeProject: null,
-    composeService: null,
-    ...overrides,
+    composeProject,
   };
 }
 
-function containerInCompose(): ContainerInfo {
-  return container("app-web-1", {
-    labels: {
-      "com.docker.compose.project": "app",
-      "com.docker.compose.service": "web",
-    },
-    composeProject: "app",
-    composeService: "web",
-  });
+function types(candidates: ServiceCandidate[]): string[] {
+  return candidates.map((candidate) => `${candidate.type}:${candidate.identifier}`);
 }
 
 describe("buildCandidates", () => {
-  it("lets a compose project own its workdir (brief example)", () => {
+  it("collapses a compose workdir, its git repo, and a systemd unit into one compose candidate", () => {
     const candidates = buildCandidates({
       compose: [composeAt("/srv/app")],
-      containers: [containerInCompose()],
+      containers: [container("demo-web-1", "demo")],
       systemd: [unitIn("/srv/app")],
       git: [repoAt("/srv/app")],
     });
 
     expect(candidates).toHaveLength(1);
-    expect(candidates[0].type).toBe("compose");
-    if (candidates[0].type !== "compose") {
-      throw new Error("expected compose candidate");
-    }
-    expect(candidates[0].config.buildServices).toEqual(["web"]);
-    expect(candidates[0].config.projectName).toBe("app");
+    expect(candidates[0]?.type).toBe("compose");
+    expect(candidates[0]).toMatchObject({
+      name: "demo",
+      identifier: "demo",
+      path: "/srv/app",
+      config: {
+        projectName: "demo",
+        configFiles: ["/srv/app/compose.yml"],
+        workdir: "/srv/app",
+        buildServices: [],
+      },
+    });
   });
 
-  it("attaches a systemd unit inside a git repository as the git restart target", () => {
+  it("keeps a monorepo parent without an exact compose workdir match", () => {
+    const candidates = buildCandidates({
+      compose: [composeAt("/srv/app")],
+      containers: [],
+      systemd: [],
+      git: [repoAt("/srv")],
+    });
+
+    expect(candidates).toHaveLength(2);
+    expect(types(candidates)).toEqual(["compose:demo", "git:/srv"]);
+  });
+
+  it("removes only the exact git repo at a compose workdir", () => {
+    const exact = buildCandidates({
+      compose: [composeAt("/srv/app")],
+      containers: [],
+      systemd: [],
+      git: [repoAt("/srv/app")],
+    });
+    expect(exact).toHaveLength(1);
+    expect(exact[0]?.type).toBe("compose");
+
+    const parent = buildCandidates({
+      compose: [composeAt("/srv/app")],
+      containers: [],
+      systemd: [],
+      git: [repoAt("/srv/app"), repoAt("/srv")],
+    });
+    expect(types(parent)).toEqual(["compose:demo", "git:/srv"]);
+  });
+
+  it("preserves several compose projects in one repository", () => {
+    const candidates = buildCandidates({
+      compose: [composeAt("/srv/app", "frontend"), composeAt("/srv/app", "backend")],
+      containers: [],
+      systemd: [],
+      git: [repoAt("/srv/app")],
+    });
+
+    expect(types(candidates)).toEqual(["compose:backend", "compose:frontend"]);
+  });
+
+  it("turns a systemd unit inside a git repo into the git restart target", () => {
     const candidates = buildCandidates({
       compose: [],
       containers: [],
-      systemd: [unitIn("/srv/api", "api.service")],
-      git: [repoAt("/srv/api", gitConfigAt("/srv/api", { systemdUnit: "api.service" }))],
+      systemd: [unitIn("/srv/app", "demo-api.service")],
+      git: [repoAt("/srv/app")],
     });
 
     expect(candidates).toHaveLength(1);
-    expect(candidates[0].type).toBe("git");
-    if (candidates[0].type !== "git") {
-      throw new Error("expected git candidate");
-    }
-    expect(candidates[0].config.restartKind).toBe("systemd");
-    expect(candidates[0].config.systemdUnit).toBe("api.service");
+    expect(candidates[0]).toMatchObject({
+      type: "git",
+      identifier: "/srv/app",
+      path: "/srv/app",
+      config: {
+        repoPath: "/srv/app",
+        restartKind: "systemd",
+        systemdUnit: "demo-api.service",
+        restartCommand: "sudo -n systemctl restart 'demo-api.service'",
+      },
+    });
   });
 
-  it("keeps standalone containers and skips compose-labelled containers", () => {
+  it("matches a systemd unit in a nested path only to the most specific repo", () => {
     const candidates = buildCandidates({
       compose: [],
-      containers: [containerInCompose(), container("postgres")],
-      systemd: [],
+      containers: [],
+      systemd: [unitIn("/srv/monorepo/app", "nested.service")],
+      git: [repoAt("/srv/monorepo"), repoAt("/srv/monorepo/app")],
+    });
+
+    expect(types(candidates)).toEqual(["git:/srv/monorepo", "git:/srv/monorepo/app"]);
+    const nested = candidates.find((candidate) => candidate.identifier === "/srv/monorepo/app");
+    expect(nested).toMatchObject({
+      type: "git",
+      config: { restartKind: "systemd", systemdUnit: "nested.service" },
+    });
+    const parent = candidates.find((candidate) => candidate.identifier === "/srv/monorepo");
+    expect(parent).toMatchObject({ type: "git", config: { restartKind: null } });
+  });
+
+  it("drops a systemd unit when its repo was taken over by a compose workdir", () => {
+    const candidates = buildCandidates({
+      compose: [composeAt("/srv/app")],
+      containers: [],
+      systemd: [unitIn("/srv/app", "demo-api.service")],
+      git: [repoAt("/srv/app")],
+    });
+
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]?.type).toBe("compose");
+  });
+
+  it("keeps a systemd unit with no git repository as its own candidate", () => {
+    const candidates = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [unitIn("/opt/jobs", "batch.service")],
       git: [],
     });
 
     expect(candidates).toHaveLength(1);
-    expect(candidates[0].type).toBe("container");
-    if (candidates[0].type !== "container") {
-      throw new Error("expected container candidate");
-    }
-    expect(candidates[0].identifier).toBe("postgres");
-    expect(candidates[0].config).toEqual({ containerName: "postgres", image: "postgres:latest" });
-  });
-
-  it("collapses duplicate paths by type priority and duplicate containers by name", () => {
-    const candidates = buildCandidates({
-      compose: [],
-      containers: [container("db"), container("db", { id: "other" })],
-      systemd: [unitIn("/srv/api", "api.service"), unitIn("/srv/api", "worker.service")],
-      git: [repoAt("/srv/api", gitConfigAt("/srv/api")), repoAt("/srv/api")],
+    expect(candidates[0]).toMatchObject({
+      type: "systemd",
+      name: "batch.service",
+      identifier: "batch.service",
+      path: "/opt/jobs",
+      config: { unit: "batch.service", repoPath: null, updateCommand: null },
     });
-
-    expect(candidates.map((candidate) => candidate.type)).toEqual(["git", "container"]);
-    expect(candidates).toHaveLength(2);
   });
 
-  it("drops systemd units with working directories under /usr, /lib or /etc", () => {
+  it("filters systemd working directories owned by the OS", () => {
     const candidates = buildCandidates({
       compose: [],
       containers: [],
       systemd: [
-        unitIn("/usr/lib/app", "usr.service"),
-        unitIn("/lib/app", "lib.service"),
-        unitIn("/etc/app", "etc.service"),
-        unitIn("/srv/app", "app.service"),
+        unitIn("/usr/lib/systemd", "usr.service"),
+        unitIn("/lib/systemd", "lib.service"),
+        unitIn("/etc/systemd", "etc.service"),
+        unitIn("/opt/app", "app.service"),
       ],
       git: [],
     });
 
-    expect(candidates.map((candidate) => candidate.identifier)).toEqual(["app.service"]);
+    expect(types(candidates)).toEqual(["systemd:app.service"]);
   });
 
-  it("keeps a directory-derived compose restart project as null", () => {
-    const config = gitConfigAt("/srv/api", {
-      buildCommand: "docker compose -f '/srv/api/compose.yml' --project-directory '/srv/api' build",
-      restartCommand:
-        "docker compose -f '/srv/api/compose.yml' --project-directory '/srv/api' up -d",
-      restartKind: "compose",
-      systemdUnit: null,
-      composeProject: null,
-    });
-
+  it("skips compose-label containers but keeps standalone containers", () => {
     const candidates = buildCandidates({
       compose: [],
-      containers: [],
+      containers: [container("inside", "demo"), container("redis")],
       systemd: [],
-      git: [repoAt("/srv/api", config)],
+      git: [],
     });
 
     expect(candidates).toHaveLength(1);
-    expect(candidates[0].type).toBe("git");
-    if (candidates[0].type !== "git") {
-      throw new Error("expected git candidate");
-    }
-    expect(candidates[0].config.composeProject).toBeNull();
-    expect(candidates[0].config.restartCommand).not.toContain("-p ");
+    expect(candidates[0]).toMatchObject({
+      type: "container",
+      name: "redis",
+      identifier: "redis",
+      path: null,
+      config: { containerName: "redis", image: "redis:1" },
+    });
   });
 
-  it("emits deterministic ordering", () => {
+  it("normalizes paths before deduplicating repeated sources", () => {
     const candidates = buildCandidates({
-      compose: [composeAt("/srv/z", { name: "z" }), composeAt("/srv/a", { name: "a" })],
-      containers: [container("b"), container("a")],
-      systemd: [unitIn("/opt/b", "b.service"), unitIn("/opt/a", "a.service")],
-      git: [
-        repoAt("/srv/git-b", gitConfigAt("/srv/git-b")),
-        repoAt("/srv/git-a", gitConfigAt("/srv/git-a")),
+      compose: [composeAt("/srv/app"), composeAt("/srv/app/")],
+      containers: [container("redis"), container("redis")],
+      systemd: [
+        unitIn("/srv/other//sub", "demo.service"),
+        unitIn("/srv/other/sub", "demo.service"),
       ],
+      git: [repoAt("/srv/repo"), repoAt("/srv/repo/")],
     });
 
-    expect(candidates.map((candidate) => `${candidate.type}:${candidate.identifier}`)).toEqual([
-      "compose:a",
-      "compose:z",
-      "git:/srv/git-a",
-      "git:/srv/git-b",
-      "systemd:a.service",
-      "systemd:b.service",
-      "container:a",
-      "container:b",
+    expect(types(candidates)).toEqual([
+      "compose:demo",
+      "git:/srv/repo",
+      "systemd:demo.service",
+      "container:redis",
     ]);
+  });
+
+  it("uses an inferred git config when supplied and keeps its restart target", () => {
+    const source = repoAt("/srv/app");
+    source.config = {
+      repoPath: "/srv/app",
+      branch: "main",
+      remote: "origin",
+      buildCommand: "npm ci && npm run build",
+      restartCommand: "systemctl restart 'custom.service'",
+      restartKind: "systemd",
+      systemdUnit: "custom.service",
+      composeProject: null,
+    };
+
+    const [candidate] = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [],
+      git: [source],
+    });
+
+    expect(candidate).toMatchObject({
+      type: "git",
+      name: "app",
+      identifier: "/srv/app",
+      config: { buildCommand: "npm ci && npm run build", systemdUnit: "custom.service" },
+    });
+  });
+});
+
+describe("pickSystemdUnitForRepo", () => {
+  it("returns the deterministic first unit inside the repo", () => {
+    const units = [unitIn("/srv/app", "b.service"), unitIn("/srv/app/sub", "a.service")];
+
+    expect(pickSystemdUnitForRepo(units, "/srv/app")?.unit).toBe("a.service");
+    expect(pickSystemdUnitForRepo(units, "/srv/other")).toBeNull();
+  });
+
+  it("does not match a sibling path sharing a textual prefix", () => {
+    expect(pickSystemdUnitForRepo([unitIn("/srv/application")], "/srv/app")).toBeNull();
   });
 });

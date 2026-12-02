@@ -1,185 +1,361 @@
+import { Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
-import { createJob, listJobs } from "@/lib/db/repositories/jobs";
+import type { Database } from "@/lib/db";
+import { createLogger, resetLoggerForTests, setLogger } from "@/lib/logger";
+import { listJobs } from "@/lib/db/repositories/jobs";
 import {
   createServer,
   setServerCheckTimes,
+  updateServer,
   updateServerDiscovery,
 } from "@/lib/db/repositories/servers";
-import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
+import { DEFAULT_SETTINGS, type Settings } from "@/lib/domain/settings";
 import {
-  JobScheduler,
-  SCHEDULER_TICK_MS,
+  RETRY_DELAY_MS,
   computeDueServers,
-  schedulerJitter,
+  schedulerJitterMs,
   startScheduler,
 } from "@/lib/jobs/scheduler";
-import { cancelQueuedJob } from "@/lib/jobs/queue";
-
 import { createTestDb } from "../../helpers/db";
 
-const HOUR = 60 * 60 * 1000;
 const NOW = 1_700_000_000_000;
-const settings = { ...DEFAULT_SETTINGS, checkIntervalHours: 6 };
+const HOUR = 60 * 60 * 1000;
+const CHECK_INTERVAL = 6 * HOUR;
+const MAX_JITTER = Math.floor(CHECK_INTERVAL * 0.1);
 
-function createServerFor(db: ReturnType<typeof createTestDb>, index = 0, aptAvailable = false) {
+const settings: Settings = { ...DEFAULT_SETTINGS, checkIntervalHours: 6 };
+
+function makeServer(db: Database, name = "scheduler-server", aptAvailable = false): string {
   const server = createServer(db, {
-    name: `server-${index}`,
-    host: `198.51.100.${index + 1}`,
+    name,
+    host: `${name}.example.test`,
     username: "root",
     keyFile: "id_ed25519",
-    hostKeyFingerprint: "SHA256:abc",
+    hostKeyFingerprint: "SHA256:" + "a".repeat(43),
   });
   updateServerDiscovery(db, server.id, { aptAvailable });
-  return server;
+
+  return server.id;
 }
 
-function due(serverId: string, kind: "check" | "apt_check") {
-  return { serverId, kind };
-}
+describe("scheduler", () => {
+  const databases: Database[] = [];
 
-afterEach(() => {
-  vi.useRealTimers();
-});
-
-describe("computeDueServers", () => {
-  it("schedules a check for a server that has never been checked", () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0, false);
-
-    expect(computeDueServers(db, NOW, settings)).toEqual([due(server.id, "check")]);
+  afterEach(() => {
+    vi.useRealTimers();
+    resetLoggerForTests();
+    for (const db of databases.splice(0)) {
+      db.$client.close();
+    }
   });
 
-  it("adds apt_check only when apt is available", () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0, true);
+  function db(): Database {
+    const database = createTestDb();
+    databases.push(database);
+    return database;
+  }
 
-    expect(computeDueServers(db, NOW, settings)).toEqual([
-      due(server.id, "check"),
-      due(server.id, "apt_check"),
-    ]);
-  });
-
-  it("returns nothing immediately after both check timestamps were stamped", () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0, true);
-    setServerCheckTimes(db, server.id, { lastCheckAt: NOW, lastAptCheckAt: NOW });
-
-    expect(computeDueServers(db, NOW, settings)).toEqual([]);
-    expect(computeDueServers(db, NOW + HOUR, settings)).toEqual([]);
-  });
-
-  it("uses deterministic per-server jitter and fires exactly at the jittered boundary", () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0, false);
-    const intervalMs = settings.checkIntervalHours * HOUR;
-    const jitter = schedulerJitter(server.id, intervalMs);
-
-    expect(jitter).toBeGreaterThanOrEqual(0);
-    expect(jitter).toBeLessThan(intervalMs);
-    expect(schedulerJitter(server.id, intervalMs)).toBe(jitter);
-
-    setServerCheckTimes(db, server.id, { lastCheckAt: NOW });
-
-    expect(computeDueServers(db, NOW + intervalMs + jitter - 1, settings)).toEqual([]);
-    expect(computeDueServers(db, NOW + intervalMs + jitter, settings)).toEqual([
-      due(server.id, "check"),
-    ]);
-  });
-
-  it("skips a kind that already has an active job for the same server", () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0, true);
-    const check = createJob(db, { kind: "check", serverId: server.id, createdBy: "scheduler" });
-
-    // Only the same kind is suppressed; apt_check is still due.
-    expect(computeDueServers(db, NOW, settings)).toEqual([due(server.id, "apt_check")]);
-
-    cancelQueuedJob(db, check.id, NOW);
-    expect(computeDueServers(db, NOW, settings)).toEqual([
-      due(server.id, "check"),
-      due(server.id, "apt_check"),
-    ]);
-
-    const apt = createJob(db, { kind: "apt_check", serverId: server.id, createdBy: "scheduler" });
-    expect(computeDueServers(db, NOW, settings)).toEqual([due(server.id, "check")]);
-
-    cancelQueuedJob(db, apt.id, NOW);
-  });
-
-  it("does not let an active job of one kind hide another server", () => {
-    const db = createTestDb();
-    const first = createServerFor(db, 0, false);
-    const second = createServerFor(db, 1, false);
-    createJob(db, { kind: "check", serverId: first.id, createdBy: "scheduler" });
-
-    expect(computeDueServers(db, NOW, settings)).toEqual([due(second.id, "check")]);
-  });
-});
-
-describe("JobScheduler", () => {
-  it("creates only scheduler check jobs and does not duplicate active ones", () => {
-    const db = createTestDb();
-    const server = createServerFor(db, 0, true);
-    const scheduler = new JobScheduler({ db, settings, now: () => NOW });
-
-    expect(scheduler.tick()).toEqual([due(server.id, "check"), due(server.id, "apt_check")]);
-
-    const rows = listJobs(db).rows;
-    expect(rows).toHaveLength(2);
-    expect(rows.map((row) => row.kind).sort()).toEqual(["apt_check", "check"]);
-    expect(rows.every((row) => row.createdBy === "scheduler")).toBe(true);
-    expect(scheduler.tick()).toEqual([]);
-    expect(listJobs(db).total).toBe(2);
-  });
-
-  it("ticks on an interval and stops idempotently", () => {
+  it("only enqueues read-only checks created by the scheduler without tick spam", () => {
     vi.useFakeTimers();
-    const db = createTestDb();
-    createServerFor(db, 0, false);
-    const now = () => NOW;
+    const database = db();
+    const serverId = makeServer(database);
+    let now = NOW;
 
     const stop = startScheduler({
-      db,
+      db: database,
       settings,
-      now,
-      intervalMs: SCHEDULER_TICK_MS,
+      now: () => now,
+      intervalMs: 60_000,
     });
 
-    const first = listJobs(db).rows;
-    expect(first).toHaveLength(1);
-    expect(first[0]?.kind).toBe("check");
-    cancelQueuedJob(db, first[0]!.id, NOW);
+    const afterStart = listJobs(database).rows;
+    expect(afterStart).toHaveLength(1);
+    expect(afterStart[0]).toMatchObject({
+      kind: "check",
+      serverId,
+      createdBy: "scheduler",
+    });
 
-    vi.advanceTimersByTime(SCHEDULER_TICK_MS);
-    expect(listJobs(db).total).toBe(2);
+    for (let tick = 0; tick < 10; tick += 1) {
+      now += 60_000;
+      vi.advanceTimersByTime(60_000);
+    }
 
+    expect(listJobs(database).rows).toHaveLength(1);
+
+    const secondServerId = makeServer(database, "scheduler-server-2");
     stop();
-    stop();
-    vi.advanceTimersByTime(SCHEDULER_TICK_MS * 3);
-    expect(listJobs(db).total).toBe(2);
+    now += 10 * 60_000;
+    vi.advanceTimersByTime(10 * 60_000);
+
+    const rows = listJobs(database).rows;
+    expect(rows).toHaveLength(1);
+    expect(rows.some((row) => row.serverId === secondServerId)).toBe(false);
+    expect(rows.every((row) => row.kind === "check" || row.kind === "apt_check")).toBe(true);
   });
 
-  it("reports settings resolution failures and keeps running", () => {
-    const db = createTestDb();
-    createServerFor(db, 0, false);
-    createServerFor(db, 1, false);
-    const errors: unknown[] = [];
-    const onError = (error: unknown) => errors.push(error);
+  it("keeps ticking after a failed tick and recovers without duplicate jobs", () => {
+    vi.useFakeTimers();
+    const database = db();
+    makeServer(database);
+    let settingsCalls = 0;
+    const flakySettings = (): Settings => {
+      settingsCalls += 1;
+      if (settingsCalls === 1) {
+        throw new Error("temporary settings failure");
+      }
+      return settings;
+    };
 
-    // Force an invalid settings source to exercise the guarded tick path.
-    const broken = new JobScheduler({
-      db,
+    const stop = startScheduler({
+      db: database,
+      settings: flakySettings,
+      now: () => NOW,
+      intervalMs: 60_000,
+    });
+
+    expect(listJobs(database).rows).toEqual([]);
+
+    vi.advanceTimersByTime(60_000);
+    const rows = listJobs(database).rows;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "check", createdBy: "scheduler" });
+
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(listJobs(database).rows).toHaveLength(1);
+
+    stop();
+  });
+
+  it("reports a failed pass to the process logger without stopping the timer", () => {
+    vi.useFakeTimers();
+    const database = db();
+    makeServer(database);
+    const output: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        output.push(String(chunk));
+        callback();
+      },
+    });
+    setLogger(createLogger("error", stream));
+
+    const stop = startScheduler({
+      db: database,
       settings: () => {
         throw new Error("settings unavailable");
       },
       now: () => NOW,
-      onError,
+      intervalMs: 60_000,
     });
-    expect(broken.tick()).toEqual([]);
-    expect(errors).toHaveLength(1);
 
-    const scheduler = new JobScheduler({ db, settings, now: () => NOW, onError });
-    expect(scheduler.tick()).toHaveLength(2);
+    const line = JSON.parse(output.join("")) as Record<string, unknown>;
+    expect(line.event).toBe("scheduler.tick_failed");
+    expect(String(line.error)).toContain("settings unavailable");
+
+    stop();
+  });
+
+  it("is due immediately for a server that has never been checked", () => {
+    const database = db();
+    const serverId = makeServer(database);
+
+    expect(computeDueServers(database, NOW, settings)).toEqual([{ serverId, kind: "check" }]);
+  });
+
+  it("waits for the full interval plus deterministic jitter after a successful attempt", () => {
+    const database = db();
+    const serverId = makeServer(database);
+    setServerCheckTimes(database, serverId, {
+      lastCheckAt: NOW,
+      lastSuccessfulCheckAt: NOW,
+    });
+
+    expect(computeDueServers(database, NOW, settings)).toEqual([]);
+
+    const jitter = schedulerJitterMs(serverId, "check", CHECK_INTERVAL);
+    expect(jitter).toBeGreaterThanOrEqual(0);
+    expect(jitter).toBeLessThanOrEqual(MAX_JITTER);
+    expect(schedulerJitterMs(serverId, "check", CHECK_INTERVAL)).toBe(jitter);
+
+    const dueAt = NOW + CHECK_INTERVAL + jitter;
+    expect(computeDueServers(database, dueAt - 1, settings)).toEqual([]);
+    expect(computeDueServers(database, dueAt, settings)).toEqual([{ serverId, kind: "check" }]);
+  });
+
+  it("retries a failed attempt after 15 minutes instead of an hour or a full interval", () => {
+    const database = db();
+    const serverId = makeServer(database);
+    setServerCheckTimes(database, serverId, {
+      lastCheckAt: NOW,
+      lastSuccessfulCheckAt: null,
+    });
+
+    expect(RETRY_DELAY_MS).toBe(15 * 60 * 1000);
+    expect(computeDueServers(database, NOW + 60_000, settings)).toEqual([]);
+    expect(computeDueServers(database, NOW + RETRY_DELAY_MS - 1, settings)).toEqual([]);
+    expect(computeDueServers(database, NOW + RETRY_DELAY_MS, settings)).toEqual([
+      { serverId, kind: "check" },
+    ]);
+    expect(computeDueServers(database, NOW + CHECK_INTERVAL, settings)).toEqual([
+      { serverId, kind: "check" },
+    ]);
+  });
+
+  it("retries a failure newer than the last success in 15 minutes even by 1 ms or 4999 ms", () => {
+    const database = db();
+    const serverId = makeServer(database);
+
+    for (const delta of [1, 4_999]) {
+      setServerCheckTimes(database, serverId, {
+        lastCheckAt: NOW + delta,
+        lastSuccessfulCheckAt: NOW,
+      });
+
+      const dueAt = NOW + delta + RETRY_DELAY_MS;
+      expect(computeDueServers(database, dueAt - 1, settings)).toEqual([]);
+      expect(computeDueServers(database, dueAt, settings)).toEqual([{ serverId, kind: "check" }]);
+      expect(computeDueServers(database, NOW + CHECK_INTERVAL, settings)).toEqual([
+        { serverId, kind: "check" },
+      ]);
+    }
+  });
+
+  it("uses the normal interval for a completed attempt with only unknown results", () => {
+    const database = db();
+    const serverId = makeServer(database);
+    setServerCheckTimes(database, serverId, {
+      lastCheckAt: NOW,
+      lastCheckCompletedAt: NOW,
+      lastCheckErrorAt: null,
+      lastSuccessfulCheckAt: null,
+    });
+
+    const jitter = schedulerJitterMs(serverId, "check", CHECK_INTERVAL);
+    expect(computeDueServers(database, NOW + RETRY_DELAY_MS, settings)).toEqual([]);
+    expect(computeDueServers(database, NOW + CHECK_INTERVAL + jitter - 1, settings)).toEqual([]);
+    expect(computeDueServers(database, NOW + CHECK_INTERVAL + jitter, settings)).toEqual([
+      { serverId, kind: "check" },
+    ]);
+  });
+
+  it("still retries a completed attempt that recorded an error outcome", () => {
+    const database = db();
+    const serverId = makeServer(database);
+    setServerCheckTimes(database, serverId, {
+      lastCheckAt: NOW,
+      lastCheckCompletedAt: NOW,
+      lastCheckErrorAt: NOW,
+      lastSuccessfulCheckAt: null,
+    });
+
+    expect(computeDueServers(database, NOW + RETRY_DELAY_MS - 1, settings)).toEqual([]);
+    expect(computeDueServers(database, NOW + RETRY_DELAY_MS, settings)).toEqual([
+      { serverId, kind: "check" },
+    ]);
+  });
+
+  it("uses the normal interval for a completed apt attempt without a snapshot error", () => {
+    const database = db();
+    const serverId = makeServer(database, "apt-unknown", true);
+    setServerCheckTimes(database, serverId, {
+      lastCheckAt: NOW,
+      lastCheckCompletedAt: NOW,
+      lastSuccessfulCheckAt: NOW,
+      lastAptCheckAt: NOW,
+      lastAptCompletedAt: NOW,
+      lastAptErrorAt: null,
+    });
+
+    const jitter = schedulerJitterMs(serverId, "apt_check", CHECK_INTERVAL);
+    expect(
+      computeDueServers(database, NOW + CHECK_INTERVAL + jitter - 1, settings).filter(
+        (entry) => entry.kind === "apt_check",
+      ),
+    ).toEqual([]);
+    expect(
+      computeDueServers(database, NOW + CHECK_INTERVAL + jitter, settings).filter(
+        (entry) => entry.kind === "apt_check",
+      ),
+    ).toEqual([{ serverId, kind: "apt_check" }]);
+  });
+
+  it("lets a manual successful attempt advance the next scheduled check", () => {
+    const database = db();
+    const serverId = makeServer(database);
+    const manualAt = NOW + 2 * HOUR;
+
+    setServerCheckTimes(database, serverId, {
+      lastCheckAt: manualAt,
+      lastSuccessfulCheckAt: manualAt,
+    });
+
+    const jitter = schedulerJitterMs(serverId, "check", CHECK_INTERVAL);
+    expect(computeDueServers(database, manualAt + CHECK_INTERVAL + jitter - 1, settings)).toEqual(
+      [],
+    );
+    expect(computeDueServers(database, manualAt + CHECK_INTERVAL + jitter, settings)).toEqual([
+      { serverId, kind: "check" },
+    ]);
+  });
+
+  it("schedules apt checks only for apt-capable servers and uses packagesCheckedAt for success", () => {
+    const database = db();
+    const aptServerId = makeServer(database, "apt-server", true);
+    const noAptServerId = makeServer(database, "no-apt-server", false);
+
+    expect(computeDueServers(database, NOW, settings)).toEqual([
+      { serverId: aptServerId, kind: "check" },
+      { serverId: aptServerId, kind: "apt_check" },
+      { serverId: noAptServerId, kind: "check" },
+    ]);
+
+    setServerCheckTimes(database, aptServerId, {
+      lastCheckAt: NOW,
+      lastSuccessfulCheckAt: NOW,
+      lastAptCheckAt: NOW,
+    });
+    setServerCheckTimes(database, noAptServerId, {
+      lastCheckAt: NOW,
+      lastSuccessfulCheckAt: NOW,
+    });
+
+    expect(computeDueServers(database, NOW + 60_000, settings)).toEqual([]);
+    expect(computeDueServers(database, NOW + RETRY_DELAY_MS, settings)).toEqual([
+      { serverId: aptServerId, kind: "apt_check" },
+    ]);
+
+    setServerCheckTimes(database, aptServerId, {
+      lastAptCheckAt: NOW,
+    });
+    updateServer(database, aptServerId, { packagesCheckedAt: NOW });
+    const jitter = schedulerJitterMs(aptServerId, "apt_check", CHECK_INTERVAL);
+    const dueAt = NOW + CHECK_INTERVAL + jitter;
+
+    expect(
+      computeDueServers(database, dueAt - 1, settings).filter((due) => due.kind === "apt_check"),
+    ).toEqual([]);
+    expect(
+      computeDueServers(database, dueAt, settings).filter((due) => due.kind === "apt_check"),
+    ).toEqual([{ serverId: aptServerId, kind: "apt_check" }]);
+  });
+
+  it("applies a deterministic jitter bounded by 10% of the configured interval", () => {
+    const ids = ["jitter-a", "jitter-b", "jitter-c"];
+    const values: number[] = [];
+
+    for (const serverId of ids) {
+      for (const kind of ["check", "apt_check"] as const) {
+        const jitter = schedulerJitterMs(serverId, kind, CHECK_INTERVAL);
+        expect(jitter).toBeGreaterThanOrEqual(0);
+        expect(jitter).toBeLessThanOrEqual(MAX_JITTER);
+        expect(schedulerJitterMs(serverId, kind, CHECK_INTERVAL)).toBe(jitter);
+        values.push(jitter);
+      }
+    }
+
+    expect(new Set(values).size).toBeGreaterThan(1);
+    expect(schedulerJitterMs("jitter-a", "check", CHECK_INTERVAL)).toBe(191_367);
+    expect(schedulerJitterMs("jitter-b", "apt_check", CHECK_INTERVAL)).toBe(509_326);
   });
 });

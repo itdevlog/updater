@@ -1,3 +1,0 @@
-  nginx.service loaded active running A high performance web server
-  api.service loaded active running Demo API
-● broken.service loaded failed failed Broken unit

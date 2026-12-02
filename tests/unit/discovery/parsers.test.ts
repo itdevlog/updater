@@ -1,478 +1,362 @@
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-
 import { describe, expect, it } from "vitest";
-
 import { parseAptSimulation } from "@/lib/discovery/parsers/apt";
 import { parseComposeConfig, parseComposeLs } from "@/lib/discovery/parsers/compose";
-import {
-  parseDockerManifest,
-  parseDockerPs,
-  parseDockerRepoDigests,
-} from "@/lib/discovery/parsers/docker";
+import { parseDockerPs, parseDockerRepoDigests } from "@/lib/discovery/parsers/docker";
 import { parseGitLog, parseGitRevList, parseGitStatus } from "@/lib/discovery/parsers/git";
 import { parseOsRelease } from "@/lib/discovery/parsers/os-release";
 import { parseSystemctlShow, parseSystemctlUnits } from "@/lib/discovery/parsers/systemd";
-import { UpdaterError } from "@/lib/errors";
 
 function fixture(name: string): string {
-  return readFileSync(fileURLToPath(new URL(`../../fixtures/${name}`, import.meta.url)), "utf8");
-}
-
-function jsonFixture(name: string): unknown {
-  return JSON.parse(fixture(name)) as unknown;
+  return readFileSync(new URL(`../../fixtures/${name}`, import.meta.url), "utf8");
 }
 
 describe("parseOsRelease", () => {
-  it("parses quoted key/value pairs", () => {
+  it("parses the exact NAME and VERSION values from os-release", () => {
     expect(parseOsRelease('NAME="Ubuntu"\nVERSION="24.04 LTS"')).toEqual({
       name: "Ubuntu",
       version: "24.04 LTS",
     });
   });
 
-  it("parses a real os-release file and ignores comments", () => {
-    expect(parseOsRelease(fixture("os-release.txt"))).toEqual({
+  it("parses a real Ubuntu os-release fixture without leaking PRETTY_NAME", () => {
+    expect(parseOsRelease(fixture("os-release/ubuntu-24.04.txt"))).toEqual({
       name: "Ubuntu",
-      version: "24.04.1 LTS (Noble Numbat)",
+      version: "24.04.2 LTS (Noble Numbat)",
     });
   });
 
-  it("falls back to PRETTY_NAME/VERSION_ID and unquotes values", () => {
-    expect(parseOsRelease("PRETTY_NAME='Debian GNU/Linux 12 (bookworm)'\nVERSION_ID=12\n")).toEqual(
-      {
-        name: "Debian GNU/Linux 12 (bookworm)",
-        version: "12",
-      },
-    );
-    expect(parseOsRelease('NAME=""\nPRETTY_NAME="Debian"\nVERSION=""\nVERSION_ID=12\n')).toEqual({
-      name: "Debian",
-      version: "12",
+  it("supports unquoted values and falls back to ID and VERSION_ID", () => {
+    expect(parseOsRelease("NAME=Alpine\nID=alpine\nVERSION_ID=3.20.3\n")).toEqual({
+      name: "Alpine",
+      version: "3.20.3",
     });
   });
 
-  it("unescapes double-quoted values", () => {
-    expect(parseOsRelease('NAME="A \\"quoted\\" name"\nVERSION="1\\\\2"')).toEqual({
-      name: 'A "quoted" name',
-      version: "1\\2",
-    });
-  });
-
-  it("returns nulls for empty or malformed input", () => {
-    expect(parseOsRelease("")).toEqual({ name: null, version: null });
-    expect(parseOsRelease("# comment only\nnot a pair\n")).toEqual({
-      name: null,
-      version: null,
+  it("returns empty values for empty, malformed, or comment-only input", () => {
+    expect(parseOsRelease("")).toEqual({ name: "", version: "" });
+    expect(parseOsRelease("# NAME=ignored\nnot a key value pair\n")).toEqual({
+      name: "",
+      version: "",
     });
   });
 });
 
 describe("parseComposeLs", () => {
-  it("parses projects and splits ConfigFiles", () => {
-    expect(parseComposeLs(fixture("compose-ls.json"))).toEqual([
-      { name: "demo", status: "running(2)", configFiles: ["/srv/demo/compose.yml"] },
+  it("parses real docker compose ls output and derives workdir from the first config file", () => {
+    expect(parseComposeLs(fixture("compose/ls.json"))).toEqual([
       {
-        name: "stack",
+        name: "demo",
+        status: "running(2)",
+        configFiles: ["/srv/demo/compose.yml", "/srv/demo/compose.override.yml"],
+        workdir: "/srv/demo",
+      },
+      {
+        name: "edge-api",
         status: "exited(1)",
-        configFiles: ["/opt/stack/docker-compose.yml", "/opt/stack/override.yml"],
+        configFiles: ["/opt/edge api/docker-compose.yaml"],
+        workdir: "/opt/edge api",
       },
     ]);
   });
 
-  it("accepts already parsed JSON and empty output", () => {
-    expect(parseComposeLs(jsonFixture("compose-ls.json"))).toHaveLength(2);
-    expect(parseComposeLs("")).toEqual([]);
-    expect(parseComposeLs("  \n")).toEqual([]);
+  it("accepts ConfigFiles already represented as a JSON array", () => {
+    const json = JSON.stringify([
+      {
+        Name: "array-config",
+        Status: "running(1)",
+        ConfigFiles: ["/srv/array/compose.yaml"],
+      },
+    ]);
+
+    expect(parseComposeLs(json)).toEqual([
+      {
+        name: "array-config",
+        status: "running(1)",
+        configFiles: ["/srv/array/compose.yaml"],
+        workdir: "/srv/array",
+      },
+    ]);
   });
 
-  it("rejects malformed JSON and unexpected shapes", () => {
-    expect(() => parseComposeLs("not json")).toThrow(UpdaterError);
-    expect(() => parseComposeLs("{}")).toThrow(UpdaterError);
+  it("returns an empty list for empty, malformed, or non-array JSON", () => {
+    expect(parseComposeLs("")).toEqual([]);
+    expect(parseComposeLs("{not json")).toEqual([]);
+    expect(parseComposeLs('{"Name":"not-an-array"}')).toEqual([]);
+    expect(parseComposeLs("[]")).toEqual([]);
   });
 });
 
 describe("parseComposeConfig", () => {
-  it("extracts service images and build flags", () => {
-    expect(parseComposeConfig(fixture("compose-config.json"))).toEqual({
+  it("extracts services, build services, and images from a real compose config", () => {
+    expect(parseComposeConfig(fixture("compose/config.json"))).toEqual({
       name: "demo",
       services: [
-        { name: "web", image: "demo-web", build: true },
-        { name: "db", image: "postgres:16", build: false },
+        { name: "web", image: "nginx:1.25", build: false },
+        { name: "api", image: "demo-api:latest", build: true },
+        { name: "worker", image: null, build: true },
       ],
+      buildServices: ["api", "worker"],
+      images: ["nginx:1.25", "demo-api:latest"],
     });
   });
 
-  it("supports a string build context", () => {
-    expect(parseComposeConfig('{"services":{"app":{"build":"./app"}}}')).toEqual({
-      name: null,
-      services: [{ name: "app", image: null, build: true }],
+  it("deduplicates repeated images while preserving order", () => {
+    const json = JSON.stringify({
+      services: {
+        a: { image: "shared:1" },
+        b: { image: "shared:1" },
+        c: { image: "other:2" },
+      },
     });
+
+    expect(parseComposeConfig(json).images).toEqual(["shared:1", "other:2"]);
   });
 
-  it("returns no services for empty output", () => {
-    expect(parseComposeConfig("")).toEqual({ name: null, services: [] });
-    expect(parseComposeConfig('{"name":"demo"}')).toEqual({ name: "demo", services: [] });
-  });
+  it("returns an empty config for empty, malformed, or service-less JSON", () => {
+    const empty = { name: null, services: [], buildServices: [], images: [] };
 
-  it("rejects malformed JSON", () => {
-    expect(() => parseComposeConfig("nope")).toThrow(UpdaterError);
+    expect(parseComposeConfig("")).toEqual(empty);
+    expect(parseComposeConfig("{not json")).toEqual(empty);
+    expect(parseComposeConfig('{"name":"demo"}')).toEqual({ ...empty, name: "demo" });
+    expect(parseComposeConfig("[]")).toEqual(empty);
   });
 });
 
 describe("parseDockerPs", () => {
-  it("parses JSON lines and compose labels", () => {
-    const containers = parseDockerPs(fixture("docker-ps.jsonl"));
-
-    expect(containers).toHaveLength(2);
-    expect(containers[0]).toEqual({
-      id: "abc123",
-      name: "demo-web-1",
-      image: "demo-web:latest",
-      state: "running",
-      status: "Up 2 hours",
-      labels: {
-        "com.docker.compose.project": "demo",
-        "com.docker.compose.service": "web",
+  it("parses real docker ps --format '{{json .}}' lines and compose labels", () => {
+    expect(parseDockerPs(fixture("docker/ps.jsonl"))).toEqual([
+      {
+        id: "a1b2c3d4e5f6",
+        name: "demo-web-1",
+        image: "nginx:1.25",
+        state: "running",
+        composeProject: "demo",
       },
-      composeProject: "demo",
-      composeService: "web",
-    });
-    expect(containers[1].composeProject).toBeNull();
-    expect(containers[1].composeService).toBeNull();
-    expect(containers[1].labels).toEqual({});
+      {
+        id: "f6e5d4c3b2a1",
+        name: "legacy-api",
+        image: "ghcr.io/example/api:2.1.0",
+        state: "exited",
+        composeProject: null,
+      },
+      {
+        id: "0123456789ab",
+        name: "cache",
+        image: "redis:7.2",
+        state: "running",
+        composeProject: null,
+      },
+    ]);
   });
 
-  it("accepts arrays of lines, blank lines, and empty output", () => {
-    const line = '{"ID":"a1","Names":"/api","Image":"api:1","State":"running"}';
-    expect(parseDockerPs([line, ""])).toHaveLength(1);
+  it("skips malformed lines and empty input", () => {
     expect(parseDockerPs("")).toEqual([]);
-  });
-
-  it("rejects malformed lines", () => {
-    expect(() => parseDockerPs("not json")).toThrow(UpdaterError);
+    expect(
+      parseDockerPs(['{"ID":"abc","Names":"ok","Image":"img:1","State":"running"}', "{bad"]),
+    ).toEqual([
+      {
+        id: "abc",
+        name: "ok",
+        image: "img:1",
+        state: "running",
+        composeProject: null,
+      },
+    ]);
   });
 });
 
 describe("parseSystemctlUnits", () => {
-  it("parses list-units rows with descriptions", () => {
-    expect(parseSystemctlUnits(fixture("systemctl-units.txt"))).toEqual([
+  it("parses list-units output and skips the footer", () => {
+    expect(parseSystemctlUnits(fixture("systemd/list-units.txt"))).toEqual([
       {
         unit: "nginx.service",
         load: "loaded",
         active: "active",
         sub: "running",
-        description: "A high performance web server",
-        fragmentPath: null,
-        workingDirectory: null,
-        execStart: null,
+        description: "A high performance web server and a reverse proxy server",
       },
       {
-        unit: "api.service",
+        unit: "demo-api.service",
         load: "loaded",
         active: "active",
         sub: "running",
         description: "Demo API",
-        fragmentPath: null,
-        workingDirectory: null,
-        execStart: null,
       },
       {
-        unit: "broken.service",
+        unit: "postgresql@16-main.service",
         load: "loaded",
-        active: "failed",
-        sub: "failed",
-        description: "Broken unit",
-        fragmentPath: null,
-        workingDirectory: null,
-        execStart: null,
+        active: "active",
+        sub: "running",
+        description: "PostgreSQL Cluster 16-main",
+      },
+      {
+        unit: "cron.service",
+        load: "loaded",
+        active: "active",
+        sub: "exited",
+        description: "Periodic Command Scheduler",
       },
     ]);
   });
 
-  it("ignores legends, blank lines and malformed rows", () => {
-    expect(
-      parseSystemctlUnits(
-        "UNIT LOAD ACTIVE SUB DESCRIPTION\n\n  nginx.service loaded active running Nginx\nshort row\n",
-      ),
-    ).toHaveLength(1);
+  it("returns an empty list for empty or legend-only output", () => {
     expect(parseSystemctlUnits("")).toEqual([]);
+    expect(parseSystemctlUnits("0 loaded units listed.\n")).toEqual([]);
   });
 });
 
 describe("parseSystemctlShow", () => {
-  it("parses multiple property blocks", () => {
-    const units = parseSystemctlShow(fixture("systemctl-show.txt"));
-
-    expect(units).toHaveLength(2);
-    expect(units[0]).toMatchObject({
-      unit: "api.service",
-      fragmentPath: "/etc/systemd/system/api.service",
-      workingDirectory: "/srv/api",
-    });
-    expect(units[0].execStart).toContain("argv[]=/usr/bin/node");
-    expect(units[1]).toMatchObject({
-      unit: "nginx.service",
-      fragmentPath: "/usr/lib/systemd/system/nginx.service",
-      workingDirectory: null,
-      execStart: null,
+  it("parses property lines from systemctl show", () => {
+    expect(parseSystemctlShow(fixture("systemd/show.txt"))).toEqual({
+      id: "demo-api.service",
+      workingDirectory: "/srv/demo",
+      activeState: "active",
+      subState: "running",
+      execMainStartTimestamp: "Wed 2026-01-14 10:00:00 UTC",
+      fragmentPath: "/etc/systemd/system/demo-api.service",
     });
   });
 
-  it("returns an empty list for empty output", () => {
-    expect(parseSystemctlShow("")).toEqual([]);
+  it("returns null fields for empty input and empty property values", () => {
+    expect(parseSystemctlShow("")).toEqual({
+      id: null,
+      workingDirectory: null,
+      activeState: null,
+      subState: null,
+      execMainStartTimestamp: null,
+      fragmentPath: null,
+    });
+    expect(parseSystemctlShow("WorkingDirectory=\nActiveState=active\n").workingDirectory).toBe(
+      null,
+    );
   });
 });
 
 describe("parseGitStatus", () => {
-  it("parses branch, upstream, ahead/behind and dirty entries", () => {
-    expect(parseGitStatus(fixture("git-status.txt"))).toEqual({
+  it("parses a dirty branch with upstream divergence markers", () => {
+    expect(parseGitStatus(fixture("git/status-porcelain.txt"))).toEqual({
       branch: "main",
-      upstream: "origin/main",
-      ahead: 1,
-      behind: 2,
       dirty: true,
-      entries: [" M src/app.ts", "?? notes.txt"],
     });
   });
 
-  it("handles detached HEAD, missing upstream and no commits", () => {
-    expect(parseGitStatus("## HEAD (no branch)\n")).toEqual({
-      branch: null,
-      upstream: null,
-      ahead: 0,
-      behind: 0,
-      dirty: false,
-      entries: [],
-    });
-    expect(parseGitStatus("## main\n")).toMatchObject({ branch: "main", upstream: null });
-    expect(parseGitStatus("## No commits yet on main\n")).toMatchObject({
+  it("reports a clean branch", () => {
+    expect(parseGitStatus("## main...origin/main\n")).toEqual({
       branch: "main",
-      upstream: null,
+      dirty: false,
     });
-    expect(parseGitStatus("## main...origin/main [gone]\n")).toMatchObject({
+  });
+
+  it("handles detached HEAD and a branch without commits", () => {
+    expect(parseGitStatus("## HEAD (no branch)\n")).toEqual({ branch: null, dirty: false });
+    expect(parseGitStatus("## No commits yet on main\n?? README.md\n")).toEqual({
       branch: "main",
-      upstream: "origin/main",
-      ahead: 0,
-      behind: 0,
+      dirty: true,
     });
   });
 
-  it("treats only non-header lines as dirty", () => {
-    expect(parseGitStatus("## main...origin/main\n")).toMatchObject({
-      dirty: false,
-      entries: [],
-    });
-  });
-
-  it("returns an empty status for empty input", () => {
-    expect(parseGitStatus("")).toEqual({
-      branch: null,
-      upstream: null,
-      ahead: 0,
-      behind: 0,
-      dirty: false,
-      entries: [],
-    });
+  it("returns null branch and clean state for empty input", () => {
+    expect(parseGitStatus("")).toEqual({ branch: null, dirty: false });
   });
 });
 
 describe("parseGitRevList", () => {
-  it("parses tab- and space-separated counts", () => {
+  it("parses ahead/behind counts from rev-list", () => {
     expect(parseGitRevList("0\t3\n")).toEqual({ ahead: 0, behind: 3 });
-    expect(parseGitRevList("  12   4 \n")).toEqual({ ahead: 12, behind: 4 });
+    expect(parseGitRevList(fixture("git/rev-list.txt"))).toEqual({ ahead: 1, behind: 2 });
   });
 
-  it("rejects empty, incomplete, non-numeric, negative and extra fields", () => {
-    for (const input of ["", " \n", "1", "1\t2\t3", "a\tb", "-1\t2", "1.5\t2"]) {
-      expect(() => parseGitRevList(input)).toThrow(UpdaterError);
-    }
+  it("returns zero counts for empty or malformed output", () => {
+    expect(parseGitRevList("")).toEqual({ ahead: 0, behind: 0 });
+    expect(parseGitRevList("not numbers")).toEqual({ ahead: 0, behind: 0 });
   });
 });
 
 describe("parseGitLog", () => {
-  it("parses hash/subject rows split by a tab", () => {
-    expect(parseGitLog("abc123\tFix bug\n\ndef456\tAdd feature\n")).toEqual([
-      { hash: "abc123", subject: "Fix bug" },
-      { hash: "def456", subject: "Add feature" },
-    ]);
+  it("parses the latest commit from git log output", () => {
+    expect(parseGitLog(fixture("git/log.txt"))).toEqual({
+      hash: "4f3a2b1c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a",
+      subject: "feat: add discovery parsers",
+      date: "2026-01-15 09:30:00 +0000",
+    });
   });
 
-  it("falls back to the first whitespace separator", () => {
-    expect(parseGitLog("abc123 Fix without tab\n")).toEqual([
-      { hash: "abc123", subject: "Fix without tab" },
-    ]);
+  it("supports a tab-separated hash and subject", () => {
+    expect(parseGitLog("abc123\tfix: quoted output\n")).toEqual({
+      hash: "abc123",
+      subject: "fix: quoted output",
+      date: null,
+    });
   });
 
-  it("returns an empty list for empty input", () => {
-    expect(parseGitLog("")).toEqual([]);
+  it("returns null for empty output", () => {
+    expect(parseGitLog("")).toBeNull();
   });
 });
 
 describe("parseAptSimulation", () => {
-  it("parses the brief example", () => {
+  it("parses the exact apt simulation row from the brief", () => {
     expect(parseAptSimulation("Inst curl [8.5.0] (8.6.0 Debian:12.5/stable [amd64])")).toEqual([
       { package: "curl", currentVersion: "8.5.0", newVersion: "8.6.0", isSecurity: false },
     ]);
   });
 
-  it("parses a real simulation with security sources and arch qualifiers", () => {
-    expect(parseAptSimulation(fixture("apt-simulation.txt"))).toEqual([
+  it("parses a real simulation and flags security updates", () => {
+    expect(parseAptSimulation(fixture("apt/simulation.txt"))).toEqual([
       {
         package: "curl",
-        currentVersion: "8.5.0-2ubuntu10.1",
-        newVersion: "8.5.0-2ubuntu10.6",
+        currentVersion: "8.5.0-2ubuntu10.6",
+        newVersion: "8.5.0-2ubuntu10.7",
         isSecurity: false,
       },
       {
-        package: "libc6:amd64",
-        currentVersion: "2.39-0ubuntu8.3",
-        newVersion: "2.39-0ubuntu8.5",
+        package: "libssl3",
+        currentVersion: "3.0.13-0ubuntu3.4",
+        newVersion: "3.0.13-0ubuntu3.5",
         isSecurity: true,
       },
       {
-        package: "openssl",
-        currentVersion: "3.0.13-1~deb12u1",
-        newVersion: "3.0.13-1~deb12u2",
-        isSecurity: true,
-      },
-      {
-        package: "perl",
-        currentVersion: "5.36.0-7+deb12u3",
-        newVersion: "5.36.0-7+deb12u3",
-        isSecurity: true,
-      },
-      {
-        package: "tar",
-        currentVersion: "1.34+dfsg-1",
-        newVersion: "1.34+dfsg-1.1",
+        package: "tzdata",
+        currentVersion: "2024a-2ubuntu1",
+        newVersion: "2024b-0ubuntu0.24.04",
         isSecurity: false,
       },
     ]);
   });
 
-  it("parses trailing annotations after the closing parenthesis", () => {
-    expect(
-      parseAptSimulation("Inst perl [5.36.0-7] (5.37.0 Debian:12/stable [amd64]) [perl:amd64 ]"),
-    ).toEqual([
-      {
-        package: "perl",
-        currentVersion: "5.36.0-7",
-        newVersion: "5.37.0",
-        isSecurity: false,
-      },
-    ]);
-  });
-
-  it("throws instead of silently skipping an unparseable Inst line", () => {
-    for (const input of [
-      "Inst broken",
-      "Inst broken [1.0 (2.0 Debian:12/stable [amd64])",
-      "Inst broken (2.0 Debian:12/stable [amd64]",
-    ]) {
-      expect(() => parseAptSimulation(input)).toThrow(UpdaterError);
-    }
-  });
-
-  it("supports new packages without a current version", () => {
-    expect(parseAptSimulation("Inst newpkg (1.0 Debian:12.5/stable [amd64])")).toEqual([
-      { package: "newpkg", currentVersion: null, newVersion: "1.0", isSecurity: false },
-    ]);
-  });
-
-  it("ignores non-Inst lines and empty input", () => {
-    expect(
-      parseAptSimulation("Conf curl (8.6.0 Debian:12.5/stable [amd64])\nRemv old [1.0]\n"),
-    ).toEqual([]);
+  it("returns an empty list for empty or malformed output", () => {
     expect(parseAptSimulation("")).toEqual([]);
+    expect(parseAptSimulation("Conf curl (8.6.0 Debian:12.5/stable [amd64])\n")).toEqual([]);
+  });
+
+  it("skips new-install rows that do not have a current version", () => {
+    expect(parseAptSimulation("Inst newdep (1.2.3 Debian:12.5/stable [amd64])\n")).toEqual([]);
+    expect(parseAptSimulation("Inst empty [] (1.2.3 Debian:12.5/stable [amd64])\n")).toEqual([]);
+    expect(
+      parseAptSimulation(
+        [
+          "Inst curl [8.5.0] (8.6.0 Debian:12.5/stable [amd64])",
+          "Inst newdep (1.2.3 Debian:12.5/stable [amd64])",
+        ].join("\n"),
+      ),
+    ).toEqual([
+      { package: "curl", currentVersion: "8.5.0", newVersion: "8.6.0", isSecurity: false },
+    ]);
   });
 });
 
 describe("parseDockerRepoDigests", () => {
-  it("extracts bare digests from RepoDigests arrays", () => {
-    expect(parseDockerRepoDigests('["nginx@sha256:aaa","nginx@sha256:bbb"]')).toEqual([
-      "sha256:aaa",
-      "sha256:bbb",
+  it("extracts digest values from docker image inspect RepoDigests", () => {
+    expect(parseDockerRepoDigests(fixture("docker/repo-digests.json"))).toEqual([
+      "sha256:indexdigest",
+      "sha256:otherdigest",
     ]);
   });
 
-  it("deduplicates digests", () => {
-    expect(parseDockerRepoDigests('["nginx@sha256:aaa","nginx@sha256:aaa"]')).toEqual([
-      "sha256:aaa",
-    ]);
-  });
-
-  it("supports inspect objects and multiple JSON lines", () => {
-    expect(
-      parseDockerRepoDigests('[{"RepoTags":["nginx:latest"],"RepoDigests":["nginx@sha256:aaa"]}]'),
-    ).toEqual(["sha256:aaa"]);
-    expect(parseDockerRepoDigests('["nginx@sha256:aaa"]\n["redis@sha256:bbb"]\n')).toEqual([
-      "sha256:aaa",
-      "sha256:bbb",
-    ]);
-  });
-
-  it("returns an empty list for empty output", () => {
+  it("accepts bare digests and returns [] for malformed input", () => {
+    expect(parseDockerRepoDigests('["sha256:bare"]')).toEqual(["sha256:bare"]);
     expect(parseDockerRepoDigests("")).toEqual([]);
-    expect(parseDockerRepoDigests("[]")).toEqual([]);
-  });
-
-  it("rejects malformed JSON", () => {
-    expect(() => parseDockerRepoDigests("nope")).toThrow(UpdaterError);
-  });
-});
-
-describe("parseDockerManifest", () => {
-  it("selects the requested architecture from a multi-arch array", () => {
-    const multi = jsonFixture("docker-manifest-multi-arch.json");
-
-    expect(parseDockerManifest(multi, "amd64")).toEqual({
-      digest: "sha256:amd64digest",
-      configDigest: "sha256:amd64config",
-      architecture: "amd64",
-      os: "linux",
-    });
-    expect(parseDockerManifest(multi, "arm64")?.digest).toBe("sha256:arm64digest");
-    expect(parseDockerManifest(multi, "arm")?.digest).toBe("sha256:armv7digest");
-  });
-
-  it("returns null for an unknown architecture", () => {
-    expect(
-      parseDockerManifest(jsonFixture("docker-manifest-multi-arch.json"), "riscv64"),
-    ).toBeNull();
-  });
-
-  it("uses the digest of a single manifest", () => {
-    expect(parseDockerManifest(jsonFixture("docker-manifest-single.json"), "amd64")).toEqual({
-      digest: "sha256:singledigest",
-      configDigest: null,
-      architecture: "amd64",
-      os: "linux",
-    });
-    expect(parseDockerManifest(jsonFixture("docker-manifest-single.json"), "arm64")?.digest).toBe(
-      "sha256:singledigest",
-    );
-  });
-
-  it("supports an OCI index with a manifests array", () => {
-    const index = {
-      manifests: [
-        { digest: "sha256:index-amd64", platform: { architecture: "amd64", os: "linux" } },
-        { digest: "sha256:index-arm64", platform: { architecture: "arm64", os: "linux" } },
-      ],
-    };
-
-    expect(parseDockerManifest(index, "arm64")?.digest).toBe("sha256:index-arm64");
-    expect(parseDockerManifest(index, "ppc64le")).toBeNull();
-  });
-
-  it("accepts raw JSON text and returns null for empty output", () => {
-    expect(parseDockerManifest(fixture("docker-manifest-multi-arch.json"), "amd64")?.digest).toBe(
-      "sha256:amd64digest",
-    );
-    expect(parseDockerManifest("", "amd64")).toBeNull();
-  });
-
-  it("rejects malformed JSON", () => {
-    expect(() => parseDockerManifest("not json", "amd64")).toThrow(UpdaterError);
+    expect(parseDockerRepoDigests("{bad")).toEqual([]);
   });
 });

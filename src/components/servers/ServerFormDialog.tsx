@@ -1,9 +1,7 @@
 "use client";
 
-import { KeyRound, ShieldCheck } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-
-import { Alert, AlertTitle } from "@/components/ui/alert";
+import { useState } from "react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -15,482 +13,462 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import type { ServerRow } from "@/lib/db/schema";
 import { useI18n } from "@/lib/i18n/client";
-import type { KeyFile } from "@/lib/ssh/types";
-
-import { apiErrorKey } from "./api-error";
+import type { KeyFileDto, ServerDto } from "@/lib/servers/types";
+import { serverAfterPatchConfirm } from "@/lib/servers/ui-state";
 import { FingerprintDialog } from "./FingerprintDialog";
 
 export interface ServerFormDialogProps {
   open: boolean;
-  server?: ServerRow | null;
+  server: ServerDto | null;
+  keys: KeyFileDto[];
   onOpenChange: (open: boolean) => void;
-  onSaved: (server: ServerRow) => void;
+  onSaved: (server: ServerDto) => void;
+  onServerChange: (server: ServerDto) => void;
 }
 
-interface FormValues {
-  name: string;
-  host: string;
-  port: string;
-  username: string;
-  keyFile: string;
-  tags: string;
+type PendingState = "idle" | "probe" | "save";
+
+interface ApiErrorBody {
+  error?: { code?: string };
 }
 
-const EMPTY_VALUES: FormValues = {
-  name: "",
-  host: "",
-  port: "22",
-  username: "root",
-  keyFile: "",
-  tags: "",
-};
-
-function valuesFor(server: ServerRow | null): FormValues {
-  if (server === null) {
-    return { ...EMPTY_VALUES };
-  }
-
-  return {
-    name: server.name,
-    host: server.host,
-    port: String(server.port),
-    username: server.username,
-    keyFile: server.keyFile,
-    tags: server.tags.join(", "),
-  };
-}
-
-function parseTags(value: string): string[] {
-  return value
-    .split(",")
-    .map((tag) => tag.trim())
-    .filter((tag) => tag !== "");
-}
-
-/**
- * Mounts a fresh form for every open so the fields always start from the
- * selected server (or empty defaults) without resetting state from an effect.
- */
 export function ServerFormDialog({
   open,
-  server = null,
+  server,
+  keys,
   onOpenChange,
   onSaved,
+  onServerChange,
 }: ServerFormDialogProps) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      {open ? (
-        <ServerFormContent
-          key={server?.id ?? "new"}
-          onCancel={() => onOpenChange(false)}
-          onSaved={onSaved}
-          server={server}
-        />
-      ) : null}
-    </Dialog>
-  );
-}
-
-interface ServerFormContentProps {
-  server: ServerRow | null;
-  onCancel: () => void;
-  onSaved: (server: ServerRow) => void;
-}
-
-function ServerFormContent({ server, onCancel, onSaved }: ServerFormContentProps) {
   const { t } = useI18n();
-  const [values, setValues] = useState<FormValues>(() => valuesFor(server));
-  const [keys, setKeys] = useState<KeyFile[] | null>(null);
-  const [keysError, setKeysError] = useState(false);
-  const [fingerprint, setFingerprint] = useState<string | null>(server?.hostKeyFingerprint ?? null);
-  const [pendingFingerprint, setPendingFingerprint] = useState<string | null>(null);
-  const [fingerprintOpen, setFingerprintOpen] = useState(false);
-  const [probePending, setProbePending] = useState(false);
-  const [savePending, setSavePending] = useState(false);
+  const [name, setName] = useState(server?.name ?? "");
+  const [host, setHost] = useState(server?.host ?? "");
+  const [portText, setPortText] = useState(String(server?.port ?? 22));
+  const [username, setUsername] = useState(server?.username ?? "");
+  const [keyFile, setKeyFile] = useState(server?.keyFile ?? keys[0]?.name ?? "");
+  const [tagsText, setTagsText] = useState(server?.tags.join(", ") ?? "");
+  const [pending, setPending] = useState<PendingState>("idle");
   const [errorKey, setErrorKey] = useState<string | null>(null);
+  const [fingerprintOpen, setFingerprintOpen] = useState(false);
+  const [fingerprint, setFingerprint] = useState<string | null>(null);
+  const [previousFingerprint, setPreviousFingerprint] = useState<string | null>(
+    server?.hostKeyFingerprint ?? null,
+  );
+  const [verified, setVerified] = useState(false);
+  const [mismatch, setMismatch] = useState(false);
 
-  useEffect(() => {
-    const controller = new AbortController();
+  const port = Number(portText);
+  const identityChanged = server !== null && (host.trim() !== server.host || port !== server.port);
+  const keyOptions = uniqueKeyNames(keys, server?.keyFile);
 
-    async function loadKeys(): Promise<void> {
-      try {
-        const response = await fetch("/api/keys", { signal: controller.signal });
-        if (!response.ok) {
-          throw new Error(`keys request failed with ${response.status}`);
-        }
-        const data = (await response.json()) as { keys: KeyFile[] };
-        setKeys(data.keys);
-        setValues((current) =>
-          current.keyFile === "" && data.keys.length > 0
-            ? { ...current, keyFile: data.keys[0].name }
-            : current,
-        );
-      } catch {
-        if (!controller.signal.aborted) {
-          setKeysError(true);
-          setKeys([]);
-        }
-      }
+  function validate(): boolean {
+    if (name.trim().length === 0 || host.trim().length === 0 || username.trim().length === 0) {
+      setErrorKey("servers.form.required");
+      return false;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      setErrorKey("servers.form.invalidPort");
+      return false;
+    }
+    if (keyFile.length === 0) {
+      setErrorKey("servers.form.noKeys");
+      return false;
     }
 
-    void loadKeys();
-
-    return () => controller.abort();
-  }, []);
-
-  const setField = useCallback((field: keyof FormValues, value: string) => {
-    setValues((current) => ({ ...current, [field]: value }));
-  }, []);
-
-  /** Editing host/port invalidates the previously confirmed host key. */
-  const setConnectionField = useCallback((field: "host" | "port", value: string) => {
-    setValues((current) => ({ ...current, [field]: value }));
-    setFingerprint(null);
-    setPendingFingerprint(null);
-    setFingerprintOpen(false);
-  }, []);
-
-  function connectionPayload(): {
-    host: string;
-    port: number;
-    username: string;
-    keyFile: string;
-  } | null {
-    const host = values.host.trim();
-    const username = values.username.trim();
-    const port = Number(values.port);
-
-    if (
-      host === "" ||
-      username === "" ||
-      values.keyFile === "" ||
-      !Number.isInteger(port) ||
-      port < 1 ||
-      port > 65535
-    ) {
-      return null;
-    }
-
-    return { host, port, username, keyFile: values.keyFile };
+    return true;
   }
 
-  function serverPayload(): {
-    name: string;
-    host: string;
-    port: number;
-    username: string;
-    keyFile: string;
-    tags: string[];
-  } | null {
-    const connection = connectionPayload();
-    const name = values.name.trim();
-
-    if (connection === null || name === "") {
-      return null;
-    }
-
-    return { ...connection, name, tags: parseTags(values.tags) };
+  function formPayload() {
+    return {
+      name: name.trim(),
+      host: host.trim(),
+      port,
+      username: username.trim(),
+      keyFile,
+      tags: tagsText
+        .split(",")
+        .map((tag) => tag.trim())
+        .filter((tag) => tag.length > 0),
+    };
   }
 
-  async function handleProbe(): Promise<void> {
+  async function probe() {
     setErrorKey(null);
-    const payload = connectionPayload();
-    if (payload === null) {
-      setErrorKey("servers.form.error.required");
+    setMismatch(false);
+    setVerified(false);
+    if (!validate()) {
       return;
     }
 
-    setProbePending(true);
+    setPending("probe");
     try {
-      const response = await fetch("/api/servers/probe", {
+      const useGenericProbe = server === null || identityChanged;
+      const path = useGenericProbe ? "/api/servers/probe" : `/api/servers/${server.id}/probe`;
+      const response = await fetch(path, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        headers: useGenericProbe ? { "Content-Type": "application/json" } : undefined,
+        body: useGenericProbe
+          ? JSON.stringify({ host: host.trim(), port, username: username.trim() })
+          : undefined,
       });
 
       if (!response.ok) {
-        setErrorKey(await apiErrorKey(response, "servers.form.error.probe"));
+        const code = await readErrorCode(response);
+        setErrorKey(code === undefined ? "servers.form.probeError" : `errors.${code}`);
         return;
       }
 
-      const data = (await response.json()) as { fingerprint: string };
-      setPendingFingerprint(data.fingerprint);
+      const data = (await response.json()) as {
+        fingerprint: string;
+        currentFingerprint?: string | null;
+      };
+      setFingerprint(data.fingerprint);
+      setPreviousFingerprint(server?.hostKeyFingerprint ?? data.currentFingerprint ?? null);
+      setVerified(false);
+      setMismatch(false);
       setFingerprintOpen(true);
     } catch {
-      setErrorKey("servers.form.error.probe");
+      setErrorKey("servers.form.probeError");
     } finally {
-      setProbePending(false);
+      setPending("idle");
     }
   }
 
-  async function handleSave(confirmedFingerprint: string): Promise<void> {
+  function closeFingerprint() {
+    setFingerprintOpen(false);
+    setFingerprint(null);
+    setVerified(false);
+    setMismatch(false);
     setErrorKey(null);
-    const payload = serverPayload();
-    if (payload === null) {
-      setErrorKey("servers.form.error.required");
+  }
+
+  function complete(saved: ServerDto) {
+    closeFingerprint();
+    onSaved(saved);
+    onOpenChange(false);
+  }
+
+  async function saveDirect() {
+    if (server === null) {
+      setErrorKey("servers.form.hostKeyRequired");
+      return;
+    }
+    if (identityChanged) {
+      setErrorKey("servers.form.hostKeyRequired");
+      return;
+    }
+    if (!validate()) {
       return;
     }
 
-    setSavePending(true);
+    setPending("save");
+    setErrorKey(null);
+    try {
+      const response = await fetch(`/api/servers/${server.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(formPayload()),
+      });
+
+      if (!response.ok) {
+        setErrorKey(await fallbackErrorKey(response, "servers.form.error"));
+        return;
+      }
+
+      const data = (await response.json()) as { server: ServerDto };
+      complete(data.server);
+    } catch {
+      setErrorKey("servers.form.error");
+    } finally {
+      setPending("idle");
+    }
+  }
+
+  async function confirmAndSave() {
+    if (mismatch) {
+      return;
+    }
+    if (fingerprint === null || !verified) {
+      setErrorKey("servers.form.hostKeyRequired");
+      return;
+    }
+    if (!validate()) {
+      return;
+    }
+
+    setPending("save");
+    setErrorKey(null);
     try {
       if (server === null) {
         const response = await fetch("/api/servers", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...payload, hostKeyFingerprint: confirmedFingerprint }),
+          body: JSON.stringify({
+            ...formPayload(),
+            hostKeyFingerprint: fingerprint,
+          }),
         });
 
         if (!response.ok) {
-          setErrorKey(await apiErrorKey(response, "servers.form.error.generic"));
+          await handleSaveFailure(response);
           return;
         }
 
-        const data = (await response.json()) as { server: ServerRow };
-        onSaved(data.server);
-        onCancel();
+        const data = (await response.json()) as { server: ServerDto };
+        complete(data.server);
         return;
       }
 
-      const response = await fetch(`/api/servers/${server.id}`, {
+      const patchResponse = await fetch(`/api/servers/${server.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(formPayload()),
       });
 
-      if (!response.ok) {
-        setErrorKey(await apiErrorKey(response, "servers.form.error.generic"));
+      if (!patchResponse.ok) {
+        setErrorKey(await fallbackErrorKey(patchResponse, "servers.form.error"));
         return;
       }
 
-      const data = (await response.json()) as {
-        server: ServerRow;
-        requiresFingerprint: boolean;
-      };
+      const patched = ((await patchResponse.json()) as { server: ServerDto }).server;
 
-      let saved = data.server;
-      const requiresConfirm =
-        data.requiresFingerprint ||
-        confirmedFingerprint !== (data.server.hostKeyFingerprint ?? null);
-      if (requiresConfirm) {
-        const confirmResponse = await fetch(`/api/servers/${server.id}/confirm`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ hostKeyFingerprint: confirmedFingerprint }),
-        });
+      // The identity PATCH is already committed. Reflect it immediately so a
+      // failed confirm can never leave the old confirmed row visible.
+      onServerChange(serverAfterPatchConfirm({ patched, confirm: "pending" }));
 
-        if (!confirmResponse.ok) {
-          setErrorKey(await apiErrorKey(confirmResponse, "servers.form.error.generic"));
-          return;
-        }
+      const shouldConfirm = identityChanged || server.hostKeyFingerprint !== fingerprint;
 
-        const confirmed = (await confirmResponse.json()) as { server: ServerRow };
-        saved = confirmed.server;
+      if (!shouldConfirm) {
+        complete(patched);
+        return;
       }
 
-      onSaved(saved);
-      onCancel();
+      const confirmResponse = await fetch(`/api/servers/${server.id}/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hostKeyFingerprint: fingerprint }),
+      });
+
+      if (!confirmResponse.ok) {
+        onServerChange(serverAfterPatchConfirm({ patched, confirm: "failed" }));
+        await handleSaveFailure(confirmResponse);
+        return;
+      }
+
+      const confirmed = ((await confirmResponse.json()) as { server: ServerDto }).server;
+      complete(serverAfterPatchConfirm({ patched, confirm: "confirmed", confirmed }));
     } catch {
-      setErrorKey("servers.form.error.generic");
+      setErrorKey("servers.form.error");
     } finally {
-      setSavePending(false);
+      setPending("idle");
     }
   }
 
-  function handleConfirmFingerprint(): void {
-    if (pendingFingerprint === null) {
+  async function handleSaveFailure(response: Response) {
+    const code = await readErrorCode(response);
+
+    if (code === "HOST_KEY_MISMATCH") {
+      setMismatch(true);
+      setVerified(false);
+      setErrorKey(null);
       return;
     }
 
-    const confirmed = pendingFingerprint;
-    setFingerprint(confirmed);
-    setFingerprintOpen(false);
-    setPendingFingerprint(null);
-    void handleSave(confirmed);
+    setErrorKey(code === undefined ? "servers.form.error" : `errors.${code}`);
   }
-
-  const keysAvailable = keys !== null && keys.length > 0;
-  const canSave =
-    fingerprint !== null && values.keyFile !== "" && !savePending && !probePending && keys !== null;
-  const busy = savePending || probePending;
 
   return (
     <>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>
-            {server === null ? t("servers.form.titleAdd") : t("servers.form.titleEdit")}
-          </DialogTitle>
-          <DialogDescription>{t("servers.form.description")}</DialogDescription>
-        </DialogHeader>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              {server === null ? t("servers.dialog.addTitle") : t("servers.dialog.editTitle")}
+            </DialogTitle>
+            <DialogDescription>{t("servers.dialog.description")}</DialogDescription>
+          </DialogHeader>
 
-        <div className="grid gap-3">
-          <div className="grid gap-2">
-            <Label htmlFor="server-name">{t("servers.form.name")}</Label>
-            <Input
-              disabled={busy}
-              id="server-name"
-              maxLength={100}
-              onChange={(event) => setField("name", event.target.value)}
-              required
-              value={values.name}
-            />
-          </div>
-
-          <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-2 grid gap-2">
-              <Label htmlFor="server-host">{t("servers.form.host")}</Label>
+          <div className="space-y-3">
+            <div className="space-y-2">
+              <Label htmlFor="server-name">{t("servers.form.name")}</Label>
               <Input
-                autoCapitalize="none"
-                disabled={busy}
-                id="server-host"
-                onChange={(event) => setConnectionField("host", event.target.value)}
+                autoFocus
+                disabled={pending !== "idle"}
+                id="server-name"
+                maxLength={100}
+                onChange={(event) => setName(event.target.value)}
                 required
-                spellCheck={false}
-                value={values.host}
+                value={name}
               />
             </div>
-            <div className="grid gap-2">
-              <Label htmlFor="server-port">{t("servers.form.port")}</Label>
-              <Input
-                disabled={busy}
-                id="server-port"
-                max={65535}
-                min={1}
-                onChange={(event) => setConnectionField("port", event.target.value)}
-                required
-                type="number"
-                value={values.port}
-              />
-            </div>
-          </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div className="grid gap-2">
+            <div className="grid gap-3 sm:grid-cols-[1fr_7rem]">
+              <div className="space-y-2">
+                <Label htmlFor="server-host">{t("servers.form.host")}</Label>
+                <Input
+                  autoComplete="off"
+                  disabled={pending !== "idle"}
+                  id="server-host"
+                  onChange={(event) => setHost(event.target.value)}
+                  required
+                  spellCheck={false}
+                  value={host}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="server-port">{t("servers.form.port")}</Label>
+                <Input
+                  disabled={pending !== "idle"}
+                  id="server-port"
+                  inputMode="numeric"
+                  max={65_535}
+                  min={1}
+                  onChange={(event) => setPortText(event.target.value)}
+                  required
+                  type="number"
+                  value={portText}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
               <Label htmlFor="server-username">{t("servers.form.username")}</Label>
               <Input
-                autoCapitalize="none"
-                disabled={busy}
+                autoComplete="username"
+                disabled={pending !== "idle"}
                 id="server-username"
-                maxLength={32}
-                onChange={(event) => setField("username", event.target.value)}
+                onChange={(event) => setUsername(event.target.value)}
                 required
                 spellCheck={false}
-                value={values.username}
+                value={username}
               />
             </div>
-            <div className="grid gap-2">
+
+            <div className="space-y-2">
               <Label htmlFor="server-key">{t("servers.form.keyFile")}</Label>
-              <Select
-                disabled={busy || !keysAvailable}
-                items={(keys ?? []).map((key) => ({ label: key.name, value: key.name }))}
-                onValueChange={(value) => setField("keyFile", value ?? "")}
-                value={values.keyFile === "" ? null : values.keyFile}
+              <select
+                className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3 disabled:opacity-50"
+                disabled={pending !== "idle" || keyOptions.length === 0}
+                id="server-key"
+                onChange={(event) => setKeyFile(event.target.value)}
+                required
+                value={keyFile}
               >
-                <SelectTrigger className="w-full" id="server-key">
-                  <SelectValue placeholder={t("servers.form.keyPlaceholder")} />
-                </SelectTrigger>
-                <SelectContent>
-                  {(keys ?? []).map((key) => (
-                    <SelectItem key={key.name} value={key.name}>
-                      {key.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                {keyOptions.length === 0 && (
+                  <option value="">{t("servers.form.keyFilePlaceholder")}</option>
+                )}
+                {keyOptions.map((key) => (
+                  <option key={key} value={key}>
+                    {key}
+                  </option>
+                ))}
+              </select>
+              {keyOptions.length === 0 && (
+                <p className="text-muted-foreground text-xs">{t("servers.form.noKeys")}</p>
+              )}
             </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="server-tags">{t("servers.form.tags")}</Label>
+              <Input
+                disabled={pending !== "idle"}
+                id="server-tags"
+                onChange={(event) => setTagsText(event.target.value)}
+                placeholder={t("servers.form.tagsHint")}
+                value={tagsText}
+              />
+            </div>
+
+            {server !== null && identityChanged && (
+              <Alert>
+                <AlertDescription>{t("servers.form.identityHint")}</AlertDescription>
+              </Alert>
+            )}
+
+            {server !== null && !identityChanged && (
+              <p className="text-muted-foreground text-xs">{t("servers.form.rotateHint")}</p>
+            )}
+
+            {errorKey !== null && (
+              <Alert variant="destructive">
+                <AlertDescription>{t(errorKey)}</AlertDescription>
+              </Alert>
+            )}
           </div>
 
-          <div className="grid gap-2">
-            <Label htmlFor="server-tags">{t("servers.form.tags")}</Label>
-            <Input
-              disabled={busy}
-              id="server-tags"
-              onChange={(event) => setField("tags", event.target.value)}
-              value={values.tags}
-            />
-            <p className="text-muted-foreground text-xs">{t("servers.form.tagsHint")}</p>
-          </div>
-
-          {keys === null && !keysError ? (
-            <p className="text-muted-foreground flex items-center gap-1.5 text-xs">
-              <KeyRound aria-hidden="true" className="size-3.5" />
-              {t("servers.form.loadingKeys")}
-            </p>
-          ) : null}
-
-          {keysError ? (
-            <Alert variant="destructive">
-              <AlertTitle>{t("servers.form.error.keys")}</AlertTitle>
-            </Alert>
-          ) : null}
-
-          {keys !== null && keys.length === 0 ? (
-            <Alert variant="destructive">
-              <AlertTitle>{t("servers.form.noKeys")}</AlertTitle>
-            </Alert>
-          ) : null}
-
-          <p className="text-muted-foreground flex items-center gap-1.5 text-xs">
-            <ShieldCheck aria-hidden="true" className="size-3.5" />
-            {fingerprint === null
-              ? t("servers.form.fingerprintRequired")
-              : t("servers.form.fingerprintConfirmed")}
-          </p>
-
-          {errorKey !== null ? (
-            <p className="text-destructive text-sm" role="alert">
-              {t(errorKey)}
-            </p>
-          ) : null}
-        </div>
-
-        <DialogFooter>
-          <Button disabled={busy} onClick={onCancel} type="button" variant="outline">
-            {t("common.cancel")}
-          </Button>
-          <Button
-            disabled={busy || !keysAvailable}
-            onClick={() => void handleProbe()}
-            type="button"
-            variant="secondary"
-          >
-            {probePending ? t("servers.form.probing") : t("servers.form.probe")}
-          </Button>
-          <Button
-            disabled={!canSave}
-            onClick={() => {
-              if (fingerprint !== null) {
-                void handleSave(fingerprint);
-              }
-            }}
-            type="button"
-          >
-            {savePending ? t("servers.form.saving") : t("servers.form.save")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
+          <DialogFooter className="gap-2">
+            <Button
+              disabled={pending !== "idle"}
+              onClick={() => onOpenChange(false)}
+              type="button"
+              variant="outline"
+            >
+              {t("servers.form.cancel")}
+            </Button>
+            {server !== null && !identityChanged && (
+              <Button
+                disabled={pending !== "idle" || keyOptions.length === 0}
+                onClick={saveDirect}
+                type="button"
+                variant="secondary"
+              >
+                {pending === "save" ? t("servers.form.saving") : t("servers.form.save")}
+              </Button>
+            )}
+            <Button
+              disabled={pending !== "idle" || keyOptions.length === 0}
+              onClick={probe}
+              type="button"
+            >
+              {pending === "probe" ? t("servers.form.probing") : t("servers.form.probe")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <FingerprintDialog
-        fingerprint={pendingFingerprint ?? ""}
-        onConfirm={handleConfirmFingerprint}
+        errorKey={errorKey}
+        fingerprint={fingerprint}
+        mismatch={mismatch}
+        onConfirm={confirmAndSave}
         onOpenChange={(nextOpen) => {
-          setFingerprintOpen(nextOpen);
           if (!nextOpen) {
-            setPendingFingerprint(null);
+            closeFingerprint();
           }
         }}
-        open={fingerprintOpen && pendingFingerprint !== null}
-        pending={savePending}
+        onReprobe={probe}
+        onVerifiedChange={setVerified}
+        open={fingerprintOpen}
+        pending={pending === "save"}
+        previousFingerprint={previousFingerprint}
+        verified={verified}
       />
     </>
   );
+}
+
+function uniqueKeyNames(keys: KeyFileDto[], current: string | undefined): string[] {
+  const names = keys.map((key) => key.name);
+
+  if (current !== undefined && current.length > 0 && !names.includes(current)) {
+    names.push(current);
+  }
+
+  return names;
+}
+
+async function readErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const body = (await response.json()) as ApiErrorBody;
+    return typeof body.error?.code === "string" ? body.error.code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fallbackErrorKey(response: Response, fallback: string): Promise<string> {
+  const code = await readErrorCode(response);
+
+  return code === undefined ? fallback : `errors.${code}`;
 }

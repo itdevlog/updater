@@ -1,162 +1,107 @@
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-
-import { afterEach, describe, expect, it } from "vitest";
-
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { UpdaterError } from "@/lib/errors";
 import { listKeyFiles, resolveKeyPath } from "@/lib/ssh/keys";
 
-const tempDirs: string[] = [];
+let keysDir: string;
+let outsideDir: string;
 
-function makeKeysDir(): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "updater-keys-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-function writeKey(dir: string, name: string, mode = 0o600, content = "key"): string {
-  const file = path.join(dir, name);
-  writeFileSync(file, content, { mode });
-  chmodSync(file, mode);
-  return file;
-}
-
-function captureError(fn: () => unknown): UpdaterError {
-  try {
-    fn();
-  } catch (error) {
-    expect(error).toBeInstanceOf(UpdaterError);
-    return error as UpdaterError;
-  }
-  throw new Error("expected the call to throw");
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop() as string, { recursive: true, force: true });
-  }
+beforeEach(() => {
+  keysDir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-keys-"));
+  outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-outside-"));
 });
 
+afterEach(() => {
+  fs.rmSync(keysDir, { recursive: true, force: true });
+  fs.rmSync(outsideDir, { recursive: true, force: true });
+});
+
+function writeKey(name: string, mode = 0o600): string {
+  const filename = path.join(keysDir, name);
+  fs.writeFileSync(filename, "-----BEGIN OPENSSH PRIVATE KEY-----\n", { mode });
+  fs.chmodSync(filename, mode);
+  return filename;
+}
+
+function expectCode(action: () => unknown, code: string): void {
+  try {
+    action();
+  } catch (error) {
+    expect(error).toBeInstanceOf(UpdaterError);
+    expect((error as UpdaterError).code).toBe(code);
+    return;
+  }
+
+  throw new Error(`Expected action to fail with ${code}`);
+}
+
 describe("resolveKeyPath", () => {
-  it("resolves an owner-read key inside the keys directory", () => {
-    const dir = makeKeysDir();
-    const file = writeKey(dir, "id_ed25519", 0o600);
+  it("resolves a safe key file inside KEYS_DIR to its real path", () => {
+    const filename = writeKey("id_ed25519");
 
-    expect(resolveKeyPath(dir, "id_ed25519")).toBe(realpathSync(file));
+    expect(resolveKeyPath(keysDir, "id_ed25519")).toBe(fs.realpathSync(filename));
   });
 
-  it("accepts 0400 keys", () => {
-    const dir = makeKeysDir();
-    const file = writeKey(dir, "readonly", 0o400);
+  it("accepts owner-only read permissions", () => {
+    const filename = writeKey("readonly", 0o400);
 
-    expect(resolveKeyPath(dir, "readonly")).toBe(realpathSync(file));
+    expect(resolveKeyPath(keysDir, "readonly")).toBe(fs.realpathSync(filename));
   });
 
-  it("rejects keys readable or writable by group or others", () => {
-    const dir = makeKeysDir();
+  it("rejects missing files and path traversal with KEY_NOT_FOUND", () => {
+    expectCode(() => resolveKeyPath(keysDir, "missing"), "KEY_NOT_FOUND");
+    expectCode(() => resolveKeyPath(keysDir, "../outside"), "KEY_NOT_FOUND");
+    expectCode(() => resolveKeyPath(keysDir, path.join(outsideDir, "key")), "KEY_NOT_FOUND");
+    expectCode(() => resolveKeyPath(keysDir, ""), "KEY_NOT_FOUND");
+    expectCode(() => resolveKeyPath(keysDir, "key\0evil"), "KEY_NOT_FOUND");
+  });
 
-    for (const mode of [0o644, 0o640, 0o604, 0o660, 0o602]) {
-      writeKey(dir, `key-${mode.toString(8)}`, mode);
+  it("rejects symlinks that escape KEYS_DIR and non-regular files", () => {
+    const outside = path.join(outsideDir, "outside-key");
+    fs.writeFileSync(outside, "outside", { mode: 0o600 });
+    fs.chmodSync(outside, 0o600);
+    fs.symlinkSync(outside, path.join(keysDir, "escape"));
+    fs.mkdirSync(path.join(keysDir, "nested"));
+
+    expectCode(() => resolveKeyPath(keysDir, "escape"), "KEY_NOT_FOUND");
+    expectCode(() => resolveKeyPath(keysDir, "nested"), "KEY_NOT_FOUND");
+  });
+
+  it("rejects group/other permissions and unreadable owner mode with KEY_PERMISSIONS", () => {
+    writeKey("group-readable", 0o640);
+    writeKey("world-readable", 0o604);
+    writeKey("group-writable", 0o660);
+    writeKey("no-owner-read", 0o200);
+
+    for (const name of ["group-readable", "world-readable", "group-writable", "no-owner-read"]) {
+      expectCode(() => resolveKeyPath(keysDir, name), "KEY_PERMISSIONS");
     }
-
-    for (const mode of [0o644, 0o640, 0o604, 0o660, 0o602]) {
-      const error = captureError(() => resolveKeyPath(dir, `key-${mode.toString(8)}`));
-      expect(error.code).toBe("KEY_PERMISSIONS");
-      expect(error.message).toMatch(/KEY_PERMISSIONS/);
-    }
-  });
-
-  it("rejects a key that is not readable by its owner", () => {
-    const dir = makeKeysDir();
-    writeKey(dir, "write-only", 0o200);
-
-    const error = captureError(() => resolveKeyPath(dir, "write-only"));
-
-    expect(error.code).toBe("KEY_PERMISSIONS");
-  });
-
-  it("rejects path traversal and absolute paths", () => {
-    const dir = makeKeysDir();
-    writeKey(dir, "id_ed25519");
-
-    for (const keyFile of ["../outside", "../../etc/passwd", "/etc/passwd", "sub/key"]) {
-      const error = captureError(() => resolveKeyPath(dir, keyFile));
-      expect(error.code).toBe("KEY_NOT_FOUND");
-      expect(error.message).toMatch(/KEY_NOT_FOUND/);
-    }
-  });
-
-  it("rejects missing keys, directories and empty names", () => {
-    const dir = makeKeysDir();
-    mkdirSync(path.join(dir, "folder"));
-
-    for (const keyFile of ["missing", "folder", "", ".", ".."]) {
-      const error = captureError(() => resolveKeyPath(dir, keyFile));
-      expect(error.code).toBe("KEY_NOT_FOUND");
-    }
-  });
-
-  it("rejects a symlink that escapes the keys directory", () => {
-    const dir = makeKeysDir();
-    const outsideDir = makeKeysDir();
-    const outside = writeKey(outsideDir, "outside", 0o600);
-    symlinkSync(outside, path.join(dir, "escape"));
-
-    const error = captureError(() => resolveKeyPath(dir, "escape"));
-
-    expect(error.code).toBe("KEY_NOT_FOUND");
-  });
-
-  it("follows a symlink that stays inside the keys directory", () => {
-    const dir = makeKeysDir();
-    const target = writeKey(dir, "target", 0o600);
-    symlinkSync(target, path.join(dir, "alias"));
-
-    expect(resolveKeyPath(dir, "alias")).toBe(realpathSync(target));
-  });
-
-  it("rejects a missing keys directory", () => {
-    const dir = path.join(makeKeysDir(), "does-not-exist");
-
-    const error = captureError(() => resolveKeyPath(dir, "id_ed25519"));
-
-    expect(error.code).toBe("KEY_NOT_FOUND");
   });
 });
 
 describe("listKeyFiles", () => {
-  it("lists regular files with size and modification time", () => {
-    const dir = makeKeysDir();
-    writeKey(dir, "b_key", 0o600, "bbbb");
-    const aKey = writeKey(dir, "a_key", 0o600, "aa");
-    mkdirSync(path.join(dir, "nested"));
-    writeFileSync(path.join(dir, "nested", "hidden"), "nested");
+  it("lists only regular files inside KEYS_DIR in deterministic order", () => {
+    writeKey("b_key", 0o600);
+    writeKey("a_key", 0o400);
+    writeKey("unsafe", 0o644);
+    fs.mkdirSync(path.join(keysDir, "directory"));
 
-    const files = listKeyFiles(dir);
+    const outside = path.join(outsideDir, "outside-key");
+    fs.writeFileSync(outside, "outside", { mode: 0o600 });
+    fs.symlinkSync(outside, path.join(keysDir, "escape"));
+    fs.symlinkSync(path.join(keysDir, "a_key"), path.join(keysDir, "alias"));
 
-    expect(files.map((file) => file.name)).toEqual(["a_key", "b_key"]);
-    expect(files[0]).toEqual({
-      name: "a_key",
-      size: 2,
-      modifiedAt: expect.any(Number),
-    });
-    expect(files[0].modifiedAt).toBeGreaterThan(0);
-    expect(files[1].size).toBe(4);
-    expect(files[0].modifiedAt).toBeLessThanOrEqual(Date.now());
-    expect(files.map((file) => file.name)).not.toContain("nested");
-    expect(realpathSync(aKey)).toBe(path.join(realpathSync(dir), "a_key"));
+    expect(listKeyFiles(keysDir).map((key) => key.name)).toEqual([
+      "a_key",
+      "alias",
+      "b_key",
+      "unsafe",
+    ]);
   });
 
-  it("returns an empty list when the keys directory does not exist", () => {
-    expect(listKeyFiles(path.join(makeKeysDir(), "missing"))).toEqual([]);
+  it("throws KEY_NOT_FOUND when KEYS_DIR does not exist", () => {
+    expectCode(() => listKeyFiles(path.join(keysDir, "missing")), "KEY_NOT_FOUND");
   });
 });

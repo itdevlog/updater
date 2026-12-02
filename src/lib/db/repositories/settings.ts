@@ -1,65 +1,63 @@
+import type { Database } from "@/lib/db/client";
+import { settings } from "@/lib/db/schema";
 import { DEFAULT_SETTINGS, settingsSchema, type Settings } from "@/lib/domain/settings";
 import { UpdaterError } from "@/lib/errors";
 
-import type { Database } from "../client";
-import { settings } from "../schema";
+export { DEFAULT_SETTINGS, settingsSchema };
+export type { Settings };
 
-/**
- * Reads all stored settings, merges them over the defaults and validates the
- * result. Missing keys (for example after an upgrade adds a new setting) fall
- * back to `DEFAULT_SETTINGS`.
- */
+function parseSettings(input: unknown): Settings {
+  const result = settingsSchema.safeParse(input);
+
+  if (!result.success) {
+    throw new UpdaterError("VALIDATION_ERROR", `Invalid settings: ${result.error.message}`, {
+      cause: result.error,
+    });
+  }
+
+  return result.data;
+}
+
 export function getSettings(db: Database): Settings {
-  const rows = db.select().from(settings).all();
-  const stored: Record<string, unknown> = {};
+  const overrides: Record<string, unknown> = {};
 
-  for (const row of rows) {
+  for (const row of db.select().from(settings).all()) {
     try {
-      stored[row.key] = JSON.parse(row.value);
+      overrides[row.key] = JSON.parse(row.value);
     } catch (cause) {
-      throw new UpdaterError("INTERNAL", `Setting "${row.key}" contains invalid JSON`, {
+      throw new UpdaterError("VALIDATION_ERROR", `Invalid JSON for setting "${row.key}"`, {
         cause,
       });
     }
   }
 
-  const parsed = settingsSchema.safeParse({ ...DEFAULT_SETTINGS, ...stored });
-  if (!parsed.success) {
-    throw new UpdaterError("VALIDATION_ERROR", "Stored settings are invalid", {
-      details: parsed.error.issues,
-    });
-  }
-
-  return parsed.data;
+  return parseSettings({
+    ...DEFAULT_SETTINGS,
+    scanRoots: [...DEFAULT_SETTINGS.scanRoots],
+    ...overrides,
+  });
 }
 
-/**
- * Merges `patch` into the current settings, validates the merged result and
- * persists only the patched keys as JSON. The full merged settings are
- * returned.
- */
 export function updateSettings(db: Database, patch: Partial<Settings>): Settings {
-  const current = getSettings(db);
-  const parsed = settingsSchema.safeParse({ ...current, ...patch });
-  if (!parsed.success) {
-    throw new UpdaterError("VALIDATION_ERROR", "Invalid settings", {
-      details: parsed.error.issues,
-    });
-  }
-
-  const next = parsed.data;
-  const keys = (Object.keys(patch) as Array<keyof Settings>).filter(
-    (key) => key in DEFAULT_SETTINGS,
+  const entries = Object.entries(patch).filter(
+    ([key, value]) => value !== undefined && Object.hasOwn(settingsSchema.shape, key),
   );
+  const next = parseSettings({
+    ...getSettings(db),
+    ...Object.fromEntries(entries),
+  });
 
-  if (keys.length > 0) {
+  if (entries.length > 0) {
     const now = Date.now();
     db.transaction((tx) => {
-      for (const key of keys) {
-        const value = JSON.stringify(next[key]) ?? "null";
+      for (const [key, value] of entries) {
+        const serialized = JSON.stringify(value);
         tx.insert(settings)
-          .values({ key, value, updatedAt: now })
-          .onConflictDoUpdate({ target: settings.key, set: { value, updatedAt: now } })
+          .values({ key, value: serialized, updatedAt: now })
+          .onConflictDoUpdate({
+            target: settings.key,
+            set: { value: serialized, updatedAt: now },
+          })
           .run();
       }
     });

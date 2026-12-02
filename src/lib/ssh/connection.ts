@@ -1,275 +1,391 @@
-import { readFile } from "node:fs/promises";
-
+import fs from "node:fs";
 import { Client, utils } from "ssh2";
-
 import { UpdaterError } from "@/lib/errors";
-
-import { createRemoteExecutor, type SshRemoteExecutor } from "./client";
+import { SshExecutor } from "./client";
 import { fingerprintFromKey } from "./fingerprint";
 import { resolveKeyPath } from "./keys";
-import {
-  DEFAULT_CONNECT_TIMEOUT_MS,
-  type ExecResult,
-  type ServerConnectionDeps,
-  type ServerConnectionInput,
-} from "./types";
+import type { RemoteExecutor, ServerConnectionInput } from "./types";
 
-interface OpenConnectionInput {
-  host: string;
-  port: number;
-  username: string;
-  privateKey: Buffer;
-  /** `null` accepts any host key (TOFU probe). */
-  expectedFingerprint: string | null;
-  connectTimeoutMs: number;
-  signal?: AbortSignal;
+const DEFAULT_CONNECT_TIMEOUT_MS = 20_000;
+const MAX_CONNECT_TIMEOUT_MS = 120_000;
+const IDENTIFY_TIMEOUT_MS = 10_000;
+const KEEPALIVE_INTERVAL_MS = 15_000;
+const KEEPALIVE_COUNT_MAX = 3;
+
+export interface ConnectServerDeps {
+  keysDir: string;
+  connectTimeoutMs?: number;
 }
 
-interface OpenConnectionResult {
-  client: Client;
-  fingerprint: string;
+export interface ProbeServerDeps {
+  connectTimeoutMs?: number;
 }
-
-const ROOT_PROBE_MARKER = "__UPDATER_UID__";
-const ROOT_PROBE_COMMAND = `printf '${ROOT_PROBE_MARKER}%s\\n' "$(id -u)"`;
 
 /**
- * Reads the UID from the sentinel emitted by `ROOT_PROBE_COMMAND`. Login shells
- * may print arbitrary banner text before the command output, so the last
- * sentinel occurrence and the remainder of that line are used.
+ * Opens an authenticated SSH connection only after the server host key matches
+ * the confirmed fingerprint. Mismatches are rejected during the handshake,
+ * before authentication or any remote command.
  */
-function parseRootProbe(stdout: string): string | null {
-  const markerIndex = stdout.lastIndexOf(ROOT_PROBE_MARKER);
-  if (markerIndex === -1) {
-    return null;
+export async function connectServer(
+  server: ServerConnectionInput & { hostKeyFingerprint: string },
+  deps: ConnectServerDeps,
+  signal?: AbortSignal,
+): Promise<{ executor: RemoteExecutor; fingerprint: string }> {
+  if (signal?.aborted === true) {
+    throw abortedError();
   }
-  const rest = stdout.slice(markerIndex + ROOT_PROBE_MARKER.length);
-  const lineEnd = rest.search(/[\r\n]/);
-  return (lineEnd === -1 ? rest : rest.slice(0, lineEnd)).trim();
-}
 
-function sshConnectFailed(message: string, cause?: unknown): UpdaterError {
-  return new UpdaterError("SSH_CONNECT_FAILED", `SSH_CONNECT_FAILED: ${message}`, { cause });
-}
+  const privateKey = readPrivateKey(deps.keysDir, server.keyFile);
+  const timeoutMs = bounded(deps.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
+  const client = new Client();
+  const executor = new SshExecutor(client);
 
-function sshAuthFailed(message: string, cause?: unknown): UpdaterError {
-  return new UpdaterError("SSH_AUTH_FAILED", `SSH_AUTH_FAILED: ${message}`, { cause });
-}
+  return new Promise((resolve, reject) => {
+    let ready = false;
+    let settled = false;
+    let mismatch = false;
+    let fingerprint: string | undefined;
 
-function hostKeyMismatch(expected: string | null, actual: string | undefined): UpdaterError {
-  return new UpdaterError(
-    "HOST_KEY_MISMATCH",
-    `HOST_KEY_MISMATCH: expected ${expected ?? "(unknown)"}, got ${actual ?? "(unknown)"}`,
-  );
-}
+    const cleanup = (): void => {
+      signal?.removeEventListener("abort", onAbort);
+    };
 
-function keyDecryptFailed(message: string, cause?: unknown): UpdaterError {
-  return new UpdaterError("KEY_DECRYPT_FAILED", `KEY_DECRYPT_FAILED: ${message}`, {
-    cause,
+    const settleReject = (error: UpdaterError): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      try {
+        client.destroy();
+      } catch {
+        // The socket may already be closed.
+      }
+      reject(error);
+    };
+
+    const settleResolve = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve({ executor, fingerprint: fingerprint ?? server.hostKeyFingerprint });
+    };
+
+    const onError = (error: Error & { level?: string }): void => {
+      if (!ready) {
+        settleReject(connectionFailure(error, mismatch, timeoutMs));
+        return;
+      }
+
+      executor.markConnectionLost(error);
+    };
+
+    const onEnd = (): void => {
+      executor.markConnectionLost();
+
+      if (!ready) {
+        settleReject(
+          new UpdaterError("SSH_CONNECT_FAILED", "SSH connection ended before authentication"),
+        );
+      }
+    };
+
+    const onClose = (): void => {
+      cleanup();
+      executor.markConnectionLost();
+
+      if (!ready) {
+        settleReject(
+          new UpdaterError("SSH_CONNECT_FAILED", "SSH connection closed before authentication"),
+        );
+      }
+    };
+
+    const onTimeout = (): void => {
+      const error = new UpdaterError(
+        "SSH_CONNECT_FAILED",
+        `SSH connection timed out after ${timeoutMs} ms`,
+      );
+
+      if (!ready) {
+        settleReject(error);
+        return;
+      }
+
+      executor.markConnectionLost(error);
+    };
+
+    const onAbort = (): void => {
+      if (!ready) {
+        settleReject(abortedError());
+        return;
+      }
+
+      executor.close();
+    };
+
+    if (signal !== undefined) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    client.on("error", onError);
+    client.on("end", onEnd);
+    client.on("close", onClose);
+    client.on("timeout", onTimeout);
+
+    client.once("ready", () => {
+      ready = true;
+
+      void (async () => {
+        try {
+          const identity = await executor.exec("id -u", {
+            timeoutMs: Math.min(timeoutMs, IDENTIFY_TIMEOUT_MS),
+          });
+
+          executor.setRoot(identity.stdout.trim() === "0");
+
+          if (signal?.aborted === true) {
+            executor.close();
+            settleReject(abortedError());
+            return;
+          }
+          if (fingerprint === undefined) {
+            settleReject(
+              new UpdaterError("SSH_CONNECT_FAILED", "SSH server did not present a host key"),
+            );
+            return;
+          }
+
+          settleResolve();
+        } catch (error) {
+          settleReject(identificationFailure(error));
+        }
+      })();
+    });
+
+    client.connect({
+      host: server.host,
+      port: server.port,
+      username: server.username,
+      privateKey,
+      readyTimeout: timeoutMs,
+      keepaliveInterval: KEEPALIVE_INTERVAL_MS,
+      keepaliveCountMax: KEEPALIVE_COUNT_MAX,
+      hostVerifier: (key: Buffer) => {
+        fingerprint = fingerprintFromKey(key);
+
+        if (fingerprint !== server.hostKeyFingerprint) {
+          mismatch = true;
+          return false;
+        }
+
+        return true;
+      },
+    });
   });
 }
 
-function keyNotFound(message: string, cause?: unknown): UpdaterError {
-  return new UpdaterError("KEY_NOT_FOUND", `KEY_NOT_FOUND: ${message}`, { cause });
-}
-
-async function loadPrivateKey(keysDir: string, keyFile: string): Promise<Buffer> {
-  const keyPath = resolveKeyPath(keysDir, keyFile);
-
-  let contents: Buffer;
-  try {
-    contents = await readFile(keyPath);
-  } catch (error) {
-    throw keyNotFound(`key file "${keyFile}" could not be read`, error);
+/**
+ * Performs a host-key-only probe: the verifier captures the fingerprint and
+ * rejects the handshake, so no private key is read, no authentication method is
+ * attempted, no command runs and nothing is persisted.
+ */
+export async function probeServer(
+  input: { host: string; port: number; username: string },
+  deps: ProbeServerDeps = {},
+  signal?: AbortSignal,
+): Promise<{ fingerprint: string }> {
+  if (signal?.aborted === true) {
+    throw abortedError();
   }
 
-  try {
-    const parsed = utils.parseKey(contents);
-    if (parsed instanceof Error) {
-      throw keyDecryptFailed(
-        `key file "${keyFile}" cannot be used (passphrase-protected or invalid)`,
-        parsed,
+  const timeoutMs = bounded(deps.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
+  const client = new Client();
+
+  return new Promise((resolve, reject) => {
+    let fingerprint: string | undefined;
+    let settled = false;
+
+    const cleanup = (): void => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const settleResolve = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      try {
+        client.destroy();
+      } catch {
+        // The socket may already be closed.
+      }
+      resolve({ fingerprint: fingerprint as string });
+    };
+
+    const settleReject = (error: UpdaterError): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      try {
+        client.destroy();
+      } catch {
+        // The socket may already be closed.
+      }
+      reject(error);
+    };
+
+    const finish = (fallback: UpdaterError): void => {
+      if (fingerprint !== undefined) {
+        settleResolve();
+        return;
+      }
+
+      settleReject(fallback);
+    };
+
+    const onError = (error: Error & { level?: string }): void => {
+      finish(probeFailure(error, timeoutMs));
+    };
+
+    const onEnd = (): void => {
+      finish(new UpdaterError("SSH_CONNECT_FAILED", "SSH connection ended during host key probe"));
+    };
+
+    const onClose = (): void => {
+      finish(new UpdaterError("SSH_CONNECT_FAILED", "SSH connection closed during host key probe"));
+    };
+
+    const onTimeout = (): void => {
+      finish(
+        new UpdaterError(
+          "SSH_CONNECT_FAILED",
+          `SSH host key probe timed out after ${timeoutMs} ms`,
+        ),
       );
+    };
+
+    const onAbort = (): void => {
+      settleReject(abortedError());
+    };
+
+    if (signal !== undefined) {
+      signal.addEventListener("abort", onAbort, { once: true });
     }
+
+    client.on("error", onError);
+    client.on("end", onEnd);
+    client.on("close", onClose);
+    client.on("timeout", onTimeout);
+
+    client.connect({
+      host: input.host,
+      port: input.port,
+      username: input.username,
+      readyTimeout: timeoutMs,
+      keepaliveInterval: KEEPALIVE_INTERVAL_MS,
+      keepaliveCountMax: KEEPALIVE_COUNT_MAX,
+      hostVerifier: (key: Buffer) => {
+        fingerprint = fingerprintFromKey(key);
+        return false;
+      },
+    });
+  });
+}
+
+function readPrivateKey(keysDir: string, keyFile: string): Buffer {
+  const keyPath = resolveKeyPath(keysDir, keyFile);
+  let contents: Buffer;
+
+  try {
+    contents = fs.readFileSync(keyPath);
   } catch (error) {
-    if (error instanceof UpdaterError) {
-      throw error;
-    }
-    throw keyDecryptFailed(
-      `key file "${keyFile}" cannot be parsed: ${error instanceof Error ? error.message : String(error)}`,
-      error,
+    throw new UpdaterError("KEY_NOT_FOUND", `SSH key "${keyFile}" could not be read`, {
+      cause: error,
+    });
+  }
+
+  const parsed = utils.parseKey(contents);
+
+  if (parsed instanceof Error || !parsed.isPrivateKey()) {
+    throw new UpdaterError(
+      "KEY_DECRYPT_FAILED",
+      `SSH key "${keyFile}" could not be decrypted; passphrase-protected keys are not supported`,
+      parsed instanceof Error ? { cause: parsed } : undefined,
     );
   }
 
   return contents;
 }
 
-function openConnection(input: OpenConnectionInput): Promise<OpenConnectionResult> {
-  return new Promise<OpenConnectionResult>((resolve, reject) => {
-    if (input.signal?.aborted) {
-      reject(sshConnectFailed("connection aborted"));
-      return;
-    }
+function connectionFailure(
+  error: Error & { level?: string },
+  mismatch: boolean,
+  timeoutMs: number,
+): UpdaterError {
+  if (mismatch) {
+    return new UpdaterError(
+      "HOST_KEY_MISMATCH",
+      "SSH host key does not match the confirmed fingerprint",
+      { cause: error },
+    );
+  }
 
-    const client = new Client();
-    let fingerprint: string | undefined;
-    let hostKeyMismatchSeen = false;
-    let settled = false;
+  if (error.level === "client-authentication") {
+    return new UpdaterError("SSH_AUTH_FAILED", `SSH authentication failed: ${error.message}`, {
+      cause: error,
+    });
+  }
 
-    const cleanup = () => {
-      input.signal?.removeEventListener("abort", onAbort);
-      client.removeListener("ready", onReady);
-      client.removeListener("close", onClose);
-      // The error listener intentionally stays attached for the lifetime of the
-      // client. `settled` makes it a no-op after handshake, and keeping it
-      // prevents an idle connection error from becoming an unhandled EventEmitter
-      // error (which would terminate the process).
-    };
+  if (error.level === "client-timeout") {
+    return new UpdaterError(
+      "SSH_CONNECT_FAILED",
+      `SSH connection timed out after ${timeoutMs} ms`,
+      { cause: error },
+    );
+  }
 
-    const finish = (action: () => void) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      action();
-    };
-
-    const fail = (error: UpdaterError) => {
-      finish(() => {
-        client.end();
-        reject(error);
-      });
-    };
-
-    const failureFor = (fallback: UpdaterError) =>
-      hostKeyMismatchSeen ? hostKeyMismatch(input.expectedFingerprint, fingerprint) : fallback;
-
-    function onAbort() {
-      fail(sshConnectFailed("connection aborted"));
-    }
-
-    function onReady() {
-      if (fingerprint === undefined) {
-        fail(sshConnectFailed("server did not present a host key"));
-        return;
-      }
-      finish(() => resolve({ client, fingerprint: fingerprint as string }));
-    }
-
-    function onClose() {
-      fail(failureFor(sshConnectFailed("connection closed before authentication")));
-    }
-
-    function onError(error: Error) {
-      if (hostKeyMismatchSeen) {
-        fail(hostKeyMismatch(input.expectedFingerprint, fingerprint));
-        return;
-      }
-
-      const level = (error as { level?: string }).level;
-      if (level === "client-authentication" || /authentication/i.test(error.message)) {
-        fail(sshAuthFailed(error.message, error));
-        return;
-      }
-
-      fail(sshConnectFailed(error.message, error));
-    }
-
-    client.on("ready", onReady);
-    client.on("error", onError);
-    client.on("close", onClose);
-    input.signal?.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      client.connect({
-        host: input.host,
-        port: input.port,
-        username: input.username,
-        privateKey: input.privateKey,
-        readyTimeout: input.connectTimeoutMs,
-        hostVerifier: (key: Buffer) => {
-          fingerprint = fingerprintFromKey(key);
-          if (input.expectedFingerprint === null) {
-            return true;
-          }
-          if (fingerprint === input.expectedFingerprint) {
-            return true;
-          }
-          hostKeyMismatchSeen = true;
-          return false;
-        },
-      });
-    } catch (error) {
-      fail(
-        sshConnectFailed(
-          `cannot start SSH connection: ${error instanceof Error ? error.message : String(error)}`,
-          error,
-        ),
-      );
-    }
+  return new UpdaterError("SSH_CONNECT_FAILED", `SSH connection failed: ${error.message}`, {
+    cause: error,
   });
 }
 
-/**
- * Connects to a server whose host key the administrator has already confirmed.
- * The connection is rejected before authentication (and therefore before any
- * command runs) when the presented fingerprint differs.
- */
-export async function connectServer(
-  server: ServerConnectionInput & { hostKeyFingerprint: string },
-  deps: ServerConnectionDeps,
-  signal?: AbortSignal,
-): Promise<{ executor: SshRemoteExecutor; fingerprint: string }> {
-  const privateKey = await loadPrivateKey(deps.keysDir, server.keyFile);
-  const connection = await openConnection({
-    host: server.host,
-    port: server.port,
-    username: server.username,
-    privateKey,
-    expectedFingerprint: server.hostKeyFingerprint,
-    connectTimeoutMs: deps.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
-    signal,
+function probeFailure(error: Error & { level?: string }, timeoutMs: number): UpdaterError {
+  if (error.level === "client-timeout") {
+    return new UpdaterError(
+      "SSH_CONNECT_FAILED",
+      `SSH host key probe timed out after ${timeoutMs} ms`,
+      { cause: error },
+    );
+  }
+
+  return new UpdaterError("SSH_CONNECT_FAILED", `SSH host key probe failed: ${error.message}`, {
+    cause: error,
   });
-
-  if (connection.fingerprint !== server.hostKeyFingerprint) {
-    connection.client.end();
-    throw hostKeyMismatch(server.hostKeyFingerprint, connection.fingerprint);
-  }
-
-  const executor = createRemoteExecutor(connection.client, { isRoot: false, signal });
-
-  let rootResult: ExecResult;
-  try {
-    rootResult = await executor.exec(ROOT_PROBE_COMMAND);
-  } catch (error) {
-    executor.close();
-    throw error;
-  }
-
-  executor.isRoot = rootResult.code === 0 && parseRootProbe(rootResult.stdout) === "0";
-
-  return { executor, fingerprint: connection.fingerprint };
 }
 
-/**
- * Opens a TOFU probe: accepts any host key, returns its fingerprint after the
- * handshake, and never writes server state. The connection is always closed.
- */
-export async function probeServer(
-  input: ServerConnectionInput,
-  deps: ServerConnectionDeps,
-): Promise<{ fingerprint: string }> {
-  const privateKey = await loadPrivateKey(deps.keysDir, input.keyFile);
-  const connection = await openConnection({
-    host: input.host,
-    port: input.port,
-    username: input.username,
-    privateKey,
-    expectedFingerprint: null,
-    connectTimeoutMs: deps.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
-  });
+function identificationFailure(error: unknown): UpdaterError {
+  if (error instanceof UpdaterError) {
+    return error;
+  }
 
-  connection.client.end();
-  return { fingerprint: connection.fingerprint };
+  return new UpdaterError("SSH_CONNECT_FAILED", "SSH identity command failed", {
+    cause: error,
+  });
+}
+
+function abortedError(): UpdaterError {
+  return new UpdaterError("SSH_CONNECT_FAILED", "SSH connection aborted");
+}
+
+function bounded(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return fallback;
+  }
+
+  return Math.min(Math.max(Math.floor(value), 1), MAX_CONNECT_TIMEOUT_MS);
 }

@@ -1,251 +1,397 @@
-import { describe, expect, it, vi } from "vitest";
-
-import { createJob } from "@/lib/db/repositories/jobs";
-import { getJobLogText } from "@/lib/db/repositories/logs";
+import { afterEach, describe, expect, it } from "vitest";
+import { createTestDb } from "../../helpers/db";
+import { FakeExecutor } from "../../helpers/fake-executor";
+import { FakeLogSink } from "../../helpers/fake-log";
+import type { Database } from "@/lib/db";
+import { jobs } from "@/lib/db/schema";
+import { enqueueJob, getJob } from "@/lib/db/repositories/jobs";
 import { createServer } from "@/lib/db/repositories/servers";
 import {
   getService,
-  getServiceRow,
   setServiceState,
+  updateServiceConfig,
   upsertDiscoveredService,
 } from "@/lib/db/repositories/services";
-import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
-import type { CheckResult } from "@/lib/domain/types";
+import { hashCommandPlan, type CommandPlan } from "@/lib/domain/command-plan";
+import type { Service } from "@/lib/domain/service";
+import { parseJobResult } from "@/lib/domain/job";
+import type { ApplyJobPayloadInput } from "@/lib/domain/job";
 import { UpdaterError } from "@/lib/errors";
 import { executeJob, type JobDeps } from "@/lib/jobs/execute";
-import { JobLogWriter } from "@/lib/jobs/log-writer";
-import type { LogSink } from "@/lib/ssh/types";
-import type { Service } from "@/lib/domain/service";
 import { strategyFor } from "@/lib/updaters";
-import type { ApplyResult, UpdateStrategy } from "@/lib/updaters/types";
 
-import { createTestDb } from "../../helpers/db";
-import { FakeExecutor } from "../../helpers/fake-executor";
+const NOW = 1_700_000_200_000;
+const FINGERPRINT = "SHA256:" + "d".repeat(43);
 
-const NOW = 9_000;
-
-function createTestServer(db: ReturnType<typeof createTestDb>) {
-  return createServer(db, {
-    name: "vps-1",
-    host: "192.0.2.10",
-    username: "root",
-    keyFile: "id_ed25519",
-    hostKeyFingerprint: "SHA256:abc",
-  });
-}
-
-function createEnabledSystemdService(
-  db: ReturnType<typeof createTestDb>,
-  serverId: string,
-): Service {
-  const service = upsertDiscoveredService(
-    db,
-    serverId,
-    {
-      type: "systemd",
-      name: "api.service",
-      identifier: "api.service",
-      path: null,
-      config: { unit: "api.service", repoPath: null, updateCommand: "/opt/app/update.sh" },
-    },
-    NOW,
-  ).service;
-
-  return setServiceState(db, service.id, "enabled");
-}
-
-function checkResult(overrides: Partial<CheckResult> = {}): CheckResult {
+function gitConfig(overrides: Record<string, unknown> = {}) {
   return {
-    status: "ok",
-    currentVersion: "1.0.0",
-    availableVersion: "1.0.0",
-    updateAvailable: false,
-    details: {},
+    repoPath: "/srv/repo",
+    branch: "main",
+    remote: "origin",
+    buildCommand: "npm run build",
+    restartCommand: "sudo -n systemctl restart 'api.service'",
+    restartKind: "systemd" as const,
+    systemdUnit: "api.service",
+    composeProject: null,
     ...overrides,
   };
 }
 
-function success(): ApplyResult {
-  return { success: true, details: {} };
-}
+describe("executeApply", () => {
+  const databases: Database[] = [];
+  let hostCounter = 0;
 
-interface TestDepsOptions {
-  connect?: JobDeps["connect"];
-  strategyFor?: JobDeps["strategyFor"];
-}
-
-function makeDeps(db: ReturnType<typeof createTestDb>, options: TestDepsOptions = {}): JobDeps {
-  return {
-    db,
-    connect:
-      options.connect ??
-      (async () => ({
-        executor: new FakeExecutor(),
-      })),
-    scanServer: async () => {
-      throw new Error("scanServer should not be called");
-    },
-    strategyFor:
-      options.strategyFor ??
-      (() => {
-        throw new Error("strategyFor should not be called");
-      }),
-    settings: DEFAULT_SETTINGS,
-    now: () => NOW,
-  };
-}
-
-function createLog(db: ReturnType<typeof createTestDb>, jobId: string): LogSink {
-  return new JobLogWriter(db, jobId, null);
-}
-
-function strategyWith(overrides: Partial<UpdateStrategy> = {}): UpdateStrategy {
-  return {
-    type: "systemd",
-    check: async () => checkResult(),
-    apply: async () => success(),
-    preview: () => [],
-    ...overrides,
-  };
-}
-
-describe("executeJob apply", () => {
-  it("applies once with the 1800 s timeout and records lastAppliedAt plus a check", async () => {
-    const db = createTestDb();
-    const server = createTestServer(db);
-    const service = createEnabledSystemdService(db, server.id);
-    const job = createJob(db, { kind: "apply", serverId: server.id, serviceId: service.id });
-    const log = createLog(db, job.id);
-
-    const apply = vi.fn(async () => success());
-    const check = vi.fn(async () =>
-      checkResult({ status: "ok", currentVersion: "2.0.0", availableVersion: "2.0.0" }),
-    );
-    const deps = makeDeps(db, { strategyFor: () => strategyWith({ apply, check }) });
-
-    await executeJob(deps, job, log);
-
-    expect(apply).toHaveBeenCalledTimes(1);
-    const [ctx, appliedService] = apply.mock.calls[0] as unknown as [
-      { timeoutMs: number; signal: AbortSignal },
-      Service,
-    ];
-    expect(appliedService.id).toBe(service.id);
-    expect(ctx.timeoutMs).toBe(1_800_000);
-    expect(ctx.signal.aborted).toBe(false);
-    expect(check).toHaveBeenCalledTimes(1);
-
-    expect(getService(db, service.id)).toMatchObject({
-      lastAppliedAt: NOW,
-      lastCheckedAt: NOW,
-      currentVersion: "2.0.0",
-    });
-
-    const text = getJobLogText(db, job.id);
-    expect(text).toContain("Applying updates");
-    expect(text).toContain("Post-apply check");
+  afterEach(() => {
+    for (const db of databases.splice(0)) {
+      db.$client.close();
+    }
   });
 
-  it("keeps the apply successful when the best-effort check fails", async () => {
-    const db = createTestDb();
-    const server = createTestServer(db);
-    const service = createEnabledSystemdService(db, server.id);
-    const job = createJob(db, { kind: "apply", serverId: server.id, serviceId: service.id });
-    const log = createLog(db, job.id);
+  function db(): Database {
+    const database = createTestDb();
+    databases.push(database);
+    return database;
+  }
 
-    const deps = makeDeps(db, {
-      strategyFor: () =>
-        strategyWith({
-          check: async () => {
-            throw new UpdaterError("COMMAND_FAILED", "status probe exploded");
-          },
-        }),
+  function server(database: Database, fingerprint: string | null = FINGERPRINT) {
+    hostCounter += 1;
+    return createServer(database, {
+      name: `apply-server-${hostCounter}`,
+      host: `203.0.113.${100 + hostCounter}`,
+      username: "root",
+      keyFile: "id_ed25519",
+      hostKeyFingerprint: fingerprint,
     });
+  }
 
-    await expect(executeJob(deps, job, log)).resolves.toBeUndefined();
+  function enabledGitService(database: Database, serverId: string): Service {
+    const row = upsertDiscoveredService(
+      database,
+      serverId,
+      {
+        type: "git",
+        name: "repo",
+        identifier: "/srv/repo",
+        path: "/srv/repo",
+        config: gitConfig(),
+      },
+      NOW,
+    ).service;
 
-    expect(getServiceRow(db, service.id)?.lastAppliedAt).toBe(NOW);
-    expect(getJobLogText(db, job.id)).toContain("Post-apply check failed");
-    expect(getJobLogText(db, job.id)).toContain("status probe exploded");
-  });
+    return setServiceState(database, row.id, "enabled");
+  }
 
-  it("fails the job and does not stamp lastAppliedAt when apply reports failure", async () => {
-    const db = createTestDb();
-    const server = createTestServer(db);
-    const service = createEnabledSystemdService(db, server.id);
-    const job = createJob(db, { kind: "apply", serverId: server.id, serviceId: service.id });
-    const log = createLog(db, job.id);
+  function planFor(service: Service): CommandPlan {
+    return strategyFor(service).buildPlan(service);
+  }
 
-    const check = vi.fn(async () => checkResult());
-    const deps = makeDeps(db, {
-      strategyFor: () =>
-        strategyWith({
-          apply: async () => ({
-            success: false,
-            errorCode: "BUILD_FAILED",
-            errorMessage: "compile error",
-            details: {},
-          }),
-          check,
-        }),
-    });
+  function applyPayload(
+    service: Service,
+    plan: CommandPlan = planFor(service),
+    overrides: Partial<ApplyJobPayloadInput> = {},
+  ): ApplyJobPayloadInput {
+    return {
+      serviceUpdatedAt: service.updatedAt,
+      configSnapshot: service.config,
+      commandPlan: plan,
+      commandPlanHash: hashCommandPlan(plan),
+      ...overrides,
+    };
+  }
 
-    await expect(executeJob(deps, job, log)).rejects.toMatchObject({
-      code: "BUILD_FAILED",
-      message: "compile error",
-    });
-
-    expect(getServiceRow(db, service.id)?.lastAppliedAt).toBeNull();
-    expect(check).not.toHaveBeenCalled();
-  });
-
-  it("requires a service on apply jobs", async () => {
-    const db = createTestDb();
-    const server = createTestServer(db);
-    const job = createJob(db, { kind: "apply", serverId: server.id });
-    const log = createLog(db, job.id);
-
-    await expect(executeJob(makeDeps(db), job, log)).rejects.toMatchObject({
-      code: "VALIDATION_ERROR",
-    });
-  });
-
-  it("rejects an apply job for a service that is no longer enabled", async () => {
-    const db = createTestDb();
-    const server = createTestServer(db);
-    const service = createEnabledSystemdService(db, server.id);
-    setServiceState(db, service.id, "disabled");
-    const job = createJob(db, { kind: "apply", serverId: server.id, serviceId: service.id });
-    const log = createLog(db, job.id);
-    const apply = vi.fn(async () => success());
-
-    const deps = makeDeps(db, { strategyFor: () => strategyWith({ apply }) });
-
-    await expect(executeJob(deps, job, log)).rejects.toMatchObject({
-      code: "VALIDATION_ERROR",
-    });
-    expect(apply).not.toHaveBeenCalled();
-    expect(getServiceRow(db, service.id)?.lastAppliedAt).toBeNull();
-  });
-
-  it("runs the real systemd apply strategy and then checks the unit", async () => {
-    const db = createTestDb();
-    const server = createTestServer(db);
-    const service = createEnabledSystemdService(db, server.id);
-    const job = createJob(db, { kind: "apply", serverId: server.id, serviceId: service.id });
-    const log = createLog(db, job.id);
-    const executor = new FakeExecutor();
-
-    const deps = makeDeps(db, {
-      connect: async () => ({ executor }),
+  function deps(
+    database: Database,
+    executor: FakeExecutor,
+    overrides: Partial<JobDeps> = {},
+  ): JobDeps & { connectCalls: number } {
+    let connectCalls = 0;
+    const result: JobDeps & { connectCalls: number } = {
+      db: database,
+      connect: async () => {
+        connectCalls += 1;
+        return executor;
+      },
+      scanServer: async () => {
+        throw new UpdaterError("NOT_IMPLEMENTED", "scan not used");
+      },
       strategyFor,
+      now: () => NOW,
+      arch: "amd64",
+      timeoutMs: 300_000,
+      signal: new AbortController().signal,
+      ...overrides,
+      get connectCalls() {
+        return connectCalls;
+      },
+    };
+
+    return result;
+  }
+
+  function enqueueApply(database: Database, service: Service, payload = applyPayload(service)) {
+    return enqueueJob(database, {
+      kind: "apply",
+      serverId: service.serverId,
+      serviceId: service.id,
+      payload,
+    }).job;
+  }
+
+  const SUCCESS_COMMANDS = [
+    [/status --porcelain=v1/, { stdout: "## main...origin/main\n" }],
+    [/pull --ff-only/, { code: 0 }],
+    [/bash -lc 'npm run build'/, { code: 0 }],
+    [/systemctl restart/, { code: 0 }],
+    [/systemctl is-active/, { stdout: "active\n" }],
+    [/fetch --prune/, { code: 0 }],
+    [/rev-parse --short HEAD/, { stdout: "abc123\n" }],
+    [/rev-parse --short @\{u\}/, { stdout: "def456\n" }],
+    [/rev-list --left-right/, { stdout: "0\t0\n" }],
+    [/git -C .* log /, { stdout: "" }],
+  ] as const;
+
+  it("executes the immutable payload plan and sets lastAppliedAt only on success", async () => {
+    const database = db();
+    const target = server(database);
+    const service = enabledGitService(database, target.id);
+    const plan = planFor(service);
+    const job = enqueueApply(database, service, applyPayload(service, plan));
+    const executor = new FakeExecutor({
+      commands: SUCCESS_COMMANDS.map((rule) => [...rule] as const),
+    });
+    const dependencies = deps(database, executor);
+
+    const result = await executeJob(dependencies, job, new FakeLogSink());
+
+    expect(result).toMatchObject({ remoteChange: "confirmed" });
+    expect(result?.recheck).toMatchObject({ performed: true, ok: true });
+    expect(dependencies.connectCalls).toBe(1);
+    expect(executor.commands).toEqual(
+      expect.arrayContaining(plan.steps.map((step) => step.command)),
+    );
+    expect(getService(database, service.id)).toMatchObject({
+      lastAppliedAt: NOW,
+      status: "ok",
+      currentVersion: "abc123",
+      availableVersion: "def456",
+      updateAvailable: false,
+      lastCheckedAt: NOW,
+    });
+  });
+
+  it("does not set lastAppliedAt when the build fails after a successful pull", async () => {
+    const database = db();
+    const target = server(database);
+    const service = enabledGitService(database, target.id);
+    const job = enqueueApply(database, service);
+    const executor = new FakeExecutor({
+      commands: [
+        [/status --porcelain=v1/, { stdout: "" }],
+        [/pull --ff-only/, { code: 0 }],
+        [/bash -lc 'npm run build'/, { code: 1, stderr: "build failed" }],
+      ],
     });
 
-    await executeJob(deps, job, log);
+    await expect(
+      executeJob(deps(database, executor), job, new FakeLogSink()),
+    ).rejects.toMatchObject({ code: "BUILD_FAILED" });
 
-    expect(getServiceRow(db, service.id)?.lastAppliedAt).toBe(NOW);
-    expect(executor.commands).toContain("/opt/app/update.sh");
-    expect(executor.commands.some((command) => command.includes("systemctl show"))).toBe(true);
-    expect(getJobLogText(db, job.id)).toContain("systemctl restart 'api.service'");
+    expect(getService(database, service.id).lastAppliedAt).toBeNull();
+    const stored = getJob(database, job.id);
+    expect(stored?.status).toBe("queued");
+    const result = parseJobResult(stored?.result);
+    expect(result).toMatchObject({
+      phase: "mutate",
+      remoteChange: "confirmed",
+      errorCode: "BUILD_FAILED",
+    });
+    expect(result?.recheck).toMatchObject({ performed: true });
+  });
+
+  it("persists a failed recheck separately without replacing the primary failure", async () => {
+    const database = db();
+    const target = server(database);
+    const service = enabledGitService(database, target.id);
+    const job = enqueueApply(database, service);
+    const executor = new FakeExecutor({
+      commands: [
+        [/status --porcelain=v1/, { stdout: "" }],
+        [/pull --ff-only/, { code: 0 }],
+        [/bash -lc 'npm run build'/, { code: 1, stderr: "build failed" }],
+        [
+          /fetch --prune/,
+          () => {
+            throw new Error("connection lost during recheck");
+          },
+        ],
+      ],
+    });
+
+    await expect(
+      executeJob(deps(database, executor), job, new FakeLogSink()),
+    ).rejects.toMatchObject({ code: "BUILD_FAILED" });
+
+    const result = parseJobResult(getJob(database, job.id)?.result);
+    expect(result).toMatchObject({
+      phase: "mutate",
+      remoteChange: "confirmed",
+      errorCode: "BUILD_FAILED",
+    });
+    expect(result?.recheck).toMatchObject({ performed: true, ok: false });
+    expect(getService(database, service.id)).toMatchObject({
+      lastAppliedAt: null,
+      status: "unknown",
+      lastCheckedAt: null,
+    });
+  });
+
+  it("fails with PREVIEW_STALE without connecting when the config changed after enqueue", async () => {
+    const database = db();
+    const target = server(database);
+    const service = enabledGitService(database, target.id);
+    const job = enqueueApply(database, service);
+    updateServiceConfig(database, service.id, gitConfig({ buildCommand: "npm run build:other" }));
+    const executor = new FakeExecutor();
+    const dependencies = deps(database, executor);
+
+    await expect(executeJob(dependencies, job, new FakeLogSink())).rejects.toMatchObject({
+      code: "PREVIEW_STALE",
+    });
+
+    expect(dependencies.connectCalls).toBe(0);
+    expect(executor.commands).toEqual([]);
+    expect(getService(database, service.id).lastAppliedAt).toBeNull();
+  });
+
+  it("fails with PREVIEW_STALE without connecting when serviceUpdatedAt is stale", async () => {
+    const database = db();
+    const target = server(database);
+    const service = enabledGitService(database, target.id);
+    const job = enqueueApply(
+      database,
+      service,
+      applyPayload(service, planFor(service), { serviceUpdatedAt: service.updatedAt - 1 }),
+    );
+    const executor = new FakeExecutor();
+    const dependencies = deps(database, executor);
+
+    await expect(executeJob(dependencies, job, new FakeLogSink())).rejects.toMatchObject({
+      code: "PREVIEW_STALE",
+    });
+    expect(dependencies.connectCalls).toBe(0);
+    expect(executor.commands).toEqual([]);
+  });
+
+  it("fails with PREVIEW_STALE without connecting when the plan hash does not match", async () => {
+    const database = db();
+    const target = server(database);
+    const service = enabledGitService(database, target.id);
+    const job = enqueueApply(
+      database,
+      service,
+      applyPayload(service, planFor(service), { commandPlanHash: "0".repeat(64) }),
+    );
+    const executor = new FakeExecutor();
+    const dependencies = deps(database, executor);
+
+    await expect(executeJob(dependencies, job, new FakeLogSink())).rejects.toMatchObject({
+      code: "PREVIEW_STALE",
+    });
+    expect(dependencies.connectCalls).toBe(0);
+    expect(executor.commands).toEqual([]);
+  });
+
+  it("fails with PREVIEW_STALE without connecting when the service is no longer enabled", async () => {
+    const database = db();
+    const target = server(database);
+    const service = enabledGitService(database, target.id);
+    const job = enqueueApply(database, service);
+    setServiceState(database, service.id, "disabled");
+    const executor = new FakeExecutor();
+    const dependencies = deps(database, executor);
+
+    await expect(executeJob(dependencies, job, new FakeLogSink())).rejects.toMatchObject({
+      code: "PREVIEW_STALE",
+    });
+    expect(dependencies.connectCalls).toBe(0);
+    expect(executor.commands).toEqual([]);
+  });
+
+  it("fails with PREVIEW_STALE before connecting when another active job conflicts", async () => {
+    const database = db();
+    const target = server(database);
+    const service = enabledGitService(database, target.id);
+    const job = enqueueApply(database, service);
+    database
+      .insert(jobs)
+      .values({
+        id: "conflicting-check",
+        kind: "check",
+        serverId: target.id,
+        serviceId: service.id,
+        status: "queued",
+        createdAt: NOW + 1,
+      })
+      .run();
+    const executor = new FakeExecutor();
+    const dependencies = deps(database, executor);
+
+    await expect(executeJob(dependencies, job, new FakeLogSink())).rejects.toMatchObject({
+      code: "PREVIEW_STALE",
+    });
+
+    expect(dependencies.connectCalls).toBe(0);
+    expect(executor.commands).toEqual([]);
+    expect(getService(database, service.id).lastAppliedAt).toBeNull();
+  });
+
+  it("fails with HOST_KEY_UNCONFIRMED and performs zero SSH auth or commands", async () => {
+    const database = db();
+    const target = server(database, null);
+    const service = enabledGitService(database, target.id);
+    const job = enqueueApply(database, service);
+    const executor = new FakeExecutor();
+    const dependencies = deps(database, executor);
+
+    await expect(executeJob(dependencies, job, new FakeLogSink())).rejects.toMatchObject({
+      code: "HOST_KEY_UNCONFIRMED",
+    });
+
+    expect(dependencies.connectCalls).toBe(0);
+    expect(executor.commands).toEqual([]);
+    expect(getService(database, service.id).lastAppliedAt).toBeNull();
+  });
+
+  it("rejects a container apply before connecting because containers are read-only", async () => {
+    const database = db();
+    const target = server(database);
+    const row = upsertDiscoveredService(
+      database,
+      target.id,
+      {
+        type: "container",
+        name: "web",
+        identifier: "web",
+        path: null,
+        config: { containerName: "web", image: "nginx:latest" },
+      },
+      NOW,
+    ).service;
+    const service = setServiceState(database, row.id, "enabled");
+    const plan: CommandPlan = { version: 1, steps: [] };
+    const job = enqueueApply(
+      database,
+      service,
+      applyPayload(service, plan, { commandPlanHash: hashCommandPlan(plan) }),
+    );
+    const executor = new FakeExecutor();
+    const dependencies = deps(database, executor);
+
+    await expect(executeJob(dependencies, job, new FakeLogSink())).rejects.toMatchObject({
+      code: "APPLY_NOT_SUPPORTED",
+    });
+
+    expect(dependencies.connectCalls).toBe(0);
+    expect(executor.commands).toEqual([]);
   });
 });

@@ -1,61 +1,44 @@
-import { NextResponse } from "next/server";
-
+import type { NextRequest } from "next/server";
+import { z } from "zod";
 import { jsonError, jsonOk, toErrorResponse } from "@/lib/api/response";
-import { assertSameOrigin } from "@/lib/auth/origin";
-import { loginRateLimiter } from "@/lib/auth/rate-limit";
+import { getClientIp, assertSameOrigin } from "@/lib/auth/origin";
 import { verifyPassword } from "@/lib/auth/password";
-import { SESSION_COOKIE, createSessionToken, sessionCookieOptions } from "@/lib/auth/session";
+import { loginRateLimiter } from "@/lib/auth/rate-limit";
+import { createSessionToken, SESSION_COOKIE, sessionCookieOptions } from "@/lib/auth/session";
 import { loadEnv } from "@/lib/config/env";
+import { UpdaterError } from "@/lib/errors";
 
-export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-function clientIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  const first = forwarded?.split(",")[0]?.trim();
-  return first === undefined || first === "" ? "local" : first;
-}
+const loginBody = z.object({
+  password: z.string().min(1).max(4096),
+});
 
-function rateLimited(): NextResponse {
-  return jsonError("RATE_LIMITED", "Too many failed login attempts. Try again later.", 429);
-}
-
-export async function POST(request: Request): Promise<NextResponse> {
+/**
+ * Public login endpoint. It is intentionally outside apiHandler because it
+ * cannot require an existing session, but still applies Origin checking,
+ * validation, bounded rate limiting and the shared error mapper.
+ */
+export async function POST(request: NextRequest): Promise<Response> {
   try {
-    assertSameOrigin(request);
-
     const env = loadEnv();
-    const ip = clientIp(request);
+    assertSameOrigin(request, env.trustProxy);
 
-    if (loginRateLimiter.isBlocked(ip)) {
-      return rateLimited();
+    const ip = getClientIp(request, env.trustProxy);
+    // Reserve the attempt synchronously, before the first await, so concurrent
+    // guesses cannot all pass the check before a failure is recorded.
+    if (!loginRateLimiter.consume(ip)) {
+      return jsonError("RATE_LIMITED", "Too many login attempts", 429);
     }
 
-    let body: unknown;
-    try {
-      body = await request.json();
-    } catch {
-      return jsonError("VALIDATION_ERROR", "Request body must be valid JSON", 400);
+    const parsed = loginBody.safeParse(await readJson(request));
+    if (!parsed.success) {
+      // Validation failures intentionally keep the reserved slot; malformed
+      // requests still cost an attempt and are never counted twice.
+      throw new UpdaterError("VALIDATION_ERROR", "Invalid request body");
     }
 
-    const password =
-      typeof body === "object" && body !== null && "password" in body
-        ? (body as { password?: unknown }).password
-        : undefined;
-
-    if (typeof password !== "string") {
-      return jsonError("VALIDATION_ERROR", "Password is required", 400);
-    }
-
-    // The early check above ran before `await request.json()`. Re-check now,
-    // with no await between this check, verifyPassword and recordFailure, so
-    // concurrent attempts cannot all pass the check before any failure is
-    // recorded.
-    if (loginRateLimiter.isBlocked(ip)) {
-      return rateLimited();
-    }
-
-    if (!verifyPassword(password, env.adminPassword)) {
-      loginRateLimiter.recordFailure(ip);
+    if (!verifyPassword(parsed.data.password, env.adminPassword)) {
       return jsonError("UNAUTHORIZED", "Invalid password", 401);
     }
 
@@ -66,5 +49,13 @@ export async function POST(request: Request): Promise<NextResponse> {
     return response;
   } catch (error) {
     return toErrorResponse(error);
+  }
+}
+
+async function readJson(request: NextRequest): Promise<unknown> {
+  try {
+    return await request.json();
+  } catch {
+    throw new UpdaterError("VALIDATION_ERROR", "Invalid JSON body");
   }
 }

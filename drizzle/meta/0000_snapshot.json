@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "0b1da2c7-b11c-4397-a0d5-e7c9545b7291",
+  "id": "6e227921-48d5-4eff-b4cc-001154938072",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "tables": {
     "job_logs": {
@@ -43,28 +43,27 @@
           "autoincrement": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "job_logs_job_seq_idx": {
+          "name": "job_logs_job_seq_idx",
+          "columns": ["jobId", "seq"],
+          "isUnique": false
+        }
+      },
       "foreignKeys": {
         "job_logs_jobId_jobs_id_fk": {
           "name": "job_logs_jobId_jobs_id_fk",
           "tableFrom": "job_logs",
           "tableTo": "jobs",
-          "columnsFrom": [
-            "jobId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["jobId"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {
         "job_logs_jobId_seq_pk": {
-          "columns": [
-            "jobId",
-            "seq"
-          ],
+          "columns": ["jobId", "seq"],
           "name": "job_logs_jobId_seq_pk"
         }
       },
@@ -174,38 +173,48 @@
           "notNull": true,
           "autoincrement": false,
           "default": "'user'"
+        },
+        "cancelRequestedAt": {
+          "name": "cancelRequestedAt",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "payload": {
+          "name": "payload",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "result": {
+          "name": "result",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
         }
       },
       "indexes": {
         "jobs_status_created_idx": {
           "name": "jobs_status_created_idx",
-          "columns": [
-            "status",
-            "createdAt"
-          ],
+          "columns": ["status", "createdAt"],
           "isUnique": false
         },
         "jobs_server_created_idx": {
           "name": "jobs_server_created_idx",
-          "columns": [
-            "serverId",
-            "\"createdAt\" desc"
-          ],
+          "columns": ["serverId", "\"createdAt\" desc"],
           "isUnique": false
         },
         "jobs_service_created_idx": {
           "name": "jobs_service_created_idx",
-          "columns": [
-            "serviceId",
-            "\"createdAt\" desc"
-          ],
+          "columns": ["serviceId", "\"createdAt\" desc"],
           "isUnique": false
         },
         "jobs_batch_idx": {
           "name": "jobs_batch_idx",
-          "columns": [
-            "batchId"
-          ],
+          "columns": ["batchId"],
           "isUnique": false
         }
       },
@@ -214,12 +223,8 @@
           "name": "jobs_serverId_servers_id_fk",
           "tableFrom": "jobs",
           "tableTo": "servers",
-          "columnsFrom": [
-            "serverId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["serverId"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -227,12 +232,8 @@
           "name": "jobs_serviceId_services_id_fk",
           "tableFrom": "jobs",
           "tableTo": "services",
-          "columnsFrom": [
-            "serviceId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["serviceId"],
+          "columnsTo": ["id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -291,9 +292,7 @@
       "indexes": {
         "package_updates_server_idx": {
           "name": "package_updates_server_idx",
-          "columns": [
-            "serverId"
-          ],
+          "columns": ["serverId"],
           "isUnique": false
         }
       },
@@ -302,22 +301,15 @@
           "name": "package_updates_serverId_servers_id_fk",
           "tableFrom": "package_updates",
           "tableTo": "servers",
-          "columnsFrom": [
-            "serverId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["serverId"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {
         "package_updates_serverId_package_pk": {
-          "columns": [
-            "serverId",
-            "package"
-          ],
+          "columns": ["serverId", "package"],
           "name": "package_updates_serverId_package_pk"
         }
       },
@@ -480,6 +472,13 @@
           "notNull": false,
           "autoincrement": false
         },
+        "lastSuccessfulCheckAt": {
+          "name": "lastSuccessfulCheckAt",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "createdAt": {
           "name": "createdAt",
           "type": "integer",
@@ -496,20 +495,14 @@
         }
       },
       "indexes": {
-        "servers_host_port_username_uq": {
-          "name": "servers_host_port_username_uq",
-          "columns": [
-            "host",
-            "port",
-            "username"
-          ],
+        "servers_host_port_username_unique": {
+          "name": "servers_host_port_username_unique",
+          "columns": ["host", "port", "username"],
           "isUnique": true
         },
         "servers_status_idx": {
           "name": "servers_status_idx",
-          "columns": [
-            "status"
-          ],
+          "columns": ["status"],
           "isUnique": false
         }
       },
@@ -575,10 +568,7 @@
       "indexes": {
         "service_checks_service_checked_idx": {
           "name": "service_checks_service_checked_idx",
-          "columns": [
-            "serviceId",
-            "\"checkedAt\" desc"
-          ],
+          "columns": ["serviceId", "\"checkedAt\" desc"],
           "isUnique": false
         }
       },
@@ -587,12 +577,8 @@
           "name": "service_checks_serviceId_services_id_fk",
           "tableFrom": "service_checks",
           "tableTo": "services",
-          "columnsFrom": [
-            "serviceId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["serviceId"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -662,6 +648,13 @@
           "autoincrement": false,
           "default": "'discovered'"
         },
+        "previousState": {
+          "name": "previousState",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "status": {
           "name": "status",
           "type": "text",
@@ -729,29 +722,19 @@
         }
       },
       "indexes": {
-        "services_server_type_identifier_uq": {
-          "name": "services_server_type_identifier_uq",
-          "columns": [
-            "serverId",
-            "type",
-            "identifier"
-          ],
+        "services_server_type_identifier_unique": {
+          "name": "services_server_type_identifier_unique",
+          "columns": ["serverId", "type", "identifier"],
           "isUnique": true
         },
         "services_server_state_idx": {
           "name": "services_server_state_idx",
-          "columns": [
-            "serverId",
-            "state"
-          ],
+          "columns": ["serverId", "state"],
           "isUnique": false
         },
         "services_state_status_idx": {
           "name": "services_state_status_idx",
-          "columns": [
-            "state",
-            "status"
-          ],
+          "columns": ["state", "status"],
           "isUnique": false
         }
       },
@@ -760,12 +743,8 @@
           "name": "services_serverId_servers_id_fk",
           "tableFrom": "services",
           "tableTo": "servers",
-          "columnsFrom": [
-            "serverId"
-          ],
-          "columnsTo": [
-            "id"
-          ],
+          "columnsFrom": ["serverId"],
+          "columnsTo": ["id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }

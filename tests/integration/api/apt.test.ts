@@ -1,274 +1,195 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-
-const state = vi.hoisted(() => ({ db: null as unknown }));
-
-vi.mock("@/lib/db", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/db")>();
-  return {
-    ...actual,
-    getDb: () => state.db,
-  };
-});
-
-import { POST as APT_APPLY } from "@/app/api/servers/[id]/apt/apply/route";
-import { POST as APT_CHECK } from "@/app/api/servers/[id]/apt/check/route";
-import { GET as APT_PREVIEW } from "@/app/api/servers/[id]/apt/preview/route";
-import { GET as PACKAGES } from "@/app/api/servers/[id]/packages/route";
-import type { Database } from "@/lib/db/client";
-import { createJob, listJobs } from "@/lib/db/repositories/jobs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { NextRequest } from "next/server";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { POST as checkRoute } from "@/app/api/servers/[id]/apt/check/route";
+import { POST as applyRoute } from "@/app/api/servers/[id]/apt/apply/route";
+import { GET as previewRoute } from "@/app/api/servers/[id]/apt/preview/route";
+import { GET as packagesRoute } from "@/app/api/servers/[id]/packages/route";
+import { buildAptPlan } from "@/lib/apt";
+import { mutationRateLimiter } from "@/lib/auth/rate-limit";
+import { createSessionToken, SESSION_COOKIE } from "@/lib/auth/session";
+import { getDb, type Database } from "@/lib/db";
+import { listJobs } from "@/lib/db/repositories/jobs";
 import { replacePackageUpdates } from "@/lib/db/repositories/packages";
-import { createServer, listServers } from "@/lib/db/repositories/servers";
+import { createServer, updateServer } from "@/lib/db/repositories/servers";
+import { hashCommandPlan, previewFromPlan } from "@/lib/domain/command-plan";
+import type { CommandPlan } from "@/lib/domain/command-plan";
+import { servers } from "@/lib/db/schema";
 
-import { createTestDb } from "../../helpers/db";
+const SECRET = "s".repeat(32);
+const MIGRATIONS_DIR = path.resolve(process.cwd(), "drizzle");
+const BASE_URL = "http://updater.local";
 
-const ORIGIN = "http://updater.local";
-const NOW = 4_500;
+let dataDir: string;
+let db: Database;
+let token: string;
+let hostCounter = 0;
 
-function db(): Database {
-  return state.db as Database;
+interface PreviewBody {
+  preview: Array<{ command: string }>;
+  commandPlan: CommandPlan;
+  commandPlanHash: string;
 }
 
-function createRequest(
-  url: string,
-  options: { method?: string; origin?: string | null } = {},
-): Request {
-  const headers: Record<string, string> = { host: "updater.local" };
-  if (options.origin !== null) {
-    headers.origin = options.origin ?? ORIGIN;
+interface EnqueueBody {
+  outcome: "created" | "duplicate";
+  job: { id: string; kind: string; status: string };
+}
+
+beforeAll(async () => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-apt-api-"));
+  const keysDir = path.join(dataDir, "keys");
+  fs.mkdirSync(keysDir, { mode: 0o700 });
+
+  process.env.ADMIN_PASSWORD = "admin-password-123";
+  process.env.SESSION_SECRET = SECRET;
+  process.env.DATABASE_PATH = path.join(dataDir, "updater.db");
+  process.env.KEYS_DIR = keysDir;
+  process.env.MIGRATIONS_DIR = MIGRATIONS_DIR;
+  process.env.TRUST_PROXY = "false";
+  process.env.COOKIE_SECURE = "false";
+
+  db = getDb();
+  token = await createSessionToken(SECRET);
+});
+
+afterAll(() => {
+  try {
+    db.$client.close();
+  } catch {
+    // The shared connection may already be closed by a failing test.
   }
-  return new Request(`${ORIGIN}${url}`, {
-    method: options.method ?? "POST",
-    headers,
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  db.delete(servers).run();
+  mutationRateLimiter.reset("admin:local");
+  hostCounter = 0;
+});
+
+function request(
+  pathname: string,
+  init: ConstructorParameters<typeof NextRequest>[1] = {},
+): NextRequest {
+  const headers = new Headers(init.headers);
+  headers.set("cookie", `${SESSION_COOKIE}=${token}`);
+  if (init.method !== undefined && init.method !== "GET") {
+    headers.set("origin", BASE_URL);
+  }
+
+  return new NextRequest(`${BASE_URL}${pathname}`, { ...init, headers });
+}
+
+function jsonRequest(pathname: string, body: unknown): NextRequest {
+  return request(pathname, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
   });
 }
 
-function context(id: string): { params: Promise<{ id: string }> } {
+function routeContext(id: string) {
   return { params: Promise.resolve({ id }) };
 }
 
 function createTestServer() {
-  return createServer(db(), {
-    name: "vps-1",
-    host: "192.0.2.10",
+  hostCounter += 1;
+  return createServer(db, {
+    name: `apt-api-server-${hostCounter}`,
+    host: `203.0.113.${220 + hostCounter}`,
     username: "deploy",
     keyFile: "id_ed25519",
-    hostKeyFingerprint: "SHA256:abc",
+    hostKeyFingerprint: `SHA256:${"a".repeat(43)}`,
   });
 }
 
-beforeEach(() => {
-  state.db = createTestDb();
-});
-
-describe("POST /api/servers/[id]/apt/check", () => {
-  it("queues an apt_check job", async () => {
-    const server = createTestServer();
-
-    const response = await APT_CHECK(
-      createRequest(`/api/servers/${server.id}/apt/check`),
-      context(server.id),
+describe("apt API", () => {
+  it("returns the exact preview plan and canonical hash", async () => {
+    const target = createTestServer();
+    const response = await previewRoute(
+      request(`/api/servers/${target.id}/apt/preview`),
+      routeContext(target.id),
     );
-    const body = (await response.json()) as {
-      job: { id: string; kind: string; serverId: string; createdBy: string };
-    };
+    const body = (await response.json()) as PreviewBody;
+    const plan = buildAptPlan({ isRoot: false });
 
-    expect(response.status).toBe(202);
-    expect(body.job).toMatchObject({
-      kind: "apt_check",
-      serverId: server.id,
-      createdBy: "user",
-    });
-    expect(listJobs(db()).rows[0]).toMatchObject({
-      id: body.job.id,
-      status: "queued",
-      kind: "apt_check",
-    });
+    expect(response.status).toBe(200);
+    expect(body.preview).toEqual(previewFromPlan(plan));
+    expect(body.commandPlan).toEqual(plan);
+    expect(body.commandPlanHash).toBe(hashCommandPlan(plan));
   });
 
-  it("rejects a duplicate while a job is active for the server", async () => {
-    const server = createTestServer();
-    createJob(db(), { kind: "apt_check", serverId: server.id });
+  it("enqueues apt_check and rejects a stale apt_apply hash without a job", async () => {
+    const target = createTestServer();
 
-    const response = await APT_CHECK(
-      createRequest(`/api/servers/${server.id}/apt/check`),
-      context(server.id),
+    const check = await checkRoute(
+      request(`/api/servers/${target.id}/apt/check`, { method: "POST" }),
+      routeContext(target.id),
     );
+    const checkBody = (await check.json()) as EnqueueBody;
+    expect(check.status).toBe(200);
+    expect(checkBody).toMatchObject({ outcome: "created", job: { kind: "apt_check" } });
 
-    expect(response.status).toBe(409);
-    expect(listJobs(db()).rows).toHaveLength(1);
+    const stale = await applyRoute(
+      jsonRequest(`/api/servers/${target.id}/apt/apply`, {
+        commandPlanHash: "0".repeat(64),
+      }),
+      routeContext(target.id),
+    );
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: { code: "PREVIEW_STALE" } });
+    expect(listJobs(db, { serverId: target.id }).total).toBe(1);
   });
 
-  it("rejects a cross-origin request and creates no job", async () => {
-    const server = createTestServer();
+  it("enqueues apt_apply with the immutable plan and hash", async () => {
+    const target = createTestServer();
+    const plan = buildAptPlan({ isRoot: false });
+    const hash = hashCommandPlan(plan);
 
-    const response = await APT_CHECK(
-      createRequest(`/api/servers/${server.id}/apt/check`, { origin: "http://evil.example" }),
-      context(server.id),
+    const response = await applyRoute(
+      jsonRequest(`/api/servers/${target.id}/apt/apply`, { commandPlanHash: hash }),
+      routeContext(target.id),
     );
+    const body = (await response.json()) as EnqueueBody;
 
-    expect(response.status).toBe(403);
-    expect(listJobs(db()).rows).toEqual([]);
-  });
+    expect(response.status).toBe(200);
+    expect(body).toMatchObject({ outcome: "created", job: { kind: "apt_apply" } });
 
-  it("returns 404 for an unknown server", async () => {
-    const response = await APT_CHECK(
-      createRequest("/api/servers/missing/apt/check"),
-      context("missing"),
-    );
-
-    expect(response.status).toBe(404);
-    expect(listJobs(db()).rows).toEqual([]);
-  });
-});
-
-describe("POST /api/servers/[id]/apt/apply", () => {
-  it("queues an apt_apply job", async () => {
-    const server = createTestServer();
-
-    const response = await APT_APPLY(
-      createRequest(`/api/servers/${server.id}/apt/apply`),
-      context(server.id),
-    );
-    const body = (await response.json()) as { job: { id: string; kind: string; serverId: string } };
-
-    expect(response.status).toBe(202);
-    expect(body.job).toMatchObject({ kind: "apt_apply", serverId: server.id });
-    expect(listJobs(db()).rows[0]).toMatchObject({
-      id: body.job.id,
-      status: "queued",
+    const stored = listJobs(db, { serverId: target.id }).rows[0];
+    expect(stored?.payload).toBeTruthy();
+    expect(JSON.parse(stored?.payload ?? "{}")).toMatchObject({
       kind: "apt_apply",
+      commandPlan: plan,
+      commandPlanHash: hash,
     });
   });
 
-  it("rejects a duplicate apply while any job is active for the server", async () => {
-    const server = createTestServer();
-    createJob(db(), { kind: "apt_check", serverId: server.id });
-
-    const response = await APT_APPLY(
-      createRequest(`/api/servers/${server.id}/apt/apply`),
-      context(server.id),
-    );
-
-    expect(response.status).toBe(409);
-    expect(listJobs(db()).rows).toHaveLength(1);
-  });
-
-  it("rejects a cross-origin apply and creates no job", async () => {
-    const server = createTestServer();
-
-    const response = await APT_APPLY(
-      createRequest(`/api/servers/${server.id}/apt/apply`, { origin: "http://evil.example" }),
-      context(server.id),
-    );
-
-    expect(response.status).toBe(403);
-    expect(listJobs(db()).rows).toEqual([]);
-  });
-
-  it("returns 404 for an unknown server", async () => {
-    const response = await APT_APPLY(
-      createRequest("/api/servers/missing/apt/apply"),
-      context("missing"),
-    );
-
-    expect(response.status).toBe(404);
-    expect(listJobs(db()).rows).toEqual([]);
-  });
-});
-
-describe("GET /api/servers/[id]/apt/preview", () => {
-  it("returns the apt commands with config-file safety flags", async () => {
-    const server = createTestServer();
-
-    const response = await APT_PREVIEW(
-      createRequest(`/api/servers/${server.id}/apt/preview`, { method: "GET" }),
-      context(server.id),
-    );
-    const body = (await response.json()) as { preview: Array<{ label: string; command: string }> };
-    const commands = body.preview.map((item) => item.command).join(" ");
-
-    expect(response.status).toBe(200);
-    expect(commands).toContain("sudo -n env DEBIAN_FRONTEND=noninteractive");
-    expect(commands).toContain("--force-confdef");
-    expect(commands).toContain("--force-confold");
-    expect(commands).not.toContain("dist-upgrade");
-    expect(commands).not.toContain("autoremove");
-  });
-
-  it("omits sudo when the server SSH user is root", async () => {
-    const server = createServer(db(), {
-      name: "root-vps",
-      host: "192.0.2.11",
-      username: "root",
-      keyFile: "id_ed25519",
-      hostKeyFingerprint: "SHA256:def",
-    });
-
-    const response = await APT_PREVIEW(
-      createRequest(`/api/servers/${server.id}/apt/preview`, { method: "GET" }),
-      context(server.id),
-    );
-    const body = (await response.json()) as { preview: Array<{ command: string }> };
-
-    expect(response.status).toBe(200);
-    expect(body.preview.every((item) => !item.command.includes("sudo -n"))).toBe(true);
-  });
-
-  it("returns 404 for an unknown server", async () => {
-    const response = await APT_PREVIEW(
-      createRequest("/api/servers/missing/apt/preview", { method: "GET" }),
-      context("missing"),
-    );
-
-    expect(response.status).toBe(404);
-  });
-});
-
-describe("GET /api/servers/[id]/packages", () => {
-  it("returns the stored package updates sorted by name", async () => {
-    const server = createTestServer();
+  it("returns packages with snapshot metadata", async () => {
+    const target = createTestServer();
     replacePackageUpdates(
-      db(),
-      server.id,
-      [
-        { package: "vim", currentVersion: "2.0", newVersion: "2.1" },
-        { package: "curl", currentVersion: "8.5.0", newVersion: "8.6.0", isSecurity: true },
-      ],
-      NOW,
+      db,
+      target.id,
+      [{ package: "curl", currentVersion: "1.0", newVersion: "1.1", isSecurity: true }],
+      1_000,
     );
+    updateServer(db, target.id, { packagesCheckedAt: 1_000, rebootRequired: true });
 
-    const response = await PACKAGES(
-      createRequest(`/api/servers/${server.id}/packages`, { method: "GET" }),
-      context(server.id),
+    const response = await packagesRoute(
+      request(`/api/servers/${target.id}/packages`),
+      routeContext(target.id),
     );
     const body = (await response.json()) as {
-      packages: Array<{ package: string; isSecurity: boolean; checkedAt: number }>;
+      packages: Array<{ package: string }>;
+      packagesCheckedAt: number;
+      rebootRequired: boolean;
     };
 
     expect(response.status).toBe(200);
-    expect(body.packages.map((row) => row.package)).toEqual(["curl", "vim"]);
-    expect(body.packages[0]).toMatchObject({ isSecurity: true, checkedAt: NOW });
-  });
-
-  it("returns an empty list for a server without package updates", async () => {
-    const server = listServers(db())[0] ?? createTestServer();
-
-    const response = await PACKAGES(
-      createRequest(`/api/servers/${server.id}/packages`, { method: "GET" }),
-      context(server.id),
-    );
-    const body = (await response.json()) as { packages: unknown[] };
-
-    expect(response.status).toBe(200);
-    expect(body.packages).toEqual([]);
-  });
-
-  it("returns 404 for an unknown server", async () => {
-    const response = await PACKAGES(
-      createRequest("/api/servers/missing/packages", { method: "GET" }),
-      context("missing"),
-    );
-
-    expect(response.status).toBe(404);
+    expect(body.packages).toMatchObject([{ package: "curl", isSecurity: true, checkedAt: 1_000 }]);
+    expect(body.packagesCheckedAt).toBe(1_000);
+    expect(body.rebootRequired).toBe(true);
   });
 });

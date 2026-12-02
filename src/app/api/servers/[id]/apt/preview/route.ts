@@ -1,38 +1,25 @@
-import type { NextResponse } from "next/server";
-
-import { jsonError, jsonOk, toErrorResponse } from "@/lib/api/response";
-import { previewApt } from "@/lib/apt";
-import { getDb } from "@/lib/db";
+import { buildAptPlan, previewApt } from "@/lib/apt";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
 import { getServer } from "@/lib/db/repositories/servers";
+import { hashCommandPlan } from "@/lib/domain/command-plan";
+import { UpdaterError } from "@/lib/errors";
+import { getServerRouteContext } from "@/lib/servers/api";
+import { serverIdSchema } from "@/lib/validation/server";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
+export const GET = apiHandler({ params: serverIdSchema }, async ({ params }) => {
+  const { db } = getServerRouteContext();
+  const server = getServer(db, params.id);
 
-export interface ServerAptPreviewRouteContext {
-  params: Promise<{ id: string }>;
-}
-
-/**
- * Returns the command sequence an apt apply performs. Preview is read-only.
- * The post-apply check repeats the sudo probe, so it is shown once here rather
- * than as a literal duplicate. Root is inferred from the configured SSH
- * username because privilege detection requires a live connection.
- */
-export async function GET(
-  _request: Request,
-  context: ServerAptPreviewRouteContext,
-): Promise<NextResponse> {
-  try {
-    const { id } = await context.params;
-    const server = getServer(getDb(), id);
-    if (server === undefined) {
-      return jsonError("NOT_FOUND", "Server not found", 404);
-    }
-
-    return jsonOk({
-      preview: previewApt({ isRoot: server.username.trim().toLowerCase() === "root" }),
-    });
-  } catch (error) {
-    return toErrorResponse(error);
+  if (server === undefined) {
+    throw new UpdaterError("NOT_FOUND", `Server ${params.id} not found`);
   }
-}
+
+  const commandPlan = buildAptPlan({ isRoot: false });
+
+  return jsonOk({
+    preview: previewApt({ isRoot: false }),
+    commandPlan,
+    commandPlanHash: hashCommandPlan(commandPlan),
+  });
+});

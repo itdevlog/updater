@@ -1,15 +1,18 @@
 "use client";
 
-import { AlertTriangle, PackageSearch, RefreshCw } from "lucide-react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { useState } from "react";
-
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { CircleHelp, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { useTableRefresh } from "@/components/table/useTableRefresh";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
+  TableCaption,
   TableCell,
   TableHead,
   TableHeader,
@@ -18,130 +21,264 @@ import {
 import type { PackageUpdateRow } from "@/lib/db/schema";
 import { formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n/client";
-
-import { actionErrorKey } from "../servers/api-error";
-
-type PackageAction = "check" | "apply";
+import {
+  PACKAGE_FILTERS,
+  freshnessFor,
+  serverDetailFormFields,
+  serverDetailHref,
+  tableRefreshSignature,
+  tableStateMessageKey,
+  tableStateRetryKey,
+  type ServerDetailQuery,
+} from "@/lib/views/server-detail-state";
 
 export interface PackageTableProps {
   serverId: string;
   packages: PackageUpdateRow[];
+  packagesCheckedAt: number | null;
+  lastAptCheckAt: number | null;
   rebootRequired: boolean;
-  /** Server-wide apt check timestamp, kept even when the update list is empty. */
-  checkedAt: number | null;
+  query: ServerDetailQuery;
+  timezone: string;
+  initialLoading?: boolean;
+}
+
+interface PackagesResponse {
+  packages: PackageUpdateRow[];
+  packagesCheckedAt: number | null;
+  lastAptCheckAt: number | null;
+  rebootRequired: boolean;
+}
+
+interface PackageData {
+  packages: PackageUpdateRow[];
+  packagesCheckedAt: number | null;
+  lastAptCheckAt: number | null;
+  rebootRequired: boolean;
 }
 
 /**
- * Apt update snapshot with the reboot banner and the check/apply job actions
- * from the package APIs.
+ * APT snapshot view. Missing or stale snapshots are visibly unknown/stale and
+ * are never presented as "no updates available".
  */
-export function PackageTable({ serverId, packages, rebootRequired, checkedAt }: PackageTableProps) {
-  const { locale, t } = useI18n();
-  const router = useRouter();
-  const [pending, setPending] = useState<PackageAction | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const lastCheckedAt =
-    checkedAt ?? (packages.length === 0 ? null : Math.max(...packages.map((row) => row.checkedAt)));
-
-  async function run(action: PackageAction): Promise<void> {
-    setError(null);
-    setPending(action);
-    try {
-      const response = await fetch(`/api/servers/${serverId}/apt/${action}`, { method: "POST" });
+export function PackageTable({
+  serverId,
+  packages,
+  packagesCheckedAt,
+  lastAptCheckAt,
+  rebootRequired,
+  query,
+  timezone,
+  initialLoading = false,
+}: PackageTableProps) {
+  const { t, locale } = useI18n();
+  const [now] = useState(() => Date.now());
+  const fallback: PackageData = {
+    packages,
+    packagesCheckedAt,
+    lastAptCheckAt,
+    rebootRequired,
+  };
+  const signature = tableRefreshSignature(
+    [query.packageFilter, packagesCheckedAt, lastAptCheckAt, rebootRequired],
+    packages,
+  );
+  const { data, state, refreshing, refresh } = useTableRefresh({
+    signature,
+    fallback,
+    total: (value) =>
+      query.packageFilter === "security"
+        ? value.packages.filter((entry) => entry.isSecurity).length
+        : value.packages.length,
+    registryTotal: (value) => value.packages.length,
+    filterActive: query.packageFilter !== "all",
+    initialLoading,
+    load: async () => {
+      const response = await fetch(`/api/servers/${serverId}/packages`, { cache: "no-store" });
       if (!response.ok) {
-        setError(await actionErrorKey(response, "packages.action.error"));
-        return;
+        throw new Error("Could not refresh packages");
       }
-      router.refresh();
-    } catch {
-      setError(t("packages.action.error"));
-    } finally {
-      setPending(null);
-    }
-  }
+      return (await response.json()) as PackagesResponse;
+    },
+  });
+  const freshness = freshnessFor(data.packagesCheckedAt, now);
+  const visiblePackages =
+    query.packageFilter === "security"
+      ? data.packages.filter((entry) => entry.isSecurity)
+      : data.packages;
+  const messageKey = tableStateMessageKey("packages", state);
 
   return (
     <div className="space-y-4">
-      {rebootRequired ? (
-        <Alert>
-          <AlertTriangle aria-hidden="true" />
-          <AlertTitle>{t("packages.reboot.title")}</AlertTitle>
-          <AlertDescription>{t("packages.reboot.description")}</AlertDescription>
-        </Alert>
-      ) : null}
-
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <p className="text-muted-foreground text-sm">
-          {lastCheckedAt === null
-            ? t("packages.neverChecked")
-            : t("packages.lastChecked", { date: formatDateTime(lastCheckedAt, locale) })}
-        </p>
-        <div className="flex flex-wrap gap-2">
+      <form
+        action={`/servers/${serverId}`}
+        className="flex flex-col gap-3 rounded-xl border p-3 sm:flex-row sm:items-end"
+        method="get"
+      >
+        {serverDetailFormFields(query, "packages", ["packageFilter"]).map((field) => (
+          <input key={field.name} name={field.name} type="hidden" value={field.value} />
+        ))}
+        <div className="space-y-1 sm:w-56">
+          <Label htmlFor="package-filter">{t("serverDetail.packages.filter.label")}</Label>
+          <select
+            className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3"
+            defaultValue={query.packageFilter}
+            id="package-filter"
+            name="packageFilter"
+          >
+            {PACKAGE_FILTERS.map((value) => (
+              <option key={value} value={value}>
+                {t(`serverDetail.packages.filter.${value}`)}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex gap-2">
+          <Button type="submit">{t("serverDetail.packages.filter.apply")}</Button>
           <Button
-            disabled={pending !== null}
-            onClick={() => void run("check")}
+            render={
+              <Link
+                href={serverDetailHref(serverId, query, {
+                  tab: "packages",
+                  packageFilter: "all",
+                  page: 1,
+                })}
+              />
+            }
             type="button"
             variant="outline"
           >
-            <PackageSearch aria-hidden="true" />
-            {pending === "check" ? t("packages.checking") : t("packages.check")}
-          </Button>
-          <Button disabled={pending !== null} onClick={() => void run("apply")} type="button">
-            <RefreshCw aria-hidden="true" />
-            {pending === "apply" ? t("packages.applying") : t("packages.apply")}
+            {t("serverDetail.packages.filter.reset")}
           </Button>
         </div>
+        <div className="flex flex-1 items-center justify-end gap-2">
+          {refreshing && (
+            <span className="text-muted-foreground text-xs" role="status">
+              {t("serverDetail.packages.refreshing")}
+            </span>
+          )}
+          <Button disabled={refreshing} onClick={refresh} size="sm" type="button" variant="outline">
+            <RefreshCw aria-hidden="true" className={refreshing ? "animate-spin" : undefined} />
+            {t("serverDetail.packages.refresh")}
+          </Button>
+        </div>
+      </form>
+
+      <div className="flex flex-wrap gap-2">
+        <Badge variant={freshness === "fresh" ? "outline" : "secondary"}>
+          {freshness === "unknown" ? (
+            <CircleHelp aria-hidden="true" />
+          ) : (
+            <RotateCcw aria-hidden="true" />
+          )}
+          {t(`serverDetail.packages.freshness.${freshness}`)}
+        </Badge>
+        <Badge variant={data.rebootRequired ? "destructive" : "outline"}>
+          {data.rebootRequired ? (
+            <ShieldAlert aria-hidden="true" />
+          ) : (
+            <ShieldCheck aria-hidden="true" />
+          )}
+          {data.rebootRequired
+            ? t("serverDetail.packages.rebootRequired")
+            : t("serverDetail.packages.noRebootRequired")}
+        </Badge>
       </div>
 
-      {error !== null ? (
-        <p className="text-destructive text-sm" role="alert">
-          {t(error)}
-        </p>
-      ) : null}
+      <dl className="text-muted-foreground grid gap-2 text-sm sm:grid-cols-2">
+        <div>
+          <dt className="text-xs">{t("serverDetail.packages.lastSnapshot")}</dt>
+          <dd>{formatDateTime(data.packagesCheckedAt, locale, timezone)}</dd>
+        </div>
+        <div>
+          <dt className="text-xs">{t("serverDetail.packages.lastAptAttempt")}</dt>
+          <dd>{formatDateTime(data.lastAptCheckAt, locale, timezone)}</dd>
+        </div>
+      </dl>
 
-      <div className="rounded-xl border">
+      {freshness === "unknown" && (
+        <Alert>
+          <CircleHelp aria-hidden="true" />
+          <AlertDescription>{t("serverDetail.packages.unknown")}</AlertDescription>
+        </Alert>
+      )}
+
+      {freshness === "stale" && (
+        <Alert>
+          <RotateCcw aria-hidden="true" />
+          <AlertDescription>
+            {t("serverDetail.packages.stale", {
+              time: formatDateTime(data.packagesCheckedAt, locale, timezone),
+            })}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {state === "initial-loading" && (
+        <div aria-label={t("serverDetail.packages.loading")} className="space-y-2" role="status">
+          <p className="text-muted-foreground text-sm">{t("serverDetail.packages.loading")}</p>
+          <Skeleton className="h-8 w-full" />
+          <Skeleton className="h-8 w-full" />
+        </div>
+      )}
+
+      {state !== "ready" &&
+        state !== "initial-loading" &&
+        state !== "background-refresh" &&
+        !(state === "empty-registry" && freshness !== "fresh") && (
+          <Alert
+            variant={state === "error" || state === "error-with-data" ? "destructive" : "default"}
+          >
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {t(
+                  state === "empty-registry" && freshness !== "fresh"
+                    ? "serverDetail.packages.unknown"
+                    : (messageKey ?? "serverDetail.packages.error"),
+                )}
+              </span>
+              {(state === "error" || state === "error-with-data") && (
+                <Button onClick={refresh} size="sm" type="button" variant="outline">
+                  {t(tableStateRetryKey("packages"))}
+                </Button>
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
+
+      {state !== "initial-loading" && visiblePackages.length > 0 && (
         <Table>
+          <TableCaption className="sr-only">{t("serverDetail.packages.tableCaption")}</TableCaption>
           <TableHeader>
             <TableRow>
-              <TableHead>{t("packages.columns.package")}</TableHead>
-              <TableHead>{t("packages.columns.currentVersion")}</TableHead>
-              <TableHead>{t("packages.columns.newVersion")}</TableHead>
-              <TableHead>{t("packages.columns.security")}</TableHead>
-              <TableHead>{t("packages.columns.checkedAt")}</TableHead>
+              <TableHead>{t("serverDetail.packages.columns.package")}</TableHead>
+              <TableHead>{t("serverDetail.packages.columns.current")}</TableHead>
+              <TableHead>{t("serverDetail.packages.columns.new")}</TableHead>
+              <TableHead>{t("serverDetail.packages.columns.security")}</TableHead>
+              <TableHead>{t("serverDetail.packages.columns.checked")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {packages.length === 0 ? (
-              <TableRow>
-                <TableCell className="text-muted-foreground py-8 text-center" colSpan={5}>
-                  {t("packages.empty")}
+            {visiblePackages.map((entry) => (
+              <TableRow key={entry.package}>
+                <TableCell className="font-medium">{entry.package}</TableCell>
+                <TableCell className="font-mono text-xs">{entry.currentVersion}</TableCell>
+                <TableCell className="font-mono text-xs">{entry.newVersion}</TableCell>
+                <TableCell>
+                  {entry.isSecurity ? (
+                    <Badge variant="destructive">{t("serverDetail.packages.security")}</Badge>
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
+                </TableCell>
+                <TableCell className="text-xs">
+                  {formatDateTime(entry.checkedAt, locale, timezone)}
                 </TableCell>
               </TableRow>
-            ) : (
-              packages.map((row) => (
-                <TableRow key={row.package}>
-                  <TableCell className="font-medium">{row.package}</TableCell>
-                  <TableCell className="text-muted-foreground font-mono text-xs">
-                    {row.currentVersion === "" ? "—" : row.currentVersion}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs">{row.newVersion}</TableCell>
-                  <TableCell>
-                    {row.isSecurity ? (
-                      <Badge variant="destructive">{t("packages.security")}</Badge>
-                    ) : (
-                      <span className="text-muted-foreground">—</span>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">
-                    {formatDateTime(row.checkedAt, locale)}
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
+            ))}
           </TableBody>
         </Table>
-      </div>
+      )}
     </div>
   );
 }

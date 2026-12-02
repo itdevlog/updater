@@ -1,360 +1,600 @@
 "use client";
 
-import { X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState, useTransition } from "react";
-
+import { useEffect, useMemo, useState } from "react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import { Button, buttonVariants } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Table,
   TableBody,
+  TableCaption,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import type { JobKind, JobStatus } from "@/lib/domain/job";
-import { formatDuration, jobDuration } from "@/lib/jobs/format";
-import type { JobBatchProgress, JobListFilter, JobViewRow } from "@/lib/views/jobs";
+import { JobElapsed, JobStatusBadge } from "@/components/jobs/JobStatusBadge";
+import { JOB_KINDS, JOB_STATUSES, type JobResultItem } from "@/lib/domain/job";
 import { useI18n } from "@/lib/i18n/client";
-
-import { JobStatusBadge } from "./JobStatusBadge";
-
-const ALL = "__all__";
-
-const STATUSES: readonly JobStatus[] = [
-  "queued",
-  "running",
-  "succeeded",
-  "failed",
-  "cancelled",
-  "interrupted",
-];
-
-const KINDS: readonly JobKind[] = ["scan", "check", "apply", "apt_check", "apt_apply"];
-
-export interface JobTableServer {
-  id: string;
-  name: string;
-}
+import { formatDate } from "@/lib/i18n/config";
+import {
+  batchResultsNeedAttention,
+  jobItemStatusKey,
+  jobResultNeedsAttention,
+} from "@/lib/jobs/result-summary";
+import type { BatchItemOutcomeView, JobViewRow } from "@/lib/views/jobs";
+import { batchProgressShouldPoll } from "@/lib/views/jobs";
+import type { BatchOutcome } from "@/lib/db/repositories/jobs";
 
 export interface JobTableProps {
   rows: JobViewRow[];
   total: number;
   page: number;
-  limit: number;
-  filter: JobListFilter;
-  servers: JobTableServer[];
-  batchProgress: JobBatchProgress | null;
+  pageSize: 50 | 100;
+  timezone: string;
+  batchCounts?: Record<string, number>;
+  batchItems?: JobResultItem[];
+  batchOutcomeCounts?: Record<BatchOutcome, number>;
+  batchItemOutcomes?: BatchItemOutcomeView[];
+  batchHasWarnings?: boolean;
+  filters: {
+    status?: string;
+    kind?: string;
+    batchId?: string;
+    serverId?: string;
+  };
 }
 
-function filterHref(filter: JobListFilter, page: number): string {
-  const params = new URLSearchParams();
-  if (filter.status !== undefined) params.set("status", filter.status);
-  if (filter.kind !== undefined) params.set("kind", filter.kind);
-  if (filter.serverId !== undefined) params.set("serverId", filter.serverId);
-  if (filter.batchId !== undefined) params.set("batchId", filter.batchId);
-  if (page > 1) params.set("page", String(page));
-
-  const query = params.toString();
-  return query === "" ? "/jobs" : `/jobs?${query}`;
+interface ApiJobBody {
+  outcome?: string;
+  job?: { id: string; status: string; cancelRequestedAt: number | null };
 }
 
 export function JobTable({
   rows,
   total,
   page,
-  limit,
-  filter,
-  servers,
-  batchProgress,
+  pageSize,
+  timezone,
+  batchCounts: wholeBatchCounts,
+  batchItems: wholeBatchItems,
+  batchOutcomeCounts,
+  batchItemOutcomes,
+  batchHasWarnings,
+  filters,
 }: JobTableProps) {
-  const { locale, t } = useI18n();
+  const { t, locale } = useI18n();
   const router = useRouter();
-  const [pending, startTransition] = useTransition();
-  const [now, setNow] = useState<number | null>(null);
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const batchNeedsAttention = useMemo(() => {
+    if (batchHasWarnings !== undefined) {
+      return batchHasWarnings;
+    }
 
-  useEffect(() => {
-    // Deliberately updated from timers, not during render: the server-rendered
-    // elapsed time and the hydrated one then never disagree.
-    const initial = setTimeout(() => setNow(Date.now()), 0);
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => {
-      clearTimeout(initial);
-      clearInterval(timer);
-    };
-  }, []);
+    return batchResultsNeedAttention(rows.map((row) => row.result));
+  }, [batchHasWarnings, rows]);
+  const batchItems = useMemo(
+    () => wholeBatchItems ?? rows.flatMap((row) => row.result?.items ?? []),
+    [rows, wholeBatchItems],
+  );
+  const batchCounts = useMemo(() => {
+    if (wholeBatchCounts !== undefined) {
+      return Object.entries(wholeBatchCounts);
+    }
 
-  const dateFormatter = useMemo(
-    () =>
-      new Intl.DateTimeFormat(locale === "ru" ? "ru-RU" : "en-US", {
-        dateStyle: "medium",
-        timeStyle: "short",
-        timeZone: "UTC",
-      }),
-    [locale],
+    const counts = new Map<string, number>();
+
+    for (const row of rows) {
+      counts.set(row.status, (counts.get(row.status) ?? 0) + 1);
+    }
+
+    return [...counts.entries()];
+  }, [rows, wholeBatchCounts]);
+  const pollBatch = batchProgressShouldPoll(
+    filters.batchId,
+    wholeBatchCounts === undefined ? rows.map((row) => row.status) : Object.keys(wholeBatchCounts),
   );
 
-  const pages = Math.max(1, Math.ceil(total / limit));
-  const hasFilter =
-    filter.status !== undefined ||
-    filter.kind !== undefined ||
-    filter.serverId !== undefined ||
-    filter.batchId !== undefined;
-  const finishedPercent =
-    batchProgress !== null && batchProgress.total > 0
-      ? Math.round((batchProgress.finished / batchProgress.total) * 100)
-      : 0;
+  useEffect(() => {
+    if (!pollBatch) {
+      return;
+    }
 
-  const statusItems = [
-    { label: t("jobs.filter.allStatuses"), value: ALL },
-    ...STATUSES.map((value) => ({ label: t(`jobs.status.${value}`), value })),
-  ];
-  const kindItems = [
-    { label: t("jobs.filter.allKinds"), value: ALL },
-    ...KINDS.map((value) => ({ label: t(`jobs.kind.${value}`), value })),
-  ];
-  const serverItems = [
-    { label: t("jobs.filter.allServers"), value: ALL },
-    ...servers.map((server) => ({ label: server.name, value: server.id })),
-  ];
+    const timer = setInterval(() => router.refresh(), 5_000);
 
-  function navigate(next: JobListFilter, nextPage = 1): void {
-    startTransition(() => {
-      router.push(filterHref(next, nextPage));
-    });
-  }
+    return () => clearInterval(timer);
+  }, [pollBatch, router]);
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
-        <Select
-          items={statusItems}
-          onValueChange={(value) =>
-            navigate({
-              ...filter,
-              status: value === null || value === ALL ? undefined : (value as JobStatus),
-            })
-          }
-          value={filter.status ?? ALL}
-        >
-          <SelectTrigger aria-label={t("jobs.filter.status")} className="w-full lg:w-44">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {statusItems.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select
-          items={kindItems}
-          onValueChange={(value) =>
-            navigate({
-              ...filter,
-              kind: value === null || value === ALL ? undefined : (value as JobKind),
-            })
-          }
-          value={filter.kind ?? ALL}
-        >
-          <SelectTrigger aria-label={t("jobs.filter.kind")} className="w-full lg:w-44">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {kindItems.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select
-          items={serverItems}
-          onValueChange={(value) =>
-            navigate({
-              ...filter,
-              serverId: value === null || value === ALL ? undefined : value,
-            })
-          }
-          value={filter.serverId ?? ALL}
-        >
-          <SelectTrigger aria-label={t("jobs.filter.server")} className="w-full lg:w-56">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {serverItems.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <span className="text-muted-foreground text-sm lg:ml-auto">
-          {t("jobs.count", { count: total })}
-        </span>
-      </div>
-
-      {filter.batchId !== undefined ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2">
-          <Badge variant="secondary">
-            {t("jobs.batch.filter")}:{" "}
-            <span className="font-mono text-xs">{filter.batchId.slice(0, 10)}</span>
-          </Badge>
-          {batchProgress !== null ? (
-            <>
-              <span className="bg-muted h-1.5 w-32 overflow-hidden rounded-full">
-                <span
-                  className="bg-primary block h-full rounded-full transition-[width]"
-                  style={{ width: `${finishedPercent}%` }}
-                />
-              </span>
-              <span className="text-muted-foreground text-xs">
-                {t("jobs.batch.progress", {
-                  finished: batchProgress.finished,
-                  total: batchProgress.total,
-                })}
-              </span>
-            </>
-          ) : null}
-          <Button
-            aria-label={t("jobs.batch.clear")}
-            className="ml-auto"
-            onClick={() => navigate({ ...filter, batchId: undefined })}
-            size="icon-xs"
-            type="button"
-            variant="ghost"
+      <form
+        action="/jobs"
+        className="flex flex-col gap-3 rounded-xl border p-3 sm:flex-row sm:items-end"
+        method="get"
+      >
+        {filters.serverId !== undefined && (
+          <input name="serverId" type="hidden" value={filters.serverId} />
+        )}
+        <div className="flex-1 space-y-1">
+          <Label htmlFor="job-filter-batch">{t("jobs.filters.batch")}</Label>
+          <Input
+            defaultValue={filters.batchId ?? ""}
+            id="job-filter-batch"
+            name="batchId"
+            placeholder={t("jobs.filters.batchPlaceholder")}
+            type="search"
+          />
+        </div>
+        <div className="space-y-1 sm:w-44">
+          <Label htmlFor="job-filter-status">{t("jobs.filters.status")}</Label>
+          <select
+            className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3"
+            defaultValue={filters.status ?? ""}
+            id="job-filter-status"
+            name="status"
           >
-            <X aria-hidden="true" />
+            <option value="">{t("jobs.filters.allStatuses")}</option>
+            {JOB_STATUSES.map((status) => (
+              <option key={status} value={status}>
+                {t(`jobs.status.${status}`)}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="space-y-1 sm:w-44">
+          <Label htmlFor="job-filter-kind">{t("jobs.filters.kind")}</Label>
+          <select
+            className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3"
+            defaultValue={filters.kind ?? ""}
+            id="job-filter-kind"
+            name="kind"
+          >
+            <option value="">{t("jobs.filters.allKinds")}</option>
+            {JOB_KINDS.map((kind) => (
+              <option key={kind} value={kind}>
+                {t(`jobs.kind.${kind}`)}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="space-y-1 sm:w-32">
+          <Label htmlFor="job-filter-page-size">{t("jobs.pageSize")}</Label>
+          <select
+            className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3"
+            defaultValue={String(pageSize)}
+            id="job-filter-page-size"
+            name="pageSize"
+          >
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </div>
+        <div className="flex gap-2">
+          <Button type="submit">{t("jobs.filters.apply")}</Button>
+          <Button render={<Link href="/jobs" />} type="button" variant="outline">
+            {t("jobs.filters.reset")}
           </Button>
         </div>
-      ) : null}
+      </form>
 
-      <div className="rounded-xl border">
+      {filters.batchId !== undefined && filters.batchId.length > 0 && (
+        <section className="space-y-3 rounded-xl border p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-medium">{t("jobs.batch.title")}</h2>
+              <p className="text-muted-foreground font-mono text-xs">{filters.batchId}</p>
+            </div>
+            <span className="text-muted-foreground text-sm">
+              {t("jobs.count", { count: total })}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {batchCounts.map(([status, count]) => (
+              <Badge key={status} variant="outline">
+                {t(`jobs.status.${knownStatus(status)}`)}: {count}
+              </Badge>
+            ))}
+          </div>
+
+          {batchOutcomeCounts !== undefined && (
+            <div className="space-y-2">
+              <h3 className="text-sm font-medium">{t("jobs.batch.requestedOutcomes")}</h3>
+              <div className="flex flex-wrap gap-2">
+                {(Object.keys(batchOutcomeCounts) as BatchOutcome[]).map((outcome) => (
+                  <Badge key={outcome} variant={outcome === "failed" ? "destructive" : "outline"}>
+                    {t(`serviceDetail.bulk.outcome.${outcome}`)}: {batchOutcomeCounts[outcome]}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {batchItemOutcomes !== undefined && batchItemOutcomes.length > 0 && (
+            <div className="space-y-2">
+              <h3 className="text-sm font-medium">{t("jobs.batch.perItemOutcomes")}</h3>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("jobs.columns.service")}</TableHead>
+                    <TableHead>{t("jobs.batch.outcome")}</TableHead>
+                    <TableHead>{t("jobs.result.itemError")}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {batchItemOutcomes.map((item) => (
+                    <TableRow key={`${item.serviceId}-${item.outcome}`}>
+                      <TableCell className="font-mono text-xs">{item.serviceId}</TableCell>
+                      <TableCell>{t(`serviceDetail.bulk.outcome.${item.outcome}`)}</TableCell>
+                      <TableCell className="max-w-96 text-xs whitespace-normal">
+                        {item.errorMessage ?? item.errorCode ?? "—"}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+
+          {batchNeedsAttention && (
+            <Alert variant="destructive">
+              <AlertDescription>{t("jobs.result.partialWarning")}</AlertDescription>
+            </Alert>
+          )}
+
+          <details>
+            <summary className="cursor-pointer text-sm font-medium">
+              {t("jobs.batch.perItem")}
+            </summary>
+            {batchItems.length === 0 ? (
+              <p className="text-muted-foreground mt-2 text-sm">{t("jobs.batch.noItems")}</p>
+            ) : (
+              <div className="mt-2">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t("jobs.columns.service")}</TableHead>
+                      <TableHead>{t("jobs.result.itemStatus")}</TableHead>
+                      <TableHead>{t("jobs.result.itemError")}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {batchItems.map((item, index) => (
+                      <TableRow key={`${item.serviceId}-${index}`}>
+                        <TableCell className="font-mono text-xs">{item.serviceId}</TableCell>
+                        <TableCell>{t(jobItemStatusKey(item.status))}</TableCell>
+                        <TableCell className="max-w-96 text-xs whitespace-normal">
+                          {item.errorMessage ?? item.errorCode ?? "—"}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </details>
+        </section>
+      )}
+
+      {rows.length === 0 ? (
+        <p className="text-muted-foreground rounded-xl border p-8 text-center text-sm">
+          {total === 0 ? t("jobs.empty") : t("jobs.filterEmpty")}
+        </p>
+      ) : (
         <Table>
+          <TableCaption className="sr-only">{t("jobs.tableCaption")}</TableCaption>
           <TableHeader>
             <TableRow>
               <TableHead>{t("jobs.columns.id")}</TableHead>
-              <TableHead>{t("jobs.columns.status")}</TableHead>
               <TableHead>{t("jobs.columns.kind")}</TableHead>
               <TableHead>{t("jobs.columns.server")}</TableHead>
               <TableHead>{t("jobs.columns.service")}</TableHead>
+              <TableHead>{t("jobs.columns.status")}</TableHead>
               <TableHead>{t("jobs.columns.created")}</TableHead>
               <TableHead>{t("jobs.columns.duration")}</TableHead>
-              <TableHead>{t("jobs.columns.batch")}</TableHead>
+              <TableHead>{t("jobs.columns.result")}</TableHead>
               <TableHead className="text-right">{t("jobs.columns.actions")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows.length === 0 ? (
-              <TableRow>
-                <TableCell className="text-muted-foreground py-8 text-center" colSpan={9}>
-                  {hasFilter ? t("jobs.noResults") : t("jobs.empty")}
+            {rows.map((row) => (
+              <TableRow key={row.id}>
+                <TableCell>
+                  <Link
+                    className="font-mono text-xs underline-offset-4 hover:underline"
+                    href={`/jobs/${row.id}`}
+                  >
+                    {row.id}
+                  </Link>
+                </TableCell>
+                <TableCell>{t(`jobs.kind.${knownKind(row.kind)}`)}</TableCell>
+                <TableCell>{row.serverName ?? row.serverId}</TableCell>
+                <TableCell>{row.serviceName ?? row.serviceId ?? "—"}</TableCell>
+                <TableCell>
+                  <JobStatusBadge
+                    cancelRequested={row.cancelRequestedAt !== null}
+                    status={row.status}
+                  />
+                </TableCell>
+                <TableCell className="text-xs">
+                  {formatDate(row.createdAt, locale, timezone)}
+                </TableCell>
+                <TableCell>
+                  {row.startedAt === null ? (
+                    <span className="text-muted-foreground">—</span>
+                  ) : (
+                    <JobElapsed
+                      finishedAt={row.finishedAt}
+                      startedAt={row.startedAt}
+                      status={row.status}
+                    />
+                  )}
+                </TableCell>
+                <TableCell className="max-w-72 text-xs whitespace-normal">
+                  {resultLabel(row, t)}
+                </TableCell>
+                <TableCell>
+                  <div className="flex justify-end gap-2">
+                    <Button render={<Link href={`/jobs/${row.id}`} />} size="sm" variant="ghost">
+                      {t("jobs.actions.open")}
+                    </Button>
+                    <JobActions job={row} />
+                  </div>
                 </TableCell>
               </TableRow>
-            ) : (
-              rows.map((row) => {
-                const durationMs =
-                  row.finishedAt !== null
-                    ? jobDuration(row.startedAt, row.finishedAt, row.finishedAt)
-                    : now === null
-                      ? null
-                      : jobDuration(row.startedAt, null, now);
-                const duration = durationMs === null ? "—" : formatDuration(durationMs, t);
-
-                return (
-                  <TableRow key={row.id}>
-                    <TableCell>
-                      <Link
-                        className="font-mono text-xs underline-offset-4 hover:underline"
-                        href={`/jobs/${row.id}`}
-                      >
-                        {row.id.slice(0, 8)}
-                      </Link>
-                    </TableCell>
-                    <TableCell>
-                      <JobStatusBadge status={row.status as JobStatus} />
-                    </TableCell>
-                    <TableCell>{t(`jobs.kind.${row.kind}`)}</TableCell>
-                    <TableCell>{row.serverName ?? row.serverId.slice(0, 8)}</TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {row.serviceName ??
-                        (row.serviceId === null ? "—" : row.serviceId.slice(0, 8))}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {dateFormatter.format(row.createdAt)}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">{duration}</TableCell>
-                    <TableCell>
-                      {row.batchId === null ? (
-                        <span className="text-muted-foreground">—</span>
-                      ) : (
-                        <button
-                          className="font-mono text-xs underline-offset-4 hover:underline"
-                          onClick={() => navigate({ ...filter, batchId: row.batchId ?? undefined })}
-                          type="button"
-                        >
-                          {row.batchProgress === null
-                            ? row.batchId.slice(0, 8)
-                            : t("jobs.batch.progress", {
-                                finished: row.batchProgress.finished,
-                                total: row.batchProgress.total,
-                              })}
-                        </button>
-                      )}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <Link
-                        className={buttonVariants({ size: "sm", variant: "outline" })}
-                        href={`/jobs/${row.id}`}
-                      >
-                        {t("jobs.view")}
-                      </Link>
-                    </TableCell>
-                  </TableRow>
-                );
-              })
-            )}
+            ))}
           </TableBody>
         </Table>
-      </div>
+      )}
 
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-muted-foreground text-sm">{t("jobs.page", { page, pages })}</span>
-        <span className="flex gap-2">
-          <Button
-            disabled={pending || page <= 1}
-            onClick={() => navigate(filter, page - 1)}
-            size="sm"
-            type="button"
-            variant="outline"
-          >
-            {t("jobs.previous")}
-          </Button>
-          <Button
-            disabled={pending || page >= pages}
-            onClick={() => navigate(filter, page + 1)}
-            size="sm"
-            type="button"
-            variant="outline"
-          >
-            {t("jobs.next")}
-          </Button>
+      <nav
+        aria-label={t("jobs.pagination.pageOf", { page, pages })}
+        className="flex items-center justify-between gap-2"
+      >
+        <span className="text-muted-foreground text-sm">
+          {t("jobs.pagination.pageOf", { page, pages })}
         </span>
-      </div>
+        <span className="flex gap-2">
+          {page > 1 ? (
+            <Button
+              render={<Link href={jobsHref(filters, page - 1, pageSize)} />}
+              size="sm"
+              variant="outline"
+            >
+              {t("jobs.pagination.previous")}
+            </Button>
+          ) : (
+            <Button disabled size="sm" variant="outline">
+              {t("jobs.pagination.previous")}
+            </Button>
+          )}
+          {page < pages ? (
+            <Button
+              render={<Link href={jobsHref(filters, page + 1, pageSize)} />}
+              size="sm"
+              variant="outline"
+            >
+              {t("jobs.pagination.next")}
+            </Button>
+          ) : (
+            <Button disabled size="sm" variant="outline">
+              {t("jobs.pagination.next")}
+            </Button>
+          )}
+        </span>
+      </nav>
     </div>
   );
+}
+
+export interface JobActionTarget {
+  id: string;
+  kind: string;
+  status: string;
+  serverId: string;
+  serviceId: string | null;
+  cancelRequestedAt: number | null;
+}
+
+/**
+ * Cancellation follows the domain policy: queued jobs of every kind are
+ * cancellable, running apply is not, and running read-only jobs only receive a
+ * cancellation request. Apply retries require a new preview.
+ */
+export function JobActions({ job }: { job: JobActionTarget }) {
+  const { t } = useI18n();
+  const router = useRouter();
+  const [override, setOverride] = useState<{
+    status: string;
+    cancelRequestedAt: number | null;
+  } | null>(null);
+  const [busy, setBusy] = useState<"cancel" | "retry" | null>(null);
+  const [errorKey, setErrorKey] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ key: string; jobId?: string } | null>(null);
+
+  const status = override?.status ?? job.status;
+  const cancelRequestedAt = override?.cancelRequestedAt ?? job.cancelRequestedAt;
+  const terminal = isTerminal(status);
+  const apply = isApply(job.kind);
+  const canCancel = !terminal && (status === "queued" || (status === "running" && !apply));
+  const cancelReason = apply && status === "running" ? t("jobs.cancel.runningApply") : null;
+
+  async function cancel(): Promise<void> {
+    setBusy("cancel");
+    setErrorKey(null);
+    setNotice(null);
+
+    try {
+      const response = await fetch(`/api/jobs/${job.id}/cancel`, { method: "POST" });
+      if (!response.ok) {
+        const code = await readErrorCode(response);
+        setErrorKey(code === undefined ? "jobs.cancel.error" : `errors.${code}`);
+        return;
+      }
+
+      const body = (await response.json()) as ApiJobBody;
+      if (body.job !== undefined) {
+        setOverride({
+          status: body.job.status,
+          cancelRequestedAt: body.job.cancelRequestedAt,
+        });
+      }
+      router.refresh();
+    } catch {
+      setErrorKey("jobs.cancel.error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function retry(): Promise<void> {
+    setBusy("retry");
+    setErrorKey(null);
+    setNotice(null);
+
+    try {
+      const response = await fetch(`/api/jobs/${job.id}/retry`, { method: "POST" });
+      if (!response.ok) {
+        const code = await readErrorCode(response);
+        setErrorKey(code === undefined ? "jobs.retry.error" : `errors.${code}`);
+        return;
+      }
+
+      const body = (await response.json()) as ApiJobBody;
+      if (body.outcome === "duplicate") {
+        setNotice({
+          key: "jobs.retry.duplicate",
+          ...(body.job === undefined ? {} : { jobId: body.job.id }),
+        });
+        return;
+      }
+
+      if (body.job !== undefined) {
+        router.push(`/jobs/${body.job.id}`);
+      }
+      router.refresh();
+    } catch {
+      setErrorKey("jobs.retry.error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <span className="flex gap-1">
+        {!terminal && (
+          <Button
+            disabled={!canCancel || busy !== null}
+            onClick={cancel}
+            size="sm"
+            title={cancelReason ?? undefined}
+            type="button"
+            variant="outline"
+          >
+            {busy === "cancel" || cancelRequestedAt !== null
+              ? t("jobs.actions.cancelling")
+              : t("jobs.actions.cancel")}
+          </Button>
+        )}
+        {cancelReason !== null && (
+          <span className="text-muted-foreground max-w-48 text-right text-xs">{cancelReason}</span>
+        )}
+        {terminal && !apply && (
+          <Button
+            disabled={busy !== null}
+            onClick={retry}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
+            {busy === "retry" ? t("jobs.actions.retrying") : t("jobs.actions.retry")}
+          </Button>
+        )}
+        {terminal && apply && (
+          <span className="text-muted-foreground max-w-64 text-right text-xs">
+            {t("jobs.retry.newPreview")}
+          </span>
+        )}
+      </span>
+      {notice !== null && (
+        <span className="text-muted-foreground max-w-64 text-right text-xs" role="status">
+          {t(notice.key)}
+          {notice.jobId === undefined ? null : (
+            <>
+              {" "}
+              <Link className="underline underline-offset-4" href={`/jobs/${notice.jobId}`}>
+                {t("jobs.retry.openExisting")}
+              </Link>
+            </>
+          )}
+        </span>
+      )}
+      {errorKey !== null && (
+        <span className="text-destructive text-xs" role="alert">
+          {t(errorKey)}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function resultLabel(
+  row: JobViewRow,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+): string {
+  if (row.errorCode !== null) {
+    return t(`errors.${row.errorCode}`);
+  }
+  if (jobResultNeedsAttention(row.result)) {
+    return t("jobs.batch.warning");
+  }
+  if (row.result?.remoteChange !== undefined) {
+    return `${t("jobs.result.remoteChange")}: ${t(
+      `jobs.result.remoteChange.${row.result.remoteChange}`,
+    )}`;
+  }
+
+  return "—";
+}
+
+function knownStatus(status: string): string {
+  return JOB_STATUSES.includes(status as (typeof JOB_STATUSES)[number]) ? status : "unknown";
+}
+
+function knownKind(kind: string): string {
+  return JOB_KINDS.includes(kind as (typeof JOB_KINDS)[number]) ? kind : "check";
+}
+
+function isApply(kind: string): boolean {
+  return kind === "apply" || kind === "apt_apply";
+}
+
+function isTerminal(status: string): boolean {
+  return ["succeeded", "failed", "interrupted", "cancelled"].includes(status);
+}
+
+function jobsHref(filters: JobTableProps["filters"], page: number, pageSize: 50 | 100): string {
+  const params = new URLSearchParams();
+  if (filters.status !== undefined) params.set("status", filters.status);
+  if (filters.kind !== undefined) params.set("kind", filters.kind);
+  if (filters.batchId !== undefined) params.set("batchId", filters.batchId);
+  if (filters.serverId !== undefined) params.set("serverId", filters.serverId);
+  params.set("page", String(page));
+  params.set("pageSize", String(pageSize));
+
+  return `/jobs?${params.toString()}`;
+}
+
+async function readErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const body = (await response.json()) as { error?: { code?: string } };
+    return typeof body.error?.code === "string" ? body.error.code : undefined;
+  } catch {
+    return undefined;
+  }
 }

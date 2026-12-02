@@ -1,5 +1,4 @@
-import { desc } from "drizzle-orm";
-import { nanoid } from "nanoid";
+import { sql } from "drizzle-orm";
 import {
   index,
   integer,
@@ -9,27 +8,22 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
-const primaryId = () =>
-  text("id")
-    .primaryKey()
-    .$defaultFn(() => nanoid());
-
-const createdAtColumn = (name = "createdAt") =>
-  integer(name)
-    .notNull()
-    .$defaultFn(() => Date.now());
-
+/**
+ * All identifiers are nanoid strings (21 characters), timestamps are integer
+ * epoch milliseconds in UTC, booleans are stored as INTEGER 0/1, and JSON
+ * payloads are stored as TEXT.
+ */
 export const servers = sqliteTable(
   "servers",
   {
-    id: primaryId(),
+    id: text("id").primaryKey(),
     name: text("name").notNull(),
     host: text("host").notNull(),
     port: integer("port").notNull().default(22),
     username: text("username").notNull(),
     keyFile: text("keyFile").notNull(),
     hostKeyFingerprint: text("hostKeyFingerprint"),
-    tags: text("tags", { mode: "json" }).$type<string[]>().notNull().default([]),
+    tags: text("tags").notNull().default("[]"),
     osName: text("osName"),
     osVersion: text("osVersion"),
     dockerVersion: text("dockerVersion"),
@@ -42,12 +36,17 @@ export const servers = sqliteTable(
     packagesCheckedAt: integer("packagesCheckedAt"),
     rebootRequired: integer("rebootRequired", { mode: "boolean" }).notNull().default(false),
     lastCheckAt: integer("lastCheckAt"),
+    lastCheckCompletedAt: integer("lastCheckCompletedAt"),
+    lastCheckErrorAt: integer("lastCheckErrorAt"),
     lastAptCheckAt: integer("lastAptCheckAt"),
-    createdAt: createdAtColumn(),
-    updatedAt: createdAtColumn("updatedAt"),
+    lastAptCompletedAt: integer("lastAptCompletedAt"),
+    lastAptErrorAt: integer("lastAptErrorAt"),
+    lastSuccessfulCheckAt: integer("lastSuccessfulCheckAt"),
+    createdAt: integer("createdAt").notNull(),
+    updatedAt: integer("updatedAt").notNull(),
   },
   (table) => [
-    uniqueIndex("servers_host_port_username_uq").on(table.host, table.port, table.username),
+    uniqueIndex("servers_host_port_username_unique").on(table.host, table.port, table.username),
     index("servers_status_idx").on(table.status),
   ],
 );
@@ -55,7 +54,7 @@ export const servers = sqliteTable(
 export const services = sqliteTable(
   "services",
   {
-    id: primaryId(),
+    id: text("id").primaryKey(),
     serverId: text("serverId")
       .notNull()
       .references(() => servers.id, { onDelete: "cascade" }),
@@ -65,6 +64,7 @@ export const services = sqliteTable(
     path: text("path"),
     config: text("config").notNull().default("{}"),
     state: text("state").notNull().default("discovered"),
+    previousState: text("previousState"),
     status: text("status").notNull().default("unknown"),
     currentVersion: text("currentVersion"),
     availableVersion: text("availableVersion"),
@@ -72,11 +72,11 @@ export const services = sqliteTable(
     lastCheckedAt: integer("lastCheckedAt"),
     lastAppliedAt: integer("lastAppliedAt"),
     lastError: text("lastError"),
-    createdAt: createdAtColumn(),
-    updatedAt: createdAtColumn("updatedAt"),
+    createdAt: integer("createdAt").notNull(),
+    updatedAt: integer("updatedAt").notNull(),
   },
   (table) => [
-    uniqueIndex("services_server_type_identifier_uq").on(
+    uniqueIndex("services_server_type_identifier_unique").on(
       table.serverId,
       table.type,
       table.identifier,
@@ -89,7 +89,7 @@ export const services = sqliteTable(
 export const serviceChecks = sqliteTable(
   "service_checks",
   {
-    id: primaryId(),
+    id: text("id").primaryKey(),
     serviceId: text("serviceId")
       .notNull()
       .references(() => services.id, { onDelete: "cascade" }),
@@ -100,7 +100,7 @@ export const serviceChecks = sqliteTable(
     details: text("details").notNull().default("{}"),
   },
   (table) => [
-    index("service_checks_service_checked_idx").on(table.serviceId, desc(table.checkedAt)),
+    index("service_checks_service_checked_idx").on(table.serviceId, sql`${table.checkedAt} desc`),
   ],
 );
 
@@ -125,7 +125,7 @@ export const packageUpdates = sqliteTable(
 export const jobs = sqliteTable(
   "jobs",
   {
-    id: primaryId(),
+    id: text("id").primaryKey(),
     kind: text("kind").notNull(),
     serverId: text("serverId")
       .notNull()
@@ -133,7 +133,7 @@ export const jobs = sqliteTable(
     serviceId: text("serviceId").references(() => services.id, { onDelete: "set null" }),
     batchId: text("batchId"),
     status: text("status").notNull().default("queued"),
-    createdAt: createdAtColumn(),
+    createdAt: integer("createdAt").notNull(),
     startedAt: integer("startedAt"),
     finishedAt: integer("finishedAt"),
     exitCode: integer("exitCode"),
@@ -141,12 +141,42 @@ export const jobs = sqliteTable(
     errorMessage: text("errorMessage"),
     logBytes: integer("logBytes").notNull().default(0),
     createdBy: text("createdBy").notNull().default("user"),
+    cancelRequestedAt: integer("cancelRequestedAt"),
+    payload: text("payload"),
+    result: text("result"),
   },
   (table) => [
     index("jobs_status_created_idx").on(table.status, table.createdAt),
-    index("jobs_server_created_idx").on(table.serverId, desc(table.createdAt)),
-    index("jobs_service_created_idx").on(table.serviceId, desc(table.createdAt)),
+    index("jobs_server_created_idx").on(table.serverId, sql`${table.createdAt} desc`),
+    index("jobs_service_created_idx").on(table.serviceId, sql`${table.createdAt} desc`),
     index("jobs_batch_idx").on(table.batchId),
+  ],
+);
+
+/**
+ * One row per item requested by a bulk action. The ledger outlives the
+ * immediate HTTP response so `/jobs?batchId=` can show created, skipped,
+ * unsupported and failed outcomes consistently across pages.
+ */
+export const batchItems = sqliteTable(
+  "batch_items",
+  {
+    id: text("id").primaryKey(),
+    batchId: text("batchId").notNull(),
+    position: integer("position").notNull(),
+    // Deliberately not a FK: the ledger must retain requested ids that no
+    // longer exist. Explicit cleanup runs when a service/server is deleted.
+    serviceId: text("serviceId").notNull(),
+    outcome: text("outcome").notNull(),
+    jobId: text("jobId"),
+    errorCode: text("errorCode"),
+    errorMessage: text("errorMessage"),
+    createdAt: integer("createdAt").notNull(),
+  },
+  (table) => [
+    uniqueIndex("batch_items_batch_position_unique").on(table.batchId, table.position),
+    index("batch_items_batch_idx").on(table.batchId),
+    index("batch_items_service_idx").on(table.serviceId),
   ],
 );
 
@@ -159,23 +189,26 @@ export const jobLogs = sqliteTable(
     seq: integer("seq").notNull(),
     stream: text("stream").notNull(),
     chunk: text("chunk").notNull(),
-    createdAt: createdAtColumn(),
+    createdAt: integer("createdAt").notNull(),
   },
-  (table) => [primaryKey({ columns: [table.jobId, table.seq] })],
+  (table) => [
+    primaryKey({ columns: [table.jobId, table.seq] }),
+    index("job_logs_job_seq_idx").on(table.jobId, table.seq),
+  ],
 );
 
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
-  updatedAt: integer("updatedAt")
-    .notNull()
-    .$defaultFn(() => Date.now()),
+  updatedAt: integer("updatedAt").notNull(),
 });
 
 export type ServerRow = typeof servers.$inferSelect;
+export type NewServerRow = typeof servers.$inferInsert;
 export type ServiceRow = typeof services.$inferSelect;
-export type ServiceCheckRow = typeof serviceChecks.$inferSelect;
-export type PackageUpdateRow = typeof packageUpdates.$inferSelect;
 export type JobRow = typeof jobs.$inferSelect;
 export type JobLogRow = typeof jobLogs.$inferSelect;
-export type SettingRow = typeof settings.$inferSelect;
+export type PackageUpdateRow = typeof packageUpdates.$inferSelect;
+export type ServiceCheckRow = typeof serviceChecks.$inferSelect;
+export type BatchItemRow = typeof batchItems.$inferSelect;
+export type SettingsRow = typeof settings.$inferSelect;

@@ -1,23 +1,14 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
-function digest(value: string): Buffer {
-  return createHash("sha256").update(value, "utf8").digest();
-}
+const PASSWORD_HASH = "sha256";
 
 /**
- * Compares a submitted password with the configured one in constant time.
- *
- * Both values are hashed with SHA-256 first so the comparison always runs on
- * equally sized buffers, even when the inputs have different lengths. The
- * length check is kept as a defensive guard around `timingSafeEqual`.
+ * Compares passwords in constant time. Both values are hashed first so the
+ * comparison never depends on the submitted password length.
  */
 export function verifyPassword(input: string, expected: string): boolean {
-  const inputDigest = digest(input);
-  const expectedDigest = digest(expected);
-
-  if (inputDigest.length !== expectedDigest.length) {
-    return false;
-  }
+  const inputDigest = createHash(PASSWORD_HASH).update(input, "utf8").digest();
+  const expectedDigest = createHash(PASSWORD_HASH).update(expected, "utf8").digest();
 
   return timingSafeEqual(inputDigest, expectedDigest);
 }

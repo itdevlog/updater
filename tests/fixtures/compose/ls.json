@@ -1,0 +1,12 @@
+[
+  {
+    "Name": "demo",
+    "Status": "running(2)",
+    "ConfigFiles": "/srv/demo/compose.yml,/srv/demo/compose.override.yml"
+  },
+  {
+    "Name": "edge-api",
+    "Status": "exited(1)",
+    "ConfigFiles": "/opt/edge api/docker-compose.yaml"
+  }
+]

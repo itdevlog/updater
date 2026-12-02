@@ -1,31 +1,23 @@
-import type { NextResponse } from "next/server";
-
-import { jsonError, jsonOk, toErrorResponse } from "@/lib/api/response";
-import { getDb } from "@/lib/db";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
 import { listPackageUpdates } from "@/lib/db/repositories/packages";
 import { getServer } from "@/lib/db/repositories/servers";
+import { UpdaterError } from "@/lib/errors";
+import { getServerRouteContext } from "@/lib/servers/api";
+import { serverIdSchema } from "@/lib/validation/server";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
+export const GET = apiHandler({ params: serverIdSchema }, async ({ params }) => {
+  const { db } = getServerRouteContext();
+  const server = getServer(db, params.id);
 
-export interface ServerPackagesRouteContext {
-  params: Promise<{ id: string }>;
-}
-
-/** Returns the latest stored apt update snapshot for one server. */
-export async function GET(
-  _request: Request,
-  context: ServerPackagesRouteContext,
-): Promise<NextResponse> {
-  try {
-    const { id } = await context.params;
-    const db = getDb();
-    if (getServer(db, id) === undefined) {
-      return jsonError("NOT_FOUND", "Server not found", 404);
-    }
-
-    return jsonOk({ packages: listPackageUpdates(db, id) });
-  } catch (error) {
-    return toErrorResponse(error);
+  if (server === undefined) {
+    throw new UpdaterError("NOT_FOUND", `Server ${params.id} not found`);
   }
-}
+
+  return jsonOk({
+    packages: listPackageUpdates(db, server.id),
+    packagesCheckedAt: server.packagesCheckedAt,
+    rebootRequired: server.rebootRequired,
+    lastAptCheckAt: server.lastAptCheckAt,
+  });
+});

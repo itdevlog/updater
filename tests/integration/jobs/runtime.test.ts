@@ -1,128 +1,85 @@
-import { eq } from "drizzle-orm";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createTestDb, MIGRATIONS_DIR } from "../../helpers/db";
+import { loadEnv } from "@/lib/config/env";
+import type { Database } from "@/lib/db";
+import { claimNextJob, enqueueJob, getJob } from "@/lib/db/repositories/jobs";
+import { createServer } from "@/lib/db/repositories/servers";
+import { getRuntime, resetRuntimeForTests, startRuntime } from "@/lib/runtime";
 
-import type { AppEnv } from "@/lib/config/env";
-import { jobs } from "@/lib/db/schema";
-import { createJob, getJob } from "@/lib/db/repositories/jobs";
-import { appendJobLog, getJobLogText } from "@/lib/db/repositories/logs";
-import { createServer, setServerCheckTimes } from "@/lib/db/repositories/servers";
-import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
-import { claimNextJob } from "@/lib/jobs/queue";
-import { getRuntime, startRuntime, stopRuntime } from "@/lib/runtime";
+const NOW = 1_700_000_200_000;
 
-import { createTestDb, testMigrationsFolder } from "../../helpers/db";
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-function testEnv(): AppEnv {
-  return {
-    adminPassword: "123456789012",
-    sessionSecret: "s".repeat(32),
-    databasePath: "/tmp/updater-runtime-test.db",
-    keysDir: "/tmp/updater-runtime-keys",
-    timezone: "UTC",
-    cookieSecure: false,
-    port: 3000,
-    logLevel: "silent",
-    migrationsDir: testMigrationsFolder,
-  };
+function env() {
+  return loadEnv({
+    ADMIN_PASSWORD: "admin-password-123",
+    SESSION_SECRET: "s".repeat(32),
+    DATABASE_PATH: path.join(process.cwd(), ".runtime-unused.db"),
+    KEYS_DIR: path.join(process.cwd(), ".runtime-unused-keys"),
+    MIGRATIONS_DIR,
+  });
 }
 
-afterEach(async () => {
-  await stopRuntime();
-});
+describe("runtime", () => {
+  const databases: Database[] = [];
+  const stops: Array<() => Promise<void>> = [];
 
-describe("startRuntime", () => {
-  it("migrates, recovers running jobs, starts one worker, and is a singleton", async () => {
+  afterEach(async () => {
+    for (const stop of stops.splice(0)) {
+      await stop();
+    }
+    resetRuntimeForTests();
+    for (const db of databases.splice(0)) {
+      db.$client.close();
+    }
+  });
+
+  it("recovers running jobs as interrupted before the worker starts", async () => {
     const db = createTestDb();
-    const server = createServer(db, {
-      name: "vps-1",
+    databases.push(db);
+    const target = createServer(db, {
+      name: "runtime-server",
       host: "192.0.2.10",
       username: "root",
       keyFile: "id_ed25519",
-      hostKeyFingerprint: "SHA256:abc",
+      hostKeyFingerprint: "SHA256:" + "d".repeat(43),
     });
-    // The scheduler must not enqueue a check that would try to reach the
-    // network in this test.
-    setServerCheckTimes(db, server.id, { lastCheckAt: Date.now() });
-    const job = createJob(db, { kind: "scan", serverId: server.id });
-    expect(claimNextJob(db, { activeServers: new Set(), now: 1 })?.id).toBe(job.id);
+    const job = enqueueJob(db, { kind: "scan", serverId: target.id }).job;
+    expect(claimNextJob(db, { activeServers: new Set(), now: NOW - 1 })?.id).toBe(job.id);
+    expect(getJob(db, job.id)?.status).toBe("running");
 
-    const runtime = await startRuntime({ db, env: testEnv(), settings: DEFAULT_SETTINGS });
+    const runtime = await startRuntime({
+      db,
+      env: env(),
+      worker: {
+        settings: { globalConcurrency: 1 },
+        run: async () => undefined,
+        now: () => NOW,
+      },
+    });
+    stops.push(() => runtime.stop());
 
-    expect(getJob(db, job.id)?.status).toBe("interrupted");
-    expect(runtime.db).toBe(db);
-    expect(runtime.worker.isRunning()).toBe(true);
-    expect(runtime.scheduler.isRunning()).toBe(true);
-    expect(runtime.retention.isRunning()).toBe(true);
     expect(getRuntime()).toBe(runtime);
-    expect(await startRuntime({ db, env: testEnv(), settings: DEFAULT_SETTINGS })).toBe(runtime);
-
-    await stopRuntime();
-    await stopRuntime();
-    expect(getRuntime()).toBeUndefined();
-    expect(runtime.worker.isRunning()).toBe(false);
-    expect(runtime.scheduler.isRunning()).toBe(false);
-    expect(runtime.retention.isRunning()).toBe(false);
+    expect(getJob(db, job.id)).toMatchObject({ status: "interrupted", finishedAt: NOW });
+    expect(runtime.worker).toBeDefined();
   });
 
-  it("recovers only once and does not fail on an already-migrated database", async () => {
+  it("reuses one runtime singleton when startRuntime is called twice", async () => {
     const db = createTestDb();
-    const runtime = await startRuntime({ db, env: testEnv(), settings: DEFAULT_SETTINGS });
-    await stopRuntime();
-    expect(runtime.db).toBe(db);
-  });
+    databases.push(db);
 
-  it("waits for an in-flight boot before stopping so no loops survive", async () => {
-    const db = createTestDb();
-    const starting = startRuntime({ db, env: testEnv(), settings: DEFAULT_SETTINGS });
-    // Call stop before boot's promise callbacks have published the runtime.
-    const stopping = stopRuntime();
-
-    const runtime = await starting;
-    await stopping;
-
-    expect(getRuntime()).toBeUndefined();
-    expect(runtime.worker.isRunning()).toBe(false);
-    expect(runtime.scheduler.isRunning()).toBe(false);
-    expect(runtime.retention.isRunning()).toBe(false);
-
-    // A subsequent start after the stop still creates a fresh, running runtime.
-    const restarted = await startRuntime({ db, env: testEnv(), settings: DEFAULT_SETTINGS });
-    expect(restarted).not.toBe(runtime);
-    expect(restarted.worker.isRunning()).toBe(true);
-    expect(restarted.scheduler.isRunning()).toBe(true);
-    expect(restarted.retention.isRunning()).toBe(true);
-  });
-
-  it("runs retention at startup", async () => {
-    const db = createTestDb();
-    const server = createServer(db, {
-      name: "vps-old",
-      host: "192.0.2.20",
-      username: "root",
-      keyFile: "id_ed25519",
-      hostKeyFingerprint: "SHA256:abc",
+    const first = await startRuntime({
+      db,
+      env: env(),
+      worker: { settings: { globalConcurrency: 1 }, run: async () => undefined, now: () => NOW },
     });
-    setServerCheckTimes(db, server.id, { lastCheckAt: Date.now() });
-    const oldJob = createJob(db, { kind: "scan", serverId: server.id });
-    db.update(jobs)
-      .set({ createdAt: Date.now() - 100 * DAY_MS })
-      .where(eq(jobs.id, oldJob.id))
-      .run();
-    appendJobLog(db, oldJob.id, {
-      stream: "stdout",
-      chunk: "expired",
-      createdAt: Date.now() - 100 * DAY_MS,
+    const second = await startRuntime({
+      db,
+      env: env(),
+      worker: { settings: { globalConcurrency: 1 }, run: async () => undefined, now: () => NOW },
     });
+    stops.push(() => first.stop());
 
-    const runtime = await startRuntime({ db, env: testEnv(), settings: DEFAULT_SETTINGS });
-    try {
-      expect(getJob(db, oldJob.id)).toBeUndefined();
-      expect(getJobLogText(db, oldJob.id)).toBe("");
-      expect(runtime.retention.isRunning()).toBe(true);
-    } finally {
-      await stopRuntime();
-    }
+    expect(second).toBe(first);
+    expect(getRuntime()).toBe(first);
   });
 });

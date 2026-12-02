@@ -1,25 +1,13 @@
-import type { OsRelease } from "../types";
+import type { OsReleaseInfo } from "@/lib/discovery/types";
 
-function unquote(value: string): string {
-  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
-    return value.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
-  }
-  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
-    return value.slice(1, -1);
-  }
-  return value;
-}
+const DOUBLE_QUOTED_ESCAPE = /\\(["\\$`])/g;
 
-/**
- * Parses `/etc/os-release`. Values may be quoted or bare; later keys win.
- * Missing fields are returned as `null` rather than empty strings.
- */
-export function parseOsRelease(text: string): OsRelease {
+export function parseOsRelease(text: string): OsReleaseInfo {
   const values = new Map<string, string>();
 
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
-    if (line === "" || line.startsWith("#")) {
+    if (line.length === 0 || line.startsWith("#")) {
       continue;
     }
 
@@ -29,25 +17,24 @@ export function parseOsRelease(text: string): OsRelease {
     }
 
     const key = line.slice(0, separator).trim();
-    if (key === "") {
-      continue;
-    }
-
-    values.set(key, unquote(line.slice(separator + 1).trim()));
+    const value = parseValue(line.slice(separator + 1).trim());
+    values.set(key, value);
   }
 
-  const first = (keys: string[]): string | null => {
-    for (const key of keys) {
-      const value = values.get(key)?.trim();
-      if (value !== undefined && value !== "") {
-        return value;
-      }
-    }
-    return null;
-  };
-
   return {
-    name: first(["NAME", "PRETTY_NAME"]),
-    version: first(["VERSION", "VERSION_ID"]),
+    name: values.get("NAME") ?? values.get("ID") ?? "",
+    version: values.get("VERSION") ?? values.get("VERSION_ID") ?? "",
   };
+}
+
+function parseValue(value: string): string {
+  if (value.length >= 2) {
+    const quote = value[0];
+    if ((quote === '"' || quote === "'") && value.endsWith(quote)) {
+      const inner = value.slice(1, -1);
+      return quote === '"' ? inner.replace(DOUBLE_QUOTED_ESCAPE, "$1") : inner;
+    }
+  }
+
+  return value;
 }

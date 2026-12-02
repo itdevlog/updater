@@ -1,88 +1,124 @@
-import { count, eq, inArray } from "drizzle-orm";
-
+import { asc, inArray, sql } from "drizzle-orm";
 import type { Database } from "@/lib/db/client";
 import { listServers } from "@/lib/db/repositories/servers";
-import { jobs, services, type ServerRow } from "@/lib/db/schema";
-import { ACTIVE_JOB_STATUSES } from "@/lib/domain/job";
-import { getJobsPageData, type JobViewRow } from "@/lib/views/jobs";
+import { jobs as jobsTable, services as servicesTable } from "@/lib/db/schema";
+import { toJobDto, type JobDto } from "@/lib/jobs/serialize";
+import { toServerDto } from "@/lib/servers/serialize";
+import type { ServerDto } from "@/lib/servers/types";
+import { getJobsPageData, type JobViewRow } from "./jobs";
 
-export const RECENT_JOBS_LIMIT = 8;
+export const RECENT_JOBS_LIMIT = 10;
 
-export interface OverviewData {
-  servers: ServerRow[];
-  online: number;
-  offline: number;
-  unknown: number;
-  /** Services whose latest check found an available update. */
+export interface OverviewCounts {
+  servers: number;
+  serversOnline: number;
+  serversOffline: number;
+  serversUnknown: number;
+  services: number;
   updates: number;
-  /** Jobs that are queued or running right now. */
+  /** Services that have never been checked or whose last result is unknown. */
+  unknown: number;
+  upToDate: number;
+  errors: number;
   activeJobs: number;
-  recentJobs: JobViewRow[];
-  /** Most recent check across all servers, or null when none has run. */
-  lastCheck: number | null;
 }
 
-function latestCheck(servers: readonly ServerRow[], now: number): number | null {
-  let latest: number | null = null;
-
-  for (const server of servers) {
-    for (const timestamp of [server.lastCheckAt, server.lastAptCheckAt]) {
-      if (timestamp === null || timestamp > now) {
-        continue;
-      }
-      if (latest === null || timestamp > latest) {
-        latest = timestamp;
-      }
-    }
-  }
-
-  return latest;
+export interface OverviewData {
+  servers: ServerDto[];
+  counts: OverviewCounts;
+  updates: number;
+  unknown: number;
+  activeJobs: JobDto[];
+  recentJobs: JobViewRow[];
+  /** Most recent check attempt across all servers. */
+  lastCheck: number | null;
+  /** Most recent fully successful server-wide check across all servers. */
+  lastSuccessfulCheck: number | null;
+  now: number;
 }
 
 /**
- * Aggregates the overview dashboard from the existing rows: server status
- * counts, update markers, active jobs and recent job history. No extra
- * denormalized counters are kept, so the page always reflects the database.
+ * Server-rendered overview. Update availability and `unknown` are counted
+ * separately: a service that was never checked is never presented as
+ * "no updates". Active jobs and the recent feed are independent of pagination.
  */
-export async function getOverviewData(db: Database, now = Date.now()): Promise<OverviewData> {
-  const servers = listServers(db);
+export async function getOverviewData(db: Database, now: number): Promise<OverviewData> {
+  const serverRows = listServers(db);
+  const servers = serverRows.map(toServerDto);
+  const serviceStats = db
+    .select({
+      status: servicesTable.status,
+      updateAvailable: servicesTable.updateAvailable,
+      count: sql<number>`count(*)`,
+    })
+    .from(servicesTable)
+    .groupBy(servicesTable.status, servicesTable.updateAvailable)
+    .all();
+  const activeJobs = db
+    .select()
+    .from(jobsTable)
+    .where(inArray(jobsTable.status, ["queued", "running"]))
+    .orderBy(asc(jobsTable.createdAt), asc(jobsTable.id))
+    .all()
+    .map(toJobDto);
+  const recent = await getJobsPageData(db, {}, { page: 1, pageSize: 50 });
 
-  let online = 0;
-  let offline = 0;
+  let servicesTotal = 0;
+  let updates = 0;
   let unknown = 0;
-  for (const server of servers) {
-    if (server.status === "online") {
-      online += 1;
-    } else if (server.status === "offline") {
-      offline += 1;
-    } else {
-      unknown += 1;
+  let upToDate = 0;
+  let errors = 0;
+
+  for (const row of serviceStats) {
+    const count = Number(row.count);
+    servicesTotal += count;
+
+    if (row.updateAvailable || row.status === "update_available") {
+      updates += count;
+    } else if (row.status === "unknown") {
+      unknown += count;
+    } else if (row.status === "ok") {
+      upToDate += count;
+    } else if (row.status === "error") {
+      errors += count;
     }
   }
 
-  const updatesRow = db
-    .select({ value: count() })
-    .from(services)
-    .where(eq(services.updateAvailable, true))
-    .get();
-  const activeJobsRow = db
-    .select({ value: count() })
-    .from(jobs)
-    .where(inArray(jobs.status, [...ACTIVE_JOB_STATUSES]))
-    .get();
-  const recent = await getJobsPageData(db, {}, { limit: RECENT_JOBS_LIMIT, offset: 0 });
+  const serversOnline = serverRows.filter((server) => server.status === "online").length;
+  const serversOffline = serverRows.filter((server) => server.status === "offline").length;
 
   return {
     servers,
-    online,
-    offline,
+    counts: {
+      servers: servers.length,
+      serversOnline,
+      serversOffline,
+      serversUnknown: servers.length - serversOnline - serversOffline,
+      services: servicesTotal,
+      updates,
+      unknown,
+      upToDate,
+      errors,
+      activeJobs: activeJobs.length,
+    },
+    updates,
     unknown,
-    updates: Number(updatesRow?.value ?? 0),
-    activeJobs: Number(activeJobsRow?.value ?? 0),
-    recentJobs: recent.rows,
-    lastCheck: latestCheck(servers, now),
+    activeJobs,
+    recentJobs: recent.rows.slice(0, RECENT_JOBS_LIMIT),
+    lastCheck: maxTimestamp(serverRows.map((server) => server.lastCheckAt)),
+    lastSuccessfulCheck: maxTimestamp(serverRows.map((server) => server.lastSuccessfulCheckAt)),
+    now,
   };
 }
 
-/** Re-exported so the page and components share one job row type. */
-export type { JobViewRow };
+function maxTimestamp(values: Array<number | null>): number | null {
+  let result: number | null = null;
+
+  for (const value of values) {
+    if (value !== null && (result === null || value > result)) {
+      result = value;
+    }
+  }
+
+  return result;
+}

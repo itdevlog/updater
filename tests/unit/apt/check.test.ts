@@ -1,284 +1,237 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-
-import { applyApt, buildAptUpgradeCommand, checkApt, previewApt } from "@/lib/apt";
-import { UpdaterError } from "@/lib/errors";
-
+import { applyApt, buildAptPlan, checkApt, previewApt } from "@/lib/apt";
+import { previewFromPlan } from "@/lib/domain/command-plan";
+import type { FakeCommandRule } from "../../helpers/fake-executor";
 import { fakeCtx } from "../../helpers/fake-executor";
-import { FakeLogSink } from "../../helpers/fake-log";
 
-const UPGRADE_COMMAND =
-  "sudo -n env DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get -y " +
-  "-o Dpkg::Options::=--force-confdef " +
-  "-o Dpkg::Options::=--force-confold upgrade";
+function fixture(name: string): string {
+  return readFileSync(new URL(`../../fixtures/${name}`, import.meta.url), "utf8");
+}
 
-const SIMULATION = [
-  "Inst curl [8.5.0] (8.6.0 Debian:12.5/stable-security [amd64])",
-  "Inst vim [2.0] (2.1 Debian:12.5/stable [amd64])",
-].join("\n");
+const LOCK_MESSAGE =
+  "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 42 (apt-get)";
+
+function successRules(
+  overrides: {
+    reboot?: FakeCommandRule;
+    update?: FakeCommandRule;
+    simulate?: FakeCommandRule;
+  } = {},
+): FakeCommandRule[] {
+  return [
+    [/sudo -n true/, { code: 0 }],
+    overrides.update ?? [/apt-get update/, { code: 0 }],
+    overrides.simulate ?? [/apt-get -s upgrade/, { stdout: fixture("apt/simulation.txt") }],
+    overrides.reboot ?? [/reboot-required/, { code: 1 }],
+  ];
+}
 
 describe("checkApt", () => {
-  it("checks sudo, refreshes the index, simulates the upgrade, and reads the reboot flag", async () => {
-    const ctx = fakeCtx({
-      timeoutMs: 3_600_000,
-      commands: [
-        [/sudo -n true/, { code: 0 }],
-        [/apt-get update/, { code: 0 }],
-        [/apt-get -s upgrade/, { stdout: `${SIMULATION}\n`, code: 0 }],
-        [/reboot-required/, { code: 0 }],
-      ],
-    });
+  it("runs the confirmed apt sequence and parses upgrades", async () => {
+    const ctx = fakeCtx({ commands: successRules() });
 
     const result = await checkApt(ctx);
 
-    expect(result).toEqual({
-      packages: [
-        { package: "curl", currentVersion: "8.5.0", newVersion: "8.6.0", isSecurity: true },
-        { package: "vim", currentVersion: "2.0", newVersion: "2.1", isSecurity: false },
-      ],
-      rebootRequired: true,
-    });
-
+    expect(result).toMatchObject({ rebootRequired: false });
+    expect(result.errorCode).toBeUndefined();
+    expect(result.packages).toHaveLength(3);
+    expect(result.packages[1]).toMatchObject({ package: "libssl3", isSecurity: true });
     expect(ctx.commands).toEqual([
       "sudo -n true",
       "sudo -n env LC_ALL=C apt-get update",
       "sudo -n env LC_ALL=C apt-get -s upgrade",
       "test -f /var/run/reboot-required",
     ]);
-
-    for (const call of ctx.executor.calls) {
-      expect(call.options?.timeoutMs).toBe(3_600_000);
-    }
   });
 
-  it("skips sudo when the SSH user is root", async () => {
+  it("does not use sudo when the SSH user is root", async () => {
     const ctx = fakeCtx({
       isRoot: true,
       commands: [
-        [/apt-get update/, { code: 0 }],
-        [/apt-get -s upgrade/, { stdout: SIMULATION, code: 0 }],
+        [/^true$/, { code: 0 }],
+        [/env LC_ALL=C apt-get update/, { code: 0 }],
+        [/env LC_ALL=C apt-get -s upgrade/, { stdout: fixture("apt/simulation.txt") }],
         [/reboot-required/, { code: 1 }],
       ],
     });
 
-    const result = await checkApt(ctx);
+    await checkApt(ctx);
 
-    expect(result.rebootRequired).toBe(false);
-    expect(result.packages).toHaveLength(2);
-    expect(ctx.commands[0]).toBe("env LC_ALL=C apt-get update");
-    expect(ctx.commands.some((command) => command.startsWith("sudo "))).toBe(false);
+    expect(ctx.commands[0]).toBe("true");
+    expect(ctx.commands.some((command) => command.includes("sudo"))).toBe(false);
   });
 
-  it("reports APT_LOCKED when apt-get update cannot take the lock", async () => {
-    const result = await checkApt(
-      fakeCtx({
-        commands: [
-          [
-            /apt-get update/,
-            {
-              stderr:
-                "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1234 (apt-get)",
-              code: 100,
-            },
-          ],
-        ],
-      }),
-    );
-
-    expect(result.errorCode).toBe("APT_LOCKED");
-    expect(result.packages).toEqual([]);
-    expect(result.rebootRequired).toBe(false);
-    expect(result.errorMessage).toContain("apt-get update");
-  });
-
-  it("reports APT_LOCKED when the simulation cannot take the lock", async () => {
-    const result = await checkApt(
-      fakeCtx({
-        commands: [
-          [/sudo -n true/, { code: 0 }],
-          [/apt-get update/, { code: 0 }],
-          [/apt-get -s upgrade/, { stderr: "E: Could not get lock /var/lib/dpkg/lock", code: 100 }],
-        ],
-      }),
-    );
-
-    expect(result.errorCode).toBe("APT_LOCKED");
-  });
-
-  it("reports SUDO_REQUIRED when passwordless sudo is missing", async () => {
+  it("reports SUDO_REQUIRED before update when the sudo preflight fails", async () => {
     const ctx = fakeCtx({
-      commands: [[/sudo -n true/, { stderr: "sudo: a password is required", code: 1 }]],
+      commands: [[/sudo -n true/, { code: 1, stderr: "sudo: a password is required" }]],
     });
 
     const result = await checkApt(ctx);
 
-    expect(result.errorCode).toBe("SUDO_REQUIRED");
-    expect(result.packages).toEqual([]);
+    expect(result).toMatchObject({ packages: [], errorCode: "SUDO_REQUIRED" });
+    expect(result.errorMessage).toContain("sudo");
     expect(ctx.commands).toEqual(["sudo -n true"]);
   });
 
-  it("reports APT_FAILED for other update and simulation failures", async () => {
-    const updateFailed = await checkApt(
-      fakeCtx({
-        commands: [[/apt-get update/, { stderr: "E: Failed to fetch some archives", code: 100 }]],
-      }),
-    );
-    expect(updateFailed.errorCode).toBe("APT_FAILED");
+  it("maps an apt lock failure to APT_LOCKED", async () => {
+    const ctx = fakeCtx({
+      commands: [
+        [/sudo -n true/, { code: 0 }],
+        [/apt-get update/, { code: 100, stderr: LOCK_MESSAGE }],
+      ],
+    });
 
-    const simulateFailed = await checkApt(
-      fakeCtx({
-        commands: [
-          [/apt-get update/, { code: 0 }],
-          [/apt-get -s upgrade/, { stderr: "E: Unable to satisfy dependencies", code: 100 }],
-        ],
-      }),
-    );
-    expect(simulateFailed.errorCode).toBe("APT_FAILED");
+    const result = await checkApt(ctx);
+
+    expect(result).toMatchObject({ packages: [], rebootRequired: false, errorCode: "APT_LOCKED" });
+    expect(ctx.commands).toHaveLength(2);
   });
 
-  it("reports APT_FAILED when the simulation cannot be parsed", async () => {
-    const result = await checkApt(
-      fakeCtx({
-        commands: [
-          [/apt-get update/, { code: 0 }],
-          [/apt-get -s upgrade/, { stdout: "Inst broken\n", code: 0 }],
-        ],
+  it("maps an ordinary update failure to APT_FAILED without claiming there are no updates", async () => {
+    const ctx = fakeCtx({
+      commands: [
+        [/sudo -n true/, { code: 0 }],
+        [/apt-get update/, { code: 100, stderr: "E: Failed to fetch http://example.test" }],
+      ],
+    });
+
+    const result = await checkApt(ctx);
+
+    expect(result).toMatchObject({ packages: [], errorCode: "APT_FAILED" });
+  });
+
+  it("treats truncated simulation output as an incomplete snapshot", async () => {
+    const ctx = fakeCtx({
+      commands: successRules({
+        simulate: [/apt-get -s upgrade/, { stdout: "Inst", truncated: true }],
       }),
-    );
+    });
+
+    const result = await checkApt(ctx);
 
     expect(result.errorCode).toBe("APT_FAILED");
-    expect(result.errorMessage).toContain("parse");
   });
 
-  it("propagates cancellation instead of turning it into an apt error", async () => {
-    const controller = new AbortController();
-    controller.abort(new UpdaterError("COMMAND_TIMEOUT", "timed out"));
-
-    await expect(checkApt(fakeCtx({ signal: controller.signal }))).rejects.toMatchObject({
-      code: "COMMAND_TIMEOUT",
+  it("reads the reboot-required marker", async () => {
+    const ctx = fakeCtx({
+      commands: successRules({ reboot: [/reboot-required/, { code: 0 }] }),
     });
+
+    const result = await checkApt(ctx);
+
+    expect(result.rebootRequired).toBe(true);
+  });
+});
+
+describe("apt plans", () => {
+  it("builds the exact safe upgrade command without dist-upgrade, autoremove, or reboot", () => {
+    const plan = buildAptPlan({ isRoot: false });
+    const command = plan.steps.map((step) => step.command).join(" ");
+
+    expect(command).toContain("DEBIAN_FRONTEND=noninteractive");
+    expect(command).toContain("LC_ALL=C apt-get -y");
+    expect(command).toContain("-o Dpkg::Options::=--force-confdef");
+    expect(command).toContain("-o Dpkg::Options::=--force-confold");
+    expect(command).toContain("upgrade");
+    expect(command).not.toContain("dist-upgrade");
+    expect(command).not.toContain("autoremove");
+    expect(command).not.toContain("reboot");
+  });
+
+  it("previews exactly the plan it would execute", () => {
+    const plan = buildAptPlan({ isRoot: false });
+    const preview = previewApt({ isRoot: false });
+
+    expect(preview).toEqual(previewFromPlan(plan));
+    expect(preview.map((item) => item.command)).toEqual(plan.steps.map((step) => step.command));
+  });
+
+  it("keeps one immutable plan with explicit root and non-root branches", () => {
+    const preview = previewApt({ isRoot: true });
+    const rootPlan = buildAptPlan({ isRoot: true });
+
+    expect(rootPlan).toEqual(buildAptPlan({ isRoot: false }));
+    expect(rootPlan.steps.every((step) => step.command.includes('if [ "$(id -u)" -eq 0 ]'))).toBe(
+      true,
+    );
+    expect(preview.some((item) => item.command.includes("else sudo -n "))).toBe(true);
   });
 });
 
 describe("applyApt", () => {
-  it("runs the exact noninteractive upgrade command once", async () => {
+  it("executes exactly the supplied immutable plan and reports a confirmed change", async () => {
+    const plan = buildAptPlan({ isRoot: false });
     const ctx = fakeCtx({
       commands: [
         [/sudo -n true/, { code: 0 }],
-        [/apt-get -y/, { stdout: "Setting up curl...\n", code: 0 }],
+        [/apt-get -y/, { code: 0, stdout: "upgraded" }],
       ],
     });
-    const log = ctx.log as FakeLogSink;
 
-    const result = await applyApt(ctx);
+    const result = await applyApt(ctx, plan);
 
-    expect(result).toEqual({ success: true });
-    expect(ctx.commands).toEqual(["sudo -n true", UPGRADE_COMMAND]);
-    expect(log.commands).toContain(UPGRADE_COMMAND);
-
-    expect(UPGRADE_COMMAND).toContain("DEBIAN_FRONTEND=noninteractive");
-    expect(UPGRADE_COMMAND).toContain("--force-confdef");
-    expect(UPGRADE_COMMAND).toContain("--force-confold");
-    expect(UPGRADE_COMMAND).not.toContain("dist-upgrade");
-    expect(UPGRADE_COMMAND).not.toContain("autoremove");
-    expect(UPGRADE_COMMAND).not.toContain("reboot");
+    expect(result).toMatchObject({ success: true, phase: "complete", remoteChange: "confirmed" });
+    expect(ctx.executor.streamedCommands).toEqual(plan.steps.map((step) => step.command));
   });
 
-  it("uses the 3600 s apply budget when the context supplies it", async () => {
+  it("reports SUDO_REQUIRED during preflight without attempting the upgrade", async () => {
+    const plan = buildAptPlan({ isRoot: false });
     const ctx = fakeCtx({
-      timeoutMs: 3_600_000,
+      commands: [[/sudo -n true/, { code: 1, stderr: "sudo: a password is required" }]],
+    });
+
+    const result = await applyApt(ctx, plan);
+
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "SUDO_REQUIRED",
+      phase: "preflight",
+      remoteChange: "none",
+    });
+    expect(ctx.executor.streamedCommands).toEqual([plan.steps[0]?.command]);
+  });
+
+  it("maps an apt lock failure to APT_LOCKED without claiming a remote change", async () => {
+    const plan = buildAptPlan({ isRoot: false });
+    const ctx = fakeCtx({
       commands: [
         [/sudo -n true/, { code: 0 }],
-        [/apt-get -y/, { code: 0 }],
+        [/apt-get -y/, { code: 100, stderr: LOCK_MESSAGE }],
       ],
     });
 
-    await applyApt(ctx);
+    const result = await applyApt(ctx, plan);
 
-    expect(ctx.executor.calls[1]?.options?.timeoutMs).toBe(3_600_000);
-  });
-
-  it("reports APT_LOCKED on a locked upgrade", async () => {
-    const result = await applyApt(
-      fakeCtx({
-        commands: [
-          [/sudo -n true/, { code: 0 }],
-          [
-            /apt-get -y/,
-            {
-              stderr: "E: Could not get lock /var/lib/dpkg/lock-frontend",
-              code: 100,
-            },
-          ],
-        ],
-      }),
-    );
-
-    expect(result).toMatchObject({ success: false, errorCode: "APT_LOCKED" });
-  });
-
-  it("reports SUDO_REQUIRED when sudo is unavailable", async () => {
-    const result = await applyApt(
-      fakeCtx({
-        commands: [[/sudo -n true/, { stderr: "sudo: a password is required", code: 1 }]],
-      }),
-    );
-
-    expect(result).toMatchObject({ success: false, errorCode: "SUDO_REQUIRED" });
-  });
-
-  it("reports APT_FAILED for other upgrade failures", async () => {
-    const result = await applyApt(
-      fakeCtx({
-        commands: [
-          [/sudo -n true/, { code: 0 }],
-          [
-            /apt-get -y/,
-            { stderr: "E: Sub-process /usr/bin/dpkg returned an error code", code: 100 },
-          ],
-        ],
-      }),
-    );
-
-    expect(result).toMatchObject({ success: false, errorCode: "APT_FAILED" });
-  });
-
-  it("propagates cancellation", async () => {
-    const controller = new AbortController();
-    controller.abort(new UpdaterError("COMMAND_TIMEOUT", "timed out"));
-
-    await expect(applyApt(fakeCtx({ signal: controller.signal }))).rejects.toMatchObject({
-      code: "COMMAND_TIMEOUT",
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "APT_LOCKED",
+      phase: "mutate",
+      remoteChange: "none",
     });
   });
-});
 
-describe("previewApt", () => {
-  it("shows sudo verification and the exact upgrade with config-file flags", () => {
-    const commands = previewApt({ isRoot: false }).map((item) => item.command);
-    const joined = commands.join(" ");
+  it("reports a disconnect during upgrade as possible and never retries the command", async () => {
+    const plan = buildAptPlan({ isRoot: false });
+    const ctx = fakeCtx({
+      commands: [
+        [/sudo -n true/, { code: 0 }],
+        [/\bupgrade\b/, () => Promise.reject(new Error("connection lost"))],
+      ],
+    });
 
-    expect(joined).toContain("sudo -n true");
-    expect(joined).toContain("--force-confdef");
-    expect(joined).toContain("--force-confold");
-    expect(joined).toContain("DEBIAN_FRONTEND=noninteractive");
-    expect(joined).not.toContain("dist-upgrade");
-    expect(joined).not.toContain("autoremove");
-    expect(commands).toContain(UPGRADE_COMMAND);
-  });
+    const result = await applyApt(ctx, plan);
 
-  it("omits sudo for root hosts", () => {
-    const commands = previewApt({ isRoot: true }).map((item) => item.command);
-
-    expect(commands.every((command) => !command.includes("sudo -n"))).toBe(true);
-    expect(commands).toContain(
-      "env DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get -y " +
-        "-o Dpkg::Options::=--force-confdef " +
-        "-o Dpkg::Options::=--force-confold upgrade",
-    );
-  });
-
-  it("builds the same upgrade command used by apply", () => {
-    expect(buildAptUpgradeCommand(false)).toBe(UPGRADE_COMMAND);
-    expect(buildAptUpgradeCommand(true)).toBe(UPGRADE_COMMAND.replace("sudo -n ", ""));
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "APT_FAILED",
+      phase: "mutate",
+      remoteChange: "possible",
+    });
+    expect(
+      ctx.commands.filter(
+        (command) => command.includes("apt-get -y") && command.includes("upgrade"),
+      ),
+    ).toHaveLength(1);
   });
 });

@@ -1,337 +1,303 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-
-const state = vi.hoisted(() => ({ db: null as unknown }));
-
-vi.mock("@/lib/db", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/db")>();
-  return {
-    ...actual,
-    getDb: () => state.db,
-  };
-});
-
-import { GET as LIST_JOBS } from "@/app/api/jobs/route";
-import { GET as GET_JOB } from "@/app/api/jobs/[id]/route";
-import { POST as CHECK_SERVER } from "@/app/api/servers/[id]/check/route";
-import { POST as SCAN_SERVER } from "@/app/api/servers/[id]/scan/route";
-import type { Database } from "@/lib/db/client";
-import { createBatch, createJob, finishJob, listJobs } from "@/lib/db/repositories/jobs";
-import { createServer, getServer } from "@/lib/db/repositories/servers";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { NextRequest } from "next/server";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { POST as checkRoute } from "@/app/api/servers/[id]/check/route";
+import { POST as scanRoute } from "@/app/api/servers/[id]/scan/route";
+import { GET as listJobsRoute } from "@/app/api/jobs/route";
+import { GET as getJobRoute } from "@/app/api/jobs/[id]/route";
+import { mutationRateLimiter } from "@/lib/auth/rate-limit";
+import { createSessionToken, SESSION_COOKIE } from "@/lib/auth/session";
+import { getDb, type Database } from "@/lib/db";
+import { getJob } from "@/lib/db/repositories/jobs";
+import { appendJobLog } from "@/lib/db/repositories/logs";
+import { createServer } from "@/lib/db/repositories/servers";
 import { upsertDiscoveredService } from "@/lib/db/repositories/services";
-import { createTestDb } from "../../helpers/db";
+import { servers } from "@/lib/db/schema";
 
-const ORIGIN = "http://updater.local";
+const SECRET = "s".repeat(32);
+const MIGRATIONS_DIR = path.resolve(process.cwd(), "drizzle");
+const BASE_URL = "http://updater.local";
+const NOW = 1_700_000_300_000;
 
-const originalEnv = {
-  ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
-  SESSION_SECRET: process.env.SESSION_SECRET,
-  KEYS_DIR: process.env.KEYS_DIR,
-};
+let dataDir: string;
+let db: Database;
+let token: string;
+let hostCounter = 0;
 
-function restoreEnv(key: keyof typeof originalEnv): void {
-  const value = originalEnv[key];
-  if (value === undefined) {
-    delete process.env[key];
-  } else {
-    process.env[key] = value;
-  }
+interface JobBody {
+  job: {
+    id: string;
+    kind: string;
+    serverId: string;
+    serviceId: string | null;
+    status: string;
+    result: unknown;
+  };
+  outcome?: "created" | "duplicate";
 }
 
-function createRequest(
-  url: string,
-  body?: unknown,
-  options: { method?: string; origin?: string | null } = {},
-): Request {
-  const headers: Record<string, string> = { host: "updater.local" };
-  if (options.origin !== null) {
-    headers.origin = options.origin ?? ORIGIN;
-  }
-  if (body !== undefined) {
-    headers["content-type"] = "application/json";
-  }
-  return new Request(`${ORIGIN}${url}`, {
-    method: options.method ?? (body === undefined ? "GET" : "POST"),
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-}
-
-function context(id: string): { params: Promise<{ id: string }> } {
-  return { params: Promise.resolve({ id }) };
-}
-
-function db(): Database {
-  return state.db as Database;
-}
-
-function createTestServer(index = 0) {
-  return createServer(db(), {
-    name: `server-${index}`,
-    host: `192.0.2.${index + 10}`,
-    username: "root",
-    keyFile: "id_ed25519",
-    hostKeyFingerprint: "SHA256:abc",
-  });
-}
-
-function createTestService(serverId: string, identifier = "demo.service") {
-  return upsertDiscoveredService(
-    db(),
-    serverId,
-    {
-      type: "systemd",
-      name: identifier,
-      identifier,
-      path: null,
-      config: { unit: identifier, repoPath: null, updateCommand: null },
-    },
-    1_000,
-  ).service;
-}
-
-interface JobListBody {
-  jobs: Array<{ id: string; kind: string; status: string; serverId: string }>;
+interface JobsBody {
+  jobs: JobBody["job"][];
   total: number;
-  limit: number;
-  offset: number;
+  page: number;
+  pageSize: number;
 }
 
-beforeEach(() => {
-  state.db = createTestDb();
-  process.env.ADMIN_PASSWORD = "123456789012";
-  process.env.SESSION_SECRET = "s".repeat(32);
-  process.env.KEYS_DIR = "/tmp/updater-api-keys";
+interface JobDetailBody {
+  job: JobBody["job"];
+  logs: {
+    entries: Array<{ seq: number; stream: string; chunk: string }>;
+    maxSeq: number;
+    logBytes: number;
+  };
+}
+
+beforeAll(async () => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-jobs-api-"));
+  const keysDir = path.join(dataDir, "keys");
+  fs.mkdirSync(keysDir, { mode: 0o700 });
+
+  process.env.ADMIN_PASSWORD = "admin-password-123";
+  process.env.SESSION_SECRET = SECRET;
+  process.env.DATABASE_PATH = path.join(dataDir, "updater.db");
+  process.env.KEYS_DIR = keysDir;
+  process.env.MIGRATIONS_DIR = MIGRATIONS_DIR;
+  process.env.TRUST_PROXY = "false";
+  process.env.COOKIE_SECURE = "false";
+
+  db = getDb();
+  token = await createSessionToken(SECRET);
 });
 
 afterAll(() => {
-  restoreEnv("ADMIN_PASSWORD");
-  restoreEnv("SESSION_SECRET");
-  restoreEnv("KEYS_DIR");
+  try {
+    db.$client.close();
+  } catch {
+    // The shared connection may already be closed by a failing test.
+  }
+  fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
-describe("GET /api/jobs", () => {
-  it("filters by status, kind, serverId, and batchId", async () => {
-    const first = createTestServer(0);
-    const second = createTestServer(1);
-
-    const queuedScan = createJob(db(), { kind: "scan", serverId: first.id });
-    const succeededCheck = createJob(db(), { kind: "check", serverId: first.id });
-    finishJob(db(), succeededCheck.id, { status: "succeeded", finishedAt: 2_000 });
-    const failedCheck = createJob(db(), { kind: "check", serverId: second.id });
-    finishJob(db(), failedCheck.id, { status: "failed", finishedAt: 2_000 });
-    const batch = createBatch(db(), [
-      { kind: "apply", serverId: first.id },
-      { kind: "apply", serverId: second.id },
-    ]);
-
-    const byStatus = await LIST_JOBS(createRequest("/api/jobs?status=failed"));
-    const statusBody = (await byStatus.json()) as JobListBody;
-    expect(byStatus.status).toBe(200);
-    expect(statusBody.jobs.map((job) => job.id)).toEqual([failedCheck.id]);
-
-    const byKind = await LIST_JOBS(createRequest("/api/jobs?kind=scan"));
-    expect(((await byKind.json()) as JobListBody).jobs.map((job) => job.id)).toEqual([
-      queuedScan.id,
-    ]);
-
-    const byServer = await LIST_JOBS(createRequest(`/api/jobs?serverId=${first.id}`));
-    expect(((await byServer.json()) as JobListBody).jobs.map((job) => job.id)).toEqual(
-      expect.arrayContaining([queuedScan.id, succeededCheck.id, batch.jobs[0]?.id]),
-    );
-
-    const byBatch = await LIST_JOBS(createRequest(`/api/jobs?batchId=${batch.batchId}`));
-    const batchBody = (await byBatch.json()) as JobListBody;
-    expect(batchBody.total).toBe(2);
-    expect(batchBody.jobs.map((job) => job.id)).toEqual(
-      expect.arrayContaining(batch.jobs.map((job) => job.id)),
-    );
-  });
-
-  it("paginates and reports the total", async () => {
-    const server = createTestServer();
-    const jobs = [0, 1, 2].map(() => createJob(db(), { kind: "scan", serverId: server.id }));
-
-    const response = await LIST_JOBS(createRequest("/api/jobs?limit=1&offset=1"));
-    const body = (await response.json()) as JobListBody;
-
-    expect(response.status).toBe(200);
-    expect(body).toMatchObject({ total: 3, limit: 1, offset: 1 });
-    expect(body.jobs).toHaveLength(1);
-    expect(body.jobs[0]?.id).toBe(jobs[1]?.id);
-  });
-
-  it("rejects unknown status and kind values", async () => {
-    const byStatus = await LIST_JOBS(createRequest("/api/jobs?status=bogus"));
-    expect(byStatus.status).toBe(400);
-
-    const byKind = await LIST_JOBS(createRequest("/api/jobs?kind=bogus"));
-    expect(byKind.status).toBe(400);
-
-    const byLimit = await LIST_JOBS(createRequest("/api/jobs?limit=nope"));
-    expect(byLimit.status).toBe(400);
-  });
+beforeEach(() => {
+  db.delete(servers).run();
+  mutationRateLimiter.reset("admin:local");
+  hostCounter = 0;
 });
 
-describe("GET /api/jobs/[id]", () => {
-  it("returns one job and 404 for unknown ids", async () => {
-    const server = createTestServer();
-    const job = createJob(db(), { kind: "scan", serverId: server.id });
+function request(
+  pathname: string,
+  init: ConstructorParameters<typeof NextRequest>[1] = {},
+  authenticated = true,
+): NextRequest {
+  const headers = new Headers(init.headers);
 
-    const found = await GET_JOB(createRequest(`/api/jobs/${job.id}`), context(job.id));
-    expect(found.status).toBe(200);
-    expect(((await found.json()) as { job: { id: string } }).job.id).toBe(job.id);
+  if (authenticated) {
+    headers.set("cookie", `${SESSION_COOKIE}=${token}`);
+  }
+  if (init.method !== undefined && init.method !== "GET") {
+    headers.set("origin", BASE_URL);
+  }
 
-    const missing = await GET_JOB(createRequest("/api/jobs/missing"), context("missing"));
-    expect(missing.status).toBe(404);
+  return new NextRequest(`${BASE_URL}${pathname}`, { ...init, headers });
+}
+
+function jsonRequest(pathname: string, body: unknown, authenticated = true): NextRequest {
+  return request(
+    pathname,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers: { "content-type": "application/json" },
+    },
+    authenticated,
+  );
+}
+
+function server(name = "api-server") {
+  hostCounter += 1;
+  return createServer(db, {
+    name,
+    host: `192.0.2.${hostCounter}`,
+    username: "root",
+    keyFile: "id_ed25519",
+    hostKeyFingerprint: "SHA256:" + "e".repeat(43),
   });
-});
+}
 
-describe("POST /api/servers/[id]/scan", () => {
-  it("creates a queued scan job", async () => {
-    const server = createTestServer();
+function service(serverId: string, identifier = "demo") {
+  return upsertDiscoveredService(
+    db,
+    serverId,
+    {
+      type: "compose",
+      name: identifier,
+      identifier,
+      path: `/srv/${identifier}`,
+      config: {
+        projectName: identifier,
+        configFiles: [`/srv/${identifier}/compose.yml`],
+        workdir: `/srv/${identifier}`,
+        buildServices: [],
+      },
+    },
+    NOW,
+  ).service;
+}
 
-    const response = await SCAN_SERVER(
-      createRequest(`/api/servers/${server.id}/scan`, {}),
-      context(server.id),
-    );
-    const body = (await response.json()) as {
-      job: { id: string; kind: string; status: string; serverId: string };
-    };
+describe("scan and check routes", () => {
+  it("requires a session and a same-origin mutation", async () => {
+    const target = server();
 
-    expect(response.status).toBe(202);
-    expect(body.job).toMatchObject({
-      kind: "scan",
-      status: "queued",
-      serverId: server.id,
+    expect(
+      (
+        await scanRoute(request(`/api/servers/${target.id}/scan`, { method: "POST" }, false), {
+          params: Promise.resolve({ id: target.id }),
+        })
+      ).status,
+    ).toBe(401);
+
+    const crossOrigin = new NextRequest(`${BASE_URL}/api/servers/${target.id}/scan`, {
+      method: "POST",
+      headers: { cookie: `${SESSION_COOKIE}=${token}`, origin: "http://evil.example" },
     });
+    expect(
+      (await scanRoute(crossOrigin, { params: Promise.resolve({ id: target.id }) })).status,
+    ).toBe(403);
   });
 
-  it("rejects a duplicate active job for the same server", async () => {
-    const server = createTestServer();
+  it("enqueues a scan and reports the duplicate without creating another job", async () => {
+    const target = server();
 
-    await SCAN_SERVER(createRequest(`/api/servers/${server.id}/scan`, {}), context(server.id));
-    const duplicate = await SCAN_SERVER(
-      createRequest(`/api/servers/${server.id}/scan`, {}),
-      context(server.id),
-    );
-
-    expect(duplicate.status).toBe(409);
-    expect(listJobs(db(), { serverId: server.id }).total).toBe(1);
-  });
-
-  it("rejects servers without a confirmed fingerprint", async () => {
-    const server = createServer(db(), {
-      name: "unconfirmed",
-      host: "192.0.2.50",
-      username: "root",
-      keyFile: "id_ed25519",
-      hostKeyFingerprint: null,
+    const first = await scanRoute(request(`/api/servers/${target.id}/scan`, { method: "POST" }), {
+      params: Promise.resolve({ id: target.id }),
+    });
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as JobBody;
+    expect(firstBody).toMatchObject({
+      outcome: "created",
+      job: { kind: "scan", serverId: target.id, status: "queued" },
     });
 
-    const response = await SCAN_SERVER(
-      createRequest(`/api/servers/${server.id}/scan`, {}),
-      context(server.id),
-    );
-    const body = (await response.json()) as { error: { code: string } };
-
-    expect(response.status).toBe(409);
-    expect(body.error.code).toBe("HOST_KEY_UNCONFIRMED");
-    expect(listJobs(db(), { serverId: server.id }).total).toBe(0);
+    const second = await scanRoute(request(`/api/servers/${target.id}/scan`, { method: "POST" }), {
+      params: Promise.resolve({ id: target.id }),
+    });
+    const secondBody = (await second.json()) as JobBody;
+    expect(secondBody).toMatchObject({
+      outcome: "duplicate",
+      job: { id: firstBody.job.id },
+    });
+    expect(getJob(db, firstBody.job.id)?.kind).toBe("scan");
   });
 
-  it("requires same-origin requests and an existing server", async () => {
-    const server = createTestServer();
+  it("enqueues a server-wide check and a service-scoped check", async () => {
+    const target = server();
+    const demo = service(target.id);
 
-    const crossOrigin = await SCAN_SERVER(
-      createRequest(`/api/servers/${server.id}/scan`, {}, { origin: "http://evil.example" }),
-      context(server.id),
+    const wide = await checkRoute(request(`/api/servers/${target.id}/check`, { method: "POST" }), {
+      params: Promise.resolve({ id: target.id }),
+    });
+    expect(wide.status).toBe(200);
+    expect(((await wide.json()) as JobBody).job).toMatchObject({
+      kind: "check",
+      serverId: target.id,
+      serviceId: null,
+    });
+
+    const scopedServer = server("scoped");
+    const scopedService = service(scopedServer.id, "scoped");
+    const scoped = await checkRoute(
+      jsonRequest(`/api/servers/${scopedServer.id}/check`, { serviceId: scopedService.id }),
+      { params: Promise.resolve({ id: scopedServer.id }) },
     );
-    expect(crossOrigin.status).toBe(403);
-    expect(getServer(db(), server.id)).toBeDefined();
+    expect(scoped.status).toBe(200);
+    expect(((await scoped.json()) as JobBody).job).toMatchObject({
+      kind: "check",
+      serverId: scopedServer.id,
+      serviceId: scopedService.id,
+    });
 
-    const missing = await SCAN_SERVER(
-      createRequest("/api/servers/missing/scan", {}),
-      context("missing"),
+    const another = server("another");
+    const foreign = await checkRoute(
+      jsonRequest(`/api/servers/${another.id}/check`, { serviceId: demo.id }),
+      { params: Promise.resolve({ id: another.id }) },
     );
-    expect(missing.status).toBe(404);
-  });
-});
-
-describe("POST /api/servers/[id]/check", () => {
-  it("creates one server-wide check job", async () => {
-    const server = createTestServer();
-
-    const response = await CHECK_SERVER(
-      createRequest(`/api/servers/${server.id}/check`, {}),
-      context(server.id),
-    );
-    const body = (await response.json()) as {
-      job: { kind: string; serviceId: string | null; status: string };
-    };
-
-    expect(response.status).toBe(202);
-    expect(body.job).toMatchObject({ kind: "check", serviceId: null, status: "queued" });
-  });
-
-  it("creates a single-service check job", async () => {
-    const server = createTestServer();
-    const service = createTestService(server.id);
-
-    const response = await CHECK_SERVER(
-      createRequest(`/api/servers/${server.id}/check`, { serviceId: service.id }),
-      context(server.id),
-    );
-    const body = (await response.json()) as { job: { serviceId: string | null } };
-
-    expect(response.status).toBe(202);
-    expect(body.job.serviceId).toBe(service.id);
+    expect(foreign.status).toBe(400);
   });
 
-  it("avoids duplicate active jobs per server and per service", async () => {
-    const server = createTestServer();
-    const service = createTestService(server.id);
-
-    await CHECK_SERVER(
-      createRequest(`/api/servers/${server.id}/check`, { serviceId: service.id }),
-      context(server.id),
-    );
-
-    const duplicateService = await CHECK_SERVER(
-      createRequest(`/api/servers/${server.id}/check`, { serviceId: service.id }),
-      context(server.id),
-    );
-    expect(duplicateService.status).toBe(409);
-
-    const duplicateServer = await CHECK_SERVER(
-      createRequest(`/api/servers/${server.id}/check`, {}),
-      context(server.id),
-    );
-    expect(duplicateServer.status).toBe(409);
-    expect(listJobs(db(), { serverId: server.id }).total).toBe(1);
-  });
-
-  it("rejects a service that belongs to another server", async () => {
-    const first = createTestServer(0);
-    const second = createTestServer(1);
-    const service = createTestService(second.id);
-
-    const response = await CHECK_SERVER(
-      createRequest(`/api/servers/${first.id}/check`, { serviceId: service.id }),
-      context(first.id),
-    );
-
+  it("returns 404 for an unknown server", async () => {
+    const response = await scanRoute(request("/api/servers/missing/scan", { method: "POST" }), {
+      params: Promise.resolve({ id: "missing" }),
+    });
     expect(response.status).toBe(404);
-    expect(listJobs(db(), { serverId: first.id }).total).toBe(0);
   });
+});
 
-  it("validates the request body", async () => {
-    const server = createTestServer();
+describe("jobs API", () => {
+  it("lists jobs with filters and 50/100 pagination", async () => {
+    const first = server("first");
+    const second = server("second");
+    const scan = await scanRoute(request(`/api/servers/${first.id}/scan`, { method: "POST" }), {
+      params: Promise.resolve({ id: first.id }),
+    });
+    const scanBody = (await scan.json()) as JobBody;
+    const check = await checkRoute(request(`/api/servers/${second.id}/check`, { method: "POST" }), {
+      params: Promise.resolve({ id: second.id }),
+    });
+    const checkBody = (await check.json()) as JobBody;
 
-    const response = await CHECK_SERVER(
-      createRequest(`/api/servers/${server.id}/check`, { serviceId: "" }),
-      context(server.id),
+    const listed = await listJobsRoute(request(`/api/jobs?status=queued&page=1&pageSize=50`));
+    expect(listed.status).toBe(200);
+    const body = (await listed.json()) as JobsBody;
+    expect(body).toMatchObject({ total: 2, page: 1, pageSize: 50 });
+    expect(body.jobs.map((job) => job.id)).toEqual(
+      expect.arrayContaining([scanBody.job.id, checkBody.job.id]),
     );
 
-    expect(response.status).toBe(400);
+    const scans = await listJobsRoute(request(`/api/jobs?kind=scan`));
+    const scansBody = (await scans.json()) as JobsBody;
+    expect(scansBody.jobs).toHaveLength(1);
+    expect(scansBody.jobs[0]?.id).toBe(scanBody.job.id);
+
+    const byServer = await listJobsRoute(request(`/api/jobs?serverId=${second.id}`));
+    expect(((await byServer.json()) as JobsBody).jobs).toHaveLength(1);
+
+    expect((await listJobsRoute(request(`/api/jobs?pageSize=10`))).status).toBe(400);
+    expect((await listJobsRoute(request(`/api/jobs?page=0`))).status).toBe(400);
+  });
+
+  it("returns the job and its stored logs, or 404", async () => {
+    const target = server();
+    const response = await scanRoute(
+      request(`/api/servers/${target.id}/scan`, { method: "POST" }),
+      {
+        params: Promise.resolve({ id: target.id }),
+      },
+    );
+    const { job } = (await response.json()) as JobBody;
+    appendJobLog(db, job.id, { stream: "stdout", chunk: "hello\n", createdAt: NOW });
+
+    const detail = await getJobRoute(request(`/api/jobs/${job.id}`), {
+      params: Promise.resolve({ id: job.id }),
+    });
+    expect(detail.status).toBe(200);
+    const body = (await detail.json()) as JobDetailBody;
+    expect(body.job).toMatchObject({ id: job.id, kind: "scan" });
+    expect(body.logs).toMatchObject({
+      maxSeq: 1,
+      logBytes: Buffer.byteLength("hello\n", "utf8"),
+    });
+    expect(body.logs.entries).toEqual([
+      expect.objectContaining({ seq: 1, stream: "stdout", chunk: "hello\n" }),
+    ]);
+
+    expect(
+      (
+        await getJobRoute(request(`/api/jobs/missing`), {
+          params: Promise.resolve({ id: "missing" }),
+        })
+      ).status,
+    ).toBe(404);
   });
 });

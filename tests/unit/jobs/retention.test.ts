@@ -1,217 +1,227 @@
 import { eq } from "drizzle-orm";
+import { nanoid } from "nanoid";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
-import { jobs } from "@/lib/db/schema";
-import { insertServiceCheck, listServiceChecks } from "@/lib/db/repositories/checks";
-import { createJob } from "@/lib/db/repositories/jobs";
-import { appendJobLog, getJobLogText } from "@/lib/db/repositories/logs";
+import type { Database } from "@/lib/db";
+import { cancelQueuedJob, enqueueJob, getJob } from "@/lib/db/repositories/jobs";
+import { appendJobLog } from "@/lib/db/repositories/logs";
 import { createServer } from "@/lib/db/repositories/servers";
 import { upsertDiscoveredService } from "@/lib/db/repositories/services";
-import type { CheckResult } from "@/lib/domain/types";
-import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
-import {
-  DAY_MS,
-  RETENTION_INTERVAL_MS,
-  RetentionRunner,
-  runRetention,
-  startRetention,
-} from "@/lib/jobs/retention";
-
+import { jobLogs, jobs, serviceChecks } from "@/lib/db/schema";
+import { DEFAULT_SETTINGS, type Settings } from "@/lib/domain/settings";
+import { RETENTION_INTERVAL_MS, runRetention, startRetention } from "@/lib/jobs/retention";
 import { createTestDb } from "../../helpers/db";
 
 const NOW = 1_700_000_000_000;
-const settings = {
-  ...DEFAULT_SETTINGS,
-  jobLogRetentionDays: 30,
-  jobRetentionDays: 90,
-  checkRetentionDays: 90,
-};
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
-const checkResult: CheckResult = {
-  status: "ok",
-  currentVersion: "1.0.0",
-  availableVersion: "1.0.1",
-  updateAvailable: true,
-  details: {},
-};
+const settings: Settings = { ...DEFAULT_SETTINGS };
 
-function createJobAt(db: ReturnType<typeof createTestDb>, serverId: string, createdAt: number) {
-  const job = createJob(db, { kind: "check", serverId });
-  db.update(jobs).set({ createdAt }).where(eq(jobs.id, job.id)).run();
-  return job;
-}
-
-function createServiceAt(db: ReturnType<typeof createTestDb>, serverId: string, createdAt: number) {
-  return upsertDiscoveredService(
-    db,
-    serverId,
+function createFixture(database: Database): { serverId: string; serviceId: string } {
+  const server = createServer(database, {
+    name: "retention-server",
+    host: "192.0.2.20",
+    username: "root",
+    keyFile: "id_ed25519",
+    hostKeyFingerprint: "SHA256:" + "b".repeat(43),
+  });
+  const { service } = upsertDiscoveredService(
+    database,
+    server.id,
     {
-      type: "systemd",
-      name: "demo.service",
-      identifier: "demo.service",
-      path: null,
-      config: { unit: "demo.service", repoPath: null, updateCommand: null },
+      type: "compose",
+      name: "demo",
+      identifier: "demo",
+      path: "/srv/demo",
+      config: {
+        projectName: "demo",
+        configFiles: ["/srv/demo/compose.yml"],
+        workdir: "/srv/demo",
+        buildServices: ["api"],
+      },
     },
-    createdAt,
-  ).service;
+    NOW,
+  );
+
+  return { serverId: server.id, serviceId: service.id };
 }
 
-afterEach(() => {
-  vi.useRealTimers();
-});
+function insertChecks(
+  database: Database,
+  serviceId: string,
+  count: number,
+  checkedAt: number,
+): void {
+  database.transaction((tx) => {
+    for (let index = 0; index < count; index += 1) {
+      tx.insert(serviceChecks)
+        .values({
+          id: nanoid(),
+          serviceId,
+          checkedAt,
+          status: "ok",
+          currentVersion: "1.0.0",
+          availableVersion: "1.1.0",
+          details: "{}",
+        })
+        .run();
+    }
+  });
+}
 
-describe("runRetention", () => {
-  it("removes expired logs, jobs, and checks and returns their counts", () => {
-    const db = createTestDb();
-    const server = createServer(db, {
-      name: "vps-1",
-      host: "192.0.2.10",
-      username: "root",
-      keyFile: "id_ed25519",
-      hostKeyFingerprint: "SHA256:abc",
-    });
-    const service = createServiceAt(db, server.id, NOW - 10 * DAY_MS);
+describe("retention", () => {
+  const databases: Database[] = [];
 
-    const oldJob = createJobAt(db, server.id, NOW - 100 * DAY_MS);
-    const recentJob = createJobAt(db, server.id, NOW - 10 * DAY_MS);
-    appendJobLog(db, oldJob.id, { stream: "stdout", chunk: "old", createdAt: NOW - 100 * DAY_MS });
-    appendJobLog(db, recentJob.id, {
-      stream: "stdout",
-      chunk: "recent",
-      createdAt: NOW - 10 * DAY_MS,
-    });
-
-    insertServiceCheck(db, service.id, checkResult, NOW - 100 * DAY_MS);
-    insertServiceCheck(db, service.id, checkResult, NOW - 10 * DAY_MS);
-
-    expect(runRetention(db, NOW, settings)).toEqual({ logs: 1, jobs: 1, checks: 1 });
-
-    expect(
-      db
-        .select()
-        .from(jobs)
-        .all()
-        .map((row) => row.id),
-    ).toEqual([recentJob.id]);
-    expect(getJobLogText(db, oldJob.id)).toBe("");
-    expect(getJobLogText(db, recentJob.id)).toContain("recent");
-    expect(listServiceChecks(db, service.id)).toHaveLength(1);
+  afterEach(() => {
+    vi.useRealTimers();
+    for (const db of databases.splice(0)) {
+      db.$client.close();
+    }
   });
 
-  it("keeps rows exactly on the cutoff and deletes rows one millisecond older", () => {
-    const db = createTestDb();
-    const server = createServer(db, {
-      name: "vps-1",
-      host: "192.0.2.10",
-      username: "root",
-      keyFile: "id_ed25519",
-      hostKeyFingerprint: "SHA256:abc",
-    });
-    const service = createServiceAt(db, server.id, NOW - 200 * DAY_MS);
+  function db(): Database {
+    const database = createTestDb();
+    databases.push(database);
+    return database;
+  }
 
-    const logCutoff = NOW - settings.jobLogRetentionDays * DAY_MS;
-    const jobCutoff = NOW - settings.jobRetentionDays * DAY_MS;
-    const checkCutoff = NOW - settings.checkRetentionDays * DAY_MS;
+  it("deletes expired logs, terminal jobs, and checks independently", () => {
+    const database = db();
+    const { serverId, serviceId } = createFixture(database);
+    const job = enqueueJob(database, { kind: "scan", serverId }).job;
+    expect(cancelQueuedJob(database, job.id, NOW)).toBe(true);
+    database.update(jobs).set({ createdAt: NOW }).where(eq(jobs.id, job.id)).run();
+    appendJobLog(database, job.id, { stream: "stdout", chunk: "old log", createdAt: NOW });
+    insertChecks(database, serviceId, 1, NOW);
 
-    const boundaryJob = createJobAt(db, server.id, jobCutoff);
-    const oldJob = createJobAt(db, server.id, jobCutoff - 1);
-    appendJobLog(db, boundaryJob.id, { stream: "stdout", chunk: "keep", createdAt: logCutoff });
-    appendJobLog(db, boundaryJob.id, {
-      stream: "stdout",
-      chunk: "drop",
-      createdAt: logCutoff - 1,
-    });
+    const retention = runRetention(database, NOW + 100 * DAY, settings);
 
-    insertServiceCheck(db, service.id, checkResult, checkCutoff);
-    insertServiceCheck(db, service.id, checkResult, checkCutoff - 1);
-
-    expect(runRetention(db, NOW, settings)).toEqual({ logs: 1, jobs: 1, checks: 1 });
-
-    expect(getJobLogText(db, boundaryJob.id)).toContain("keep");
-    expect(getJobLogText(db, boundaryJob.id)).not.toContain("drop");
-    expect(
-      db
-        .select()
-        .from(jobs)
-        .all()
-        .map((row) => row.id),
-    ).toEqual([boundaryJob.id]);
-    expect(
-      db
-        .select()
-        .from(jobs)
-        .all()
-        .map((row) => row.id),
-    ).not.toContain(oldJob.id);
-    expect(listServiceChecks(db, service.id)).toHaveLength(1);
+    expect(retention).toEqual({ logs: 1, jobs: 1, checks: 1 });
+    expect(database.select().from(jobs).all()).toEqual([]);
+    expect(database.select().from(jobLogs).all()).toEqual([]);
+    expect(database.select().from(serviceChecks).all()).toEqual([]);
   });
-});
 
-describe("RetentionRunner", () => {
-  it("runs immediately, repeats every 24 hours, and stops idempotently", () => {
+  it("never deletes active jobs or their logs", () => {
+    const database = db();
+    const { serverId } = createFixture(database);
+    const active = enqueueJob(database, { kind: "scan", serverId }).job;
+    database.update(jobs).set({ createdAt: NOW }).where(eq(jobs.id, active.id)).run();
+    appendJobLog(database, active.id, { stream: "stdout", chunk: "active log", createdAt: NOW });
+
+    const retention = runRetention(database, NOW + 100 * DAY, settings);
+
+    expect(retention).toEqual({ logs: 0, jobs: 0, checks: 0 });
+    expect(getJob(database, active.id)).toBeDefined();
+    expect(database.select().from(jobLogs).where(eq(jobLogs.jobId, active.id)).all()).toHaveLength(
+      1,
+    );
+  });
+
+  it("uses separate retention windows for logs, jobs, and checks", () => {
+    const database = db();
+    const { serverId, serviceId } = createFixture(database);
+    const job = enqueueJob(database, { kind: "scan", serverId }).job;
+    cancelQueuedJob(database, job.id, NOW);
+    database.update(jobs).set({ createdAt: NOW }).where(eq(jobs.id, job.id)).run();
+    appendJobLog(database, job.id, { stream: "stdout", chunk: "log", createdAt: NOW });
+    insertChecks(database, serviceId, 1, NOW);
+
+    const onlyLogRetention = {
+      ...settings,
+      jobLogRetentionDays: 1,
+      jobRetentionDays: 90,
+      checkRetentionDays: 90,
+    };
+    expect(runRetention(database, NOW + 2 * DAY, onlyLogRetention)).toEqual({
+      logs: 1,
+      jobs: 0,
+      checks: 0,
+    });
+
+    expect(runRetention(database, NOW + 100 * DAY, settings)).toEqual({
+      logs: 0,
+      jobs: 1,
+      checks: 1,
+    });
+  });
+
+  it("deletes at most 500 rows per DELETE and 10 batches per run", () => {
+    const database = db();
+    const { serviceId } = createFixture(database);
+    insertChecks(database, serviceId, 6001, NOW);
+
+    expect(runRetention(database, NOW + 100 * DAY, settings)).toEqual({
+      logs: 0,
+      jobs: 0,
+      checks: 5000,
+    });
+    expect(database.select().from(serviceChecks).all()).toHaveLength(1001);
+
+    expect(runRetention(database, NOW + 100 * DAY, settings)).toEqual({
+      logs: 0,
+      jobs: 0,
+      checks: 1001,
+    });
+    expect(database.select().from(serviceChecks).all()).toEqual([]);
+  });
+
+  it("keeps its timer alive after a failed run and recovers on the next day", () => {
     vi.useFakeTimers();
-    const db = createTestDb();
-    const server = createServer(db, {
-      name: "vps-1",
-      host: "192.0.2.10",
-      username: "root",
-      keyFile: "id_ed25519",
-      hostKeyFingerprint: "SHA256:abc",
-    });
-    const runner = new RetentionRunner({
-      db,
-      settings,
-      now: () => NOW,
-      intervalMs: RETENTION_INTERVAL_MS,
-    });
+    const database = db();
+    const { serviceId } = createFixture(database);
+    insertChecks(database, serviceId, 1, NOW - 100 * DAY);
+    let settingsCalls = 0;
+    const flakySettings = (): Settings => {
+      settingsCalls += 1;
+      if (settingsCalls === 1) {
+        throw new Error("temporary settings failure");
+      }
+      return settings;
+    };
 
-    const firstOldJob = createJobAt(db, server.id, NOW - 100 * DAY_MS);
-    runner.start();
-    expect(db.select().from(jobs).all()).toEqual([]);
-    expect(runner.isRunning()).toBe(true);
-
-    const secondOldJob = createJobAt(db, server.id, NOW - 100 * DAY_MS);
-    vi.advanceTimersByTime(RETENTION_INTERVAL_MS);
-    expect(db.select().from(jobs).all()).toEqual([]);
-    expect(firstOldJob.id).not.toBe(secondOldJob.id);
-
-    runner.stop();
-    runner.stop();
-    expect(runner.isRunning()).toBe(false);
-
-    createJobAt(db, server.id, NOW - 100 * DAY_MS);
-    vi.advanceTimersByTime(RETENTION_INTERVAL_MS * 2);
-    expect(db.select().from(jobs).all()).toHaveLength(1);
-  });
-
-  it("startRetention returns an idempotent stop function", () => {
-    vi.useFakeTimers();
-    const db = createTestDb();
     const stop = startRetention({
-      db,
-      settings,
+      db: database,
+      settings: flakySettings,
       now: () => NOW,
       intervalMs: RETENTION_INTERVAL_MS,
     });
 
+    expect(database.select().from(serviceChecks).all()).toHaveLength(1);
+
+    vi.advanceTimersByTime(RETENTION_INTERVAL_MS);
+    expect(database.select().from(serviceChecks).all()).toEqual([]);
+
+    vi.advanceTimersByTime(10 * RETENTION_INTERVAL_MS);
     stop();
-    stop();
-    expect(() => vi.advanceTimersByTime(RETENTION_INTERVAL_MS)).not.toThrow();
   });
 
-  it("reports retention failures instead of throwing from the timer", () => {
-    const db = createTestDb();
-    const errors: unknown[] = [];
-    const runner = new RetentionRunner({
-      db,
-      settings: () => {
-        throw new Error("settings unavailable");
-      },
-      now: () => NOW,
-      onError: (error) => errors.push(error),
+  it("starts retention immediately and repeats every 24 hours until stopped", () => {
+    vi.useFakeTimers();
+    const database = db();
+    const { serviceId } = createFixture(database);
+    let now = NOW;
+    insertChecks(database, serviceId, 1, NOW - 100 * DAY);
+
+    const stop = startRetention({
+      db: database,
+      settings,
+      now: () => now,
+      intervalMs: RETENTION_INTERVAL_MS,
     });
 
-    expect(() => runner.runNow()).not.toThrow();
-    expect(errors).toHaveLength(1);
+    expect(RETENTION_INTERVAL_MS).toBe(24 * HOUR);
+    expect(database.select().from(serviceChecks).all()).toEqual([]);
+
+    insertChecks(database, serviceId, 1, NOW - 100 * DAY);
+    now += RETENTION_INTERVAL_MS;
+    vi.advanceTimersByTime(RETENTION_INTERVAL_MS);
+    expect(database.select().from(serviceChecks).all()).toEqual([]);
+
+    stop();
+    insertChecks(database, serviceId, 1, NOW - 100 * DAY);
+    now += RETENTION_INTERVAL_MS;
+    vi.advanceTimersByTime(RETENTION_INTERVAL_MS);
+    expect(database.select().from(serviceChecks).all()).toHaveLength(1);
   });
 });

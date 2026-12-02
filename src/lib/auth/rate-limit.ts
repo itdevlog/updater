@@ -1,59 +1,163 @@
-interface FailureRecord {
-  count: number;
-  windowStart: number;
+export const LOGIN_RATE_LIMIT = {
+  limit: 5,
+  windowMs: 15 * 60_000,
+} as const;
+
+export const MUTATION_RATE_LIMIT = {
+  limit: 20,
+  windowMs: 60_000,
+} as const;
+
+/** Host-key probes have their own budget, separate from mutations. */
+export const PROBE_RATE_LIMIT = {
+  limit: 20,
+  windowMs: 60_000,
+} as const;
+
+/** Bulk check/apply has its own bucket, separate from single mutations. */
+export const BULK_RATE_LIMIT = {
+  limit: 20,
+  windowMs: 60_000,
+} as const;
+
+/** Check-all has its own bucket, separate from single mutations and bulk. */
+export const CHECK_ALL_RATE_LIMIT = {
+  limit: 20,
+  windowMs: 60_000,
+} as const;
+
+export const MAX_RATE_LIMIT_BUCKETS = 10_000;
+
+export interface BucketedRateLimiter {
+  isBlocked(key: string): boolean;
+  recordFailure(key: string): void;
+  reset(key: string): void;
+  consume(key: string): boolean;
 }
 
-export const LOGIN_RATE_LIMIT = 5;
-export const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60_000;
+interface Bucket {
+  count: number;
+  resetAt: number;
+}
 
 /**
- * In-memory fixed-window rate limiter for failed login attempts.
- *
- * The clock is injectable so tests can advance time without sleeping.
+ * Fixed-window in-memory limiter. Expired buckets are pruned on every access
+ * and the map has a hard upper bound, so spoofed identifiers cannot grow
+ * memory without limit.
  */
-export class LoginRateLimiter {
-  private readonly attempts = new Map<string, FailureRecord>();
+export class LoginRateLimiter implements BucketedRateLimiter {
+  private readonly buckets = new Map<string, Bucket>();
 
   constructor(
-    private readonly limit: number = LOGIN_RATE_LIMIT,
-    private readonly windowMs: number = LOGIN_RATE_LIMIT_WINDOW_MS,
+    private readonly limit: number = LOGIN_RATE_LIMIT.limit,
+    private readonly windowMs: number = LOGIN_RATE_LIMIT.windowMs,
     private readonly now: () => number = () => Date.now(),
-  ) {}
-
-  isBlocked(ip: string): boolean {
-    const record = this.attempts.get(ip);
-    if (record === undefined) {
-      return false;
+    private readonly maxBuckets: number = MAX_RATE_LIMIT_BUCKETS,
+  ) {
+    if (limit < 1 || windowMs < 1 || maxBuckets < 1) {
+      throw new Error("Rate limiter limits must be positive");
     }
-
-    if (this.isExpired(record)) {
-      this.attempts.delete(ip);
-      return false;
-    }
-
-    return record.count >= this.limit;
   }
 
-  recordFailure(ip: string): void {
-    const timestamp = this.now();
-    const record = this.attempts.get(ip);
+  get size(): number {
+    this.pruneExpired();
+    return this.buckets.size;
+  }
 
-    if (record === undefined || this.isExpired(record, timestamp)) {
-      this.attempts.set(ip, { count: 1, windowStart: timestamp });
+  isBlocked(key: string): boolean {
+    this.pruneExpired();
+    const bucket = this.buckets.get(key);
+    return bucket !== undefined && bucket.count >= this.limit;
+  }
+
+  recordFailure(key: string): void {
+    const now = this.now();
+    this.pruneExpired(now);
+
+    const existing = this.buckets.get(key);
+    if (existing !== undefined && existing.resetAt > now) {
+      existing.count += 1;
       return;
     }
 
-    record.count += 1;
+    if (existing !== undefined) {
+      this.buckets.delete(key);
+    }
+    this.makeRoom();
+    this.buckets.set(key, { count: 1, resetAt: now + this.windowMs });
   }
 
-  reset(ip: string): void {
-    this.attempts.delete(ip);
+  reset(key: string): void {
+    this.buckets.delete(key);
   }
 
-  private isExpired(record: FailureRecord, timestamp: number = this.now()): boolean {
-    return timestamp - record.windowStart >= this.windowMs;
+  /** Consumes one slot, or reports false without consuming when blocked. */
+  consume(key: string): boolean {
+    if (this.isBlocked(key)) {
+      return false;
+    }
+    this.recordFailure(key);
+    return true;
+  }
+
+  private pruneExpired(now = this.now()): void {
+    for (const [key, bucket] of this.buckets) {
+      if (bucket.resetAt <= now) {
+        this.buckets.delete(key);
+      }
+    }
+  }
+
+  private makeRoom(): void {
+    while (this.buckets.size >= this.maxBuckets) {
+      const oldest = this.buckets.keys().next();
+      if (oldest.done === true) {
+        return;
+      }
+      this.buckets.delete(oldest.value);
+    }
   }
 }
 
-/** Process-wide limiter used by the login route. */
+/** Twenty mutating requests per minute, keyed by administrator/IP. */
+export class MutationRateLimiter extends LoginRateLimiter {
+  constructor(now: () => number = () => Date.now()) {
+    super(MUTATION_RATE_LIMIT.limit, MUTATION_RATE_LIMIT.windowMs, now);
+  }
+}
+
+/** Twenty host-key probes per minute per client IP. */
+export class ProbeRateLimiter extends LoginRateLimiter {
+  constructor(now: () => number = () => Date.now()) {
+    super(PROBE_RATE_LIMIT.limit, PROBE_RATE_LIMIT.windowMs, now);
+  }
+}
+
+/** Twenty bulk requests per minute per client IP, separate from mutations. */
+export class BulkRateLimiter extends LoginRateLimiter {
+  constructor(now: () => number = () => Date.now()) {
+    super(BULK_RATE_LIMIT.limit, BULK_RATE_LIMIT.windowMs, now);
+  }
+}
+
+/** Twenty check-all requests per minute per client IP. */
+export class CheckAllRateLimiter extends LoginRateLimiter {
+  constructor(now: () => number = () => Date.now()) {
+    super(CHECK_ALL_RATE_LIMIT.limit, CHECK_ALL_RATE_LIMIT.windowMs, now);
+  }
+}
+
+/** One process-wide login limiter, shared by every login request. */
 export const loginRateLimiter = new LoginRateLimiter();
+
+/** Shared budget for later probe/check-all/bulk mutation routes. */
+export const mutationRateLimiter = new MutationRateLimiter();
+
+/** Dedicated process-wide probe limiter, never shared with mutations. */
+export const probeRateLimiter = new ProbeRateLimiter();
+
+/** Dedicated process-wide bulk limiter, never shared with single mutations. */
+export const bulkRateLimiter = new BulkRateLimiter();
+
+/** Dedicated process-wide check-all limiter, never shared with mutations or bulk. */
+export const checkAllRateLimiter = new CheckAllRateLimiter();

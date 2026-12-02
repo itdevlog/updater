@@ -1,281 +1,318 @@
 import type { AddressInfo } from "node:net";
-
 import { Server, utils, type Connection, type ServerChannel, type SFTPWrapper } from "ssh2";
-
 import { fingerprintFromKey } from "@/lib/ssh/fingerprint";
 
-/** Result written to the exec channel when a handler returns an object. */
 export interface MockCommandResult {
   stdout?: string | Buffer;
   stderr?: string | Buffer;
   code?: number;
+  /** Signal name without the SIG prefix, e.g. "KILL" or "SEGV". */
+  signal?: string;
+  /** Optional core-dump flag sent with an exit-signal. */
+  coreDumped?: boolean;
+  /** Optional description sent with an exit-signal. */
+  signalDescription?: string;
+  /** Delay before exit/end (and before a disconnect). */
+  delayMs?: number;
+  /** Leave the channel open so the client can time out. */
+  keepOpen?: boolean;
+  /** Abruptly drop the TCP connection instead of sending an exit status. */
+  disconnect?: boolean;
 }
 
-/**
- * Handles one exec request. Receives the raw remote command (already wrapped in
- * `bash -lc ...` by the production executor). Return a result to have the mock
- * server write it and close the channel, or return nothing to keep the stream
- * open and write/close it yourself (needed for streaming and timeout tests).
- */
 export type MockCommandHandler = (
   command: string,
   stream: ServerChannel,
-) => void | MockCommandResult | Promise<void | MockCommandResult>;
+) => MockCommandResult | void;
 
 export interface MockSshServerOptions {
-  handler: MockCommandHandler;
-  /** In-memory files exposed through the SFTP subsystem, keyed by absolute path. */
+  handler?: MockCommandHandler;
+  /** Remote paths served through SFTP. */
   files?: Record<string, string | Buffer>;
-  /** Reject every authentication attempt to exercise SSH_AUTH_FAILED. */
-  rejectAuth?: boolean;
-  /** Never respond to SFTP READ requests, to exercise client timeouts/aborts. */
-  hangSftpReads?: boolean;
-  /** Called when an SFTP READ request arrives (used to time a client abort). */
-  onSftpRead?: () => void;
+  /** Pre-generated OpenSSH ed25519 private key. */
+  hostKey?: string;
 }
 
 export interface MockSshServer {
-  port: number;
-  /** Raw ed25519 host key blob as sent during the SSH handshake. */
-  hostKey: Buffer;
-  /** OpenSSH SHA256 fingerprint of `hostKey`. */
-  fingerprint: string;
-  /** OpenSSH-format ed25519 private key accepted by the mock server. */
-  clientKey: string;
-  /** Current number of open TCP connections (used to verify cleanup). */
-  activeConnections: () => number;
-  close: () => Promise<void>;
+  readonly port: number;
+  readonly hostKey: Buffer;
+  readonly fingerprint: string;
+  readonly authAttempts: number;
+  readonly commands: string[];
+  readonly files: Record<string, Buffer>;
+  readonly activeSftpSessions: number;
+  close(): Promise<void>;
+  rotateHostKey(): Promise<void>;
+  dropConnections(): void;
 }
 
-const SFTP_OK = 0;
-const SFTP_EOF = 1;
-const SFTP_NO_SUCH_FILE = 2;
-const SFTP_FAILURE = 4;
-const S_IFREG = 0o100000;
+interface HostKey {
+  privateKey: string;
+  publicKey: Buffer;
+  fingerprint: string;
+}
 
-/**
- * Starts a real `ssh2.Server` used by integration tests. It records the host
- * key, accepts only the generated client public key, and serves commands/SFTP
- * from memory.
- */
-export async function startMockSshServer(options: MockSshServerOptions): Promise<MockSshServer> {
-  const hostPair = utils.generateKeyPairSync("ed25519");
-  const hostKey = parsedPublicBlob(hostPair.private);
-  const clientPair = utils.generateKeyPairSync("ed25519");
-  const clientPublicKey = parsedPublicBlob(clientPair.private);
-  const files = new Map<string, Buffer>();
-  for (const [name, content] of Object.entries(options.files ?? {})) {
-    files.set(name, Buffer.isBuffer(content) ? content : Buffer.from(content));
+function createHostKey(privateKey?: string): HostKey {
+  let key = privateKey;
+  let parsed = key === undefined ? new Error("missing host key") : utils.parseKey(key);
+
+  // A rare crypto/generation failure under parallel test load should not make
+  // the fixture flaky; retry fresh keys before failing the test. The retry must
+  // not depend on `key` still being undefined, because the first attempt
+  // assigns it.
+  for (
+    let attempt = 0;
+    parsed instanceof Error && privateKey === undefined && attempt < 5;
+    attempt += 1
+  ) {
+    key = utils.generateKeyPairSync("ed25519").private;
+    parsed = utils.parseKey(key);
   }
 
-  const connections = new Set<Connection>();
-  const server = new Server({ hostKeys: [hostPair.private] }, (connection) => {
-    connections.add(connection);
-    connection.on("close", () => connections.delete(connection));
-    connection.on("error", () => connections.delete(connection));
+  if (key === undefined || parsed instanceof Error) {
+    throw parsed instanceof Error ? parsed : new Error("Failed to create host key");
+  }
 
-    connection.on("authentication", (ctx) => {
-      if (options.rejectAuth) {
-        ctx.reject();
-        return;
-      }
-      if (ctx.method === "publickey") {
-        if (!ctx.key.data.equals(clientPublicKey)) {
-          ctx.reject(["publickey"]);
-          return;
-        }
-        ctx.accept();
-        return;
-      }
-      ctx.reject(["publickey"]);
-    });
-
-    connection.on("ready", () => {
-      connection.on("session", (accept) => {
-        const session = accept();
-
-        session.on("exec", (acceptExec, _reject, info) => {
-          const stream = acceptExec();
-          void handleCommand(options.handler, info.command, stream);
-        });
-
-        session.on("sftp", (acceptSftp) => {
-          const sftp = acceptSftp();
-          serveSftp(sftp, files, {
-            hangReads: options.hangSftpReads ?? false,
-            onRead: options.onSftpRead,
-          });
-        });
-      });
-    });
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.removeListener("error", reject);
-      resolve();
-    });
-  });
-
-  const port = (server.address() as AddressInfo).port;
+  const publicKey = parsed.getPublicSSH();
 
   return {
-    port,
-    hostKey,
-    fingerprint: fingerprintFromKey(hostKey),
-    clientKey: clientPair.private,
-    activeConnections: () => connections.size,
-    close: async () => {
-      for (const connection of connections) {
-        connection.end();
-      }
-      const closable = server as unknown as {
-        closeAllConnections?: () => void;
-      };
-      if (typeof closable.closeAllConnections === "function") {
-        closable.closeAllConnections();
-      }
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
+    privateKey: key,
+    publicKey,
+    fingerprint: fingerprintFromKey(publicKey),
   };
 }
 
-function parsedPublicBlob(privateKey: string): Buffer {
-  const parsed = utils.parseKey(privateKey);
-  if (parsed instanceof Error) {
-    throw parsed;
-  }
-  return parsed.getPublicSSH();
-}
+/**
+ * A real in-process SSH server for integration tests. It accepts publickey
+ * authentication, serves commands through the supplied handler and counts
+ * every authentication request (including `none`) and every exec request.
+ */
+export async function startMockSshServer(
+  options: MockSshServerOptions = {},
+): Promise<MockSshServer> {
+  const files: Record<string, Buffer> = Object.fromEntries(
+    Object.entries(options.files ?? {}).map(([name, content]) => [
+      name,
+      Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8"),
+    ]),
+  );
+  const commands: string[] = [];
+  const connections = new Set<Connection>();
+  let authAttempts = 0;
+  let activeSftpSessions = 0;
+  let host = createHostKey(options.hostKey);
+  let port = 0;
+  let server: Server;
 
-async function handleCommand(
-  handler: MockCommandHandler,
-  command: string,
-  stream: ServerChannel,
-): Promise<void> {
-  try {
-    const result = await handler(command, stream);
-    if (!result) {
+  function dropConnections(): void {
+    for (const connection of connections) {
+      const socket = (connection as unknown as { _sock?: { destroy(): void } })._sock;
+      socket?.destroy();
+    }
+    connections.clear();
+  }
+
+  function scheduleDisconnect(delayMs: number | undefined): void {
+    setTimeout(() => dropConnections(), Math.max(delayMs ?? 10, 0));
+  }
+
+  function handleExec(command: string, channel: ServerChannel): void {
+    let result: MockCommandResult = {};
+
+    try {
+      result = options.handler?.(command, channel) ?? {};
+    } catch (error) {
+      channel.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      channel.exit(1);
+      channel.end();
       return;
     }
+
     if (result.stdout !== undefined) {
-      stream.write(result.stdout);
+      channel.write(result.stdout);
     }
     if (result.stderr !== undefined) {
-      stream.stderr.write(result.stderr);
+      channel.stderr.write(result.stderr);
     }
-    stream.exit(result.code ?? 0);
-    stream.end();
-  } catch (error) {
-    stream.stderr.write(error instanceof Error ? error.message : String(error));
-    stream.exit(1);
-    stream.end();
+
+    if (result.disconnect === true) {
+      scheduleDisconnect(result.delayMs);
+      return;
+    }
+    if (result.keepOpen === true) {
+      return;
+    }
+
+    const finish = (): void => {
+      if (result.signal !== undefined) {
+        channel.exit(result.signal, result.coreDumped ?? false, result.signalDescription ?? "");
+      } else {
+        channel.exit(result.code ?? 0);
+      }
+      channel.end();
+    };
+
+    if (result.delayMs !== undefined && result.delayMs > 0) {
+      setTimeout(finish, result.delayMs);
+    } else {
+      finish();
+    }
   }
-}
 
-function serveSftp(
-  sftp: SFTPWrapper,
-  files: Map<string, Buffer>,
-  options: { hangReads: boolean; onRead?: () => void },
-): void {
-  const handles = new Map<number, { path: string; content: Buffer }>();
-  let nextHandle = 1;
+  function serveSftp(sftp: SFTPWrapper): void {
+    const handles = new Map<string, Buffer>();
+    let nextHandle = 1;
 
-  sftp.on("OPEN", (reqid: number, filename: string) => {
-    const content = files.get(filename);
-    if (content === undefined) {
-      sftp.status(reqid, SFTP_NO_SUCH_FILE);
-      return;
-    }
-    const handle = Buffer.alloc(4);
-    const id = nextHandle++;
-    handle.writeUInt32BE(id, 0);
-    handles.set(id, { path: filename, content });
-    sftp.handle(reqid, handle);
-  });
+    sftp.on("OPEN", (requestId, filename) => {
+      const content = files[filename];
 
-  sftp.on("READ", (reqid: number, handle: Buffer, offset: number, length: number) => {
-    options.onRead?.();
-    if (options.hangReads) {
-      return;
-    }
-    const file = lookupHandle(handles, handle);
-    if (!file) {
-      sftp.status(reqid, SFTP_FAILURE);
-      return;
-    }
-    if (offset >= file.content.length) {
-      sftp.status(reqid, SFTP_EOF);
-      return;
-    }
-    sftp.data(reqid, file.content.subarray(offset, offset + length));
-  });
+      if (content === undefined) {
+        sftp.status(requestId, utils.sftp.STATUS_CODE.NO_SUCH_FILE);
+        return;
+      }
 
-  const sendAttrs = (reqid: number, path: string) => {
-    const content = files.get(path);
-    if (content === undefined) {
-      sftp.status(reqid, SFTP_NO_SUCH_FILE);
-      return;
-    }
-    sftp.attrs(reqid, {
-      mode: S_IFREG | 0o644,
-      uid: 0,
-      gid: 0,
-      size: content.length,
-      atime: Date.now(),
-      mtime: Date.now(),
+      const handle = Buffer.from(`h${nextHandle}`, "utf8");
+      nextHandle += 1;
+      handles.set(handle.toString("hex"), content);
+      sftp.handle(requestId, handle);
     });
-  };
 
-  sftp.on("STAT", (reqid: number, path: string) => sendAttrs(reqid, path));
-  sftp.on("LSTAT", (reqid: number, path: string) => sendAttrs(reqid, path));
-  sftp.on("FSTAT", (reqid: number, handle: Buffer) => {
-    const file = lookupHandle(handles, handle);
-    if (!file) {
-      sftp.status(reqid, SFTP_FAILURE);
-      return;
-    }
-    sendAttrs(reqid, file.path);
-  });
-  sftp.on("REALPATH", (reqid: number, path: string) => {
-    sftp.name(reqid, [
-      {
-        filename: path,
-        longname: path,
-        attrs: {
-          mode: S_IFREG | 0o644,
-          uid: 0,
-          gid: 0,
-          size: 0,
-          atime: Date.now(),
-          mtime: Date.now(),
-        },
-      },
-    ]);
-  });
-  sftp.on("CLOSE", (reqid: number, handle: Buffer) => {
-    const id = readHandle(handle);
-    if (id === null || !handles.delete(id)) {
-      sftp.status(reqid, SFTP_FAILURE);
-      return;
-    }
-    sftp.status(reqid, SFTP_OK);
-  });
-  sftp.on("FSETSTAT", (reqid: number) => sftp.status(reqid, SFTP_OK));
-}
+    sftp.on("READ", (requestId, handle, offset, length) => {
+      const content = handles.get(handle.toString("hex"));
 
-function readHandle(handle: Buffer): number | null {
-  if (handle.length !== 4) {
-    return null;
+      if (content === undefined) {
+        sftp.status(requestId, utils.sftp.STATUS_CODE.FAILURE);
+        return;
+      }
+
+      const start = Number(offset);
+
+      if (start >= content.length) {
+        sftp.status(requestId, utils.sftp.STATUS_CODE.EOF);
+        return;
+      }
+
+      sftp.data(requestId, content.subarray(start, Math.min(start + length, content.length)));
+    });
+
+    sftp.on("CLOSE", (requestId, handle) => {
+      handles.delete(handle.toString("hex"));
+      sftp.status(requestId, utils.sftp.STATUS_CODE.OK);
+    });
   }
-  return handle.readUInt32BE(0);
-}
 
-function lookupHandle(
-  handles: Map<number, { path: string; content: Buffer }>,
-  handle: Buffer,
-): { path: string; content: Buffer } | undefined {
-  const id = readHandle(handle);
-  return id === null ? undefined : handles.get(id);
+  function createServer(): Server {
+    const instance = new Server(
+      {
+        hostKeys: [host.privateKey],
+        keepaliveInterval: 5_000,
+        keepaliveCountMax: 3,
+      },
+      (connection) => {
+        connections.add(connection);
+        connection.on("close", () => connections.delete(connection));
+        connection.on("error", () => connections.delete(connection));
+
+        connection.on("authentication", (context) => {
+          authAttempts += 1;
+
+          if (context.method === "publickey") {
+            context.accept();
+          } else {
+            context.reject(["publickey"]);
+          }
+        });
+
+        connection.on("session", (acceptSession) => {
+          const session = acceptSession();
+
+          session.on("exec", (acceptExec, _rejectExec, info) => {
+            commands.push(info.command);
+            handleExec(info.command, acceptExec());
+          });
+
+          session.on("sftp", (acceptSftp) => {
+            const sftp = acceptSftp();
+            let closed = false;
+            const closeSession = (): void => {
+              if (closed) {
+                return;
+              }
+              closed = true;
+              activeSftpSessions -= 1;
+            };
+
+            activeSftpSessions += 1;
+            sftp.once("end", closeSession);
+            sftp.once("close", closeSession);
+            sftp.once("error", closeSession);
+            serveSftp(sftp);
+          });
+        });
+      },
+    );
+
+    instance.on("error", () => {
+      // Errors are observed through client-side tests; keep the fixture alive.
+    });
+
+    return instance;
+  }
+
+  function listen(listenPort: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const onError = (error: Error): void => {
+        server.off("listening", onListening);
+        reject(error);
+      };
+      const onListening = (): void => {
+        server.off("error", onError);
+        port = (server.address() as AddressInfo).port;
+        resolve();
+      };
+
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(listenPort, "127.0.0.1");
+    });
+  }
+
+  async function closeServer(): Promise<void> {
+    dropConnections();
+
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  }
+
+  server = createServer();
+  await listen(0);
+
+  return {
+    get port() {
+      return port;
+    },
+    get hostKey() {
+      return host.publicKey;
+    },
+    get fingerprint() {
+      return host.fingerprint;
+    },
+    get authAttempts() {
+      return authAttempts;
+    },
+    get activeSftpSessions() {
+      return activeSftpSessions;
+    },
+    commands,
+    files,
+    close: closeServer,
+    async rotateHostKey() {
+      await closeServer();
+      host = createHostKey();
+      server = createServer();
+      await listen(port);
+    },
+    dropConnections,
+  };
 }

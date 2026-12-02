@@ -1,138 +1,147 @@
+import { isIP } from "node:net";
 import { z } from "zod";
 
-const IPV4_OCTET = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-const HOSTNAME_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
-const LOOKS_LIKE_IPV4 = /^\d+(?:\.\d+)*$/;
-const KEY_FILE_NAME = /^[A-Za-z0-9._-]+$/;
-const USERNAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
-const FINGERPRINT = /^SHA256:[A-Za-z0-9+/=]{1,100}$/;
+const MAX_HOST_LENGTH = 253;
+const MAX_NAME_LENGTH = 100;
+const MAX_TAGS = 20;
+const MAX_TAG_LENGTH = 32;
+const MAX_USERNAME_LENGTH = 64;
+const MAX_KEY_FILE_LENGTH = 255;
 
-function isIpv4(value: string): boolean {
-  const octets = value.split(".");
-  return octets.length === 4 && octets.every((octet) => IPV4_OCTET.test(octet));
+const HOSTNAME_LABEL = "(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)";
+const HOSTNAME = new RegExp(`^${HOSTNAME_LABEL}(?:\\.${HOSTNAME_LABEL})*$`);
+const USERNAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const KEY_FILE = /^[A-Za-z0-9._-]+$/;
+const FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}$/;
+
+function noControlCharacters(value: string): boolean {
+  return !/[\0\r\n\t]/.test(value);
 }
 
 /**
- * Accepts a DNS hostname or a dotted IPv4 address. Whitespace, shell
- * metacharacters, ports and paths are intentionally rejected: the value is
- * passed to the SSH client and must never be interpreted by a shell.
+ * A host is an IP literal or a DNS name. Whitespace, path separators, users,
+ * shell metacharacters and any other injection-shaped text are rejected before
+ * the value can reach SSH.
  */
-export function isValidHost(value: string): boolean {
-  if (value.length === 0 || value.length > 253 || /\s/.test(value)) {
+function isSafeHost(value: string): boolean {
+  if (value.length === 0 || value.length > MAX_HOST_LENGTH) {
     return false;
   }
-
-  if (LOOKS_LIKE_IPV4.test(value)) {
-    return isIpv4(value);
-  }
-
-  if (
-    value.startsWith("-") ||
-    value.endsWith("-") ||
-    value.startsWith(".") ||
-    value.endsWith(".")
-  ) {
+  if (/\s/.test(value) || value.includes("\0")) {
     return false;
   }
+  if (value.startsWith("[") && value.endsWith("]")) {
+    return isIP(value.slice(1, -1)) === 6;
+  }
+  if (isIP(value) !== 0) {
+    return true;
+  }
 
-  const labels = value.split(".");
-  return labels.every((label) => label.length > 0 && HOSTNAME_LABEL.test(label));
+  return HOSTNAME.test(value);
 }
 
 export const hostSchema = z
   .string()
-  .max(253, "Host must be at most 253 characters")
-  .refine(
-    isValidHost,
-    "Host must be a hostname or IPv4 address without whitespace or shell characters",
-  );
+  .refine(noControlCharacters, "must not contain control characters")
+  .trim()
+  .refine(isSafeHost, "must be a valid host name or IP address")
+  .transform(normalizeHost);
 
-export const portSchema = z.coerce
-  .number()
-  .int("Port must be an integer")
-  .min(1, "Port must be between 1 and 65535")
-  .max(65535, "Port must be between 1 and 65535");
-
-export const defaultPortSchema = portSchema.default(22);
-
+/** Brackets are presentation only; store one unbracketed canonical IPv6 value. */
+function normalizeHost(value: string): string {
+  return value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
+}
+export const portSchema = z.number().int().min(1).max(65_535);
 export const usernameSchema = z
   .string()
-  .max(32, "Username must be at most 32 characters")
-  .regex(USERNAME, "Username contains unsupported characters");
-
+  .refine(noControlCharacters, "must not contain control characters")
+  .trim()
+  .max(MAX_USERNAME_LENGTH)
+  .regex(USERNAME, "must be a valid SSH username");
 export const keyFileSchema = z
   .string()
-  .max(255, "Key filename is too long")
-  .regex(KEY_FILE_NAME, "Key file must be a bare filename inside KEYS_DIR")
-  .refine(
-    (value) => value !== "." && value !== "..",
-    "Key file must be a bare filename inside KEYS_DIR",
-  );
-
+  .refine(noControlCharacters, "must not contain control characters")
+  .trim()
+  .max(MAX_KEY_FILE_LENGTH)
+  .regex(KEY_FILE, "must be a key file name inside the keys directory")
+  .refine((value) => value !== "." && value !== "..", "must be a key file name");
 export const nameSchema = z
   .string()
+  .refine(noControlCharacters, "must not contain control characters")
   .trim()
-  .min(1, "Name is required")
-  .max(100, "Name must be at most 100 characters");
-
+  .min(1)
+  .max(MAX_NAME_LENGTH);
 export const tagsSchema = z
   .array(
     z
       .string()
+      .refine(noControlCharacters, "must not contain control characters")
       .trim()
-      .min(1, "Tags must not be empty")
-      .max(32, "Tags must be at most 32 characters"),
+      .min(1)
+      .max(MAX_TAG_LENGTH),
   )
-  .max(20, "A server can have at most 20 tags")
+  .max(MAX_TAGS)
   .transform((tags) => [...new Set(tags)]);
-
-export const defaultTagsSchema = tagsSchema.default([]);
 
 export const fingerprintSchema = z
   .string()
   .trim()
-  .regex(FINGERPRINT, "Host key fingerprint must be an OpenSSH SHA256 fingerprint");
-
-export const serverFieldsSchema = z.object({
-  name: nameSchema,
-  host: hostSchema,
-  port: defaultPortSchema,
-  username: usernameSchema,
-  keyFile: keyFileSchema,
-  tags: defaultTagsSchema,
-});
-
-/** Full create payload. A server is only created with a confirmed host key. */
-export const serverInputSchema = serverFieldsSchema.extend({
-  hostKeyFingerprint: fingerprintSchema,
-});
-
-/** Connection check for a server that has not been saved yet. */
-export const serverProbeSchema = serverFieldsSchema.pick({
-  host: true,
-  port: true,
-  username: true,
-  keyFile: true,
-});
+  .regex(FINGERPRINT, "must be a full SHA256 host key fingerprint");
 
 /**
- * Editable fields. The fingerprint is deliberately absent: it can only be
- * changed through the probe/confirm flow. Omitted optional fields are not
- * defaulted, so a patch never resets fields the caller did not send.
+ * Editable server fields. `hostKeyFingerprint` is deliberately not part of this
+ * schema: it only enters through the explicit probe/confirm contract.
  */
-export const serverPatchSchema = z.object({
-  name: nameSchema.optional(),
-  host: hostSchema.optional(),
-  port: portSchema.optional(),
-  username: usernameSchema.optional(),
-  keyFile: keyFileSchema.optional(),
-  tags: tagsSchema.optional(),
+export const serverInputSchema = z
+  .object({
+    name: nameSchema,
+    host: hostSchema,
+    port: portSchema.default(22),
+    username: usernameSchema,
+    keyFile: keyFileSchema,
+    tags: tagsSchema.default([]),
+  })
+  .strict();
+
+export const serverCreateSchema = z
+  .object({
+    ...serverInputSchema.shape,
+    hostKeyFingerprint: fingerprintSchema,
+  })
+  .strict();
+
+export const serverPatchSchema = z
+  .object({
+    name: nameSchema.optional(),
+    host: hostSchema.optional(),
+    port: portSchema.optional(),
+    username: usernameSchema.optional(),
+    keyFile: keyFileSchema.optional(),
+    tags: tagsSchema.optional(),
+  })
+  .strict()
+  .refine((patch) => Object.keys(patch).length > 0, "patch must contain at least one field");
+
+export const serverProbeSchema = z
+  .object({
+    host: hostSchema,
+    port: portSchema.default(22),
+    username: usernameSchema,
+  })
+  .strict();
+
+export const serverConfirmSchema = z
+  .object({
+    hostKeyFingerprint: fingerprintSchema,
+  })
+  .strict();
+
+export const serverIdSchema = z.object({
+  id: z.string().trim().min(1).max(128),
 });
 
-export const serverConfirmSchema = z.object({
-  hostKeyFingerprint: fingerprintSchema,
-});
-
-export type ServerInput = z.infer<typeof serverInputSchema>;
+export type ServerInput = z.input<typeof serverInputSchema>;
+export type ServerCreateInput = z.infer<typeof serverCreateSchema>;
 export type ServerPatchInput = z.infer<typeof serverPatchSchema>;
 export type ServerProbeInput = z.infer<typeof serverProbeSchema>;
+export type ServerConfirmInput = z.infer<typeof serverConfirmSchema>;
