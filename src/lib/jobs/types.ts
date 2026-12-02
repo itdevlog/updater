@@ -1,29 +1,19 @@
-import type { JobLogRow, JobRow } from "@/lib/db/schema";
-import type { JobKind, JobStatus } from "@/lib/domain/job";
+import type { JobRow } from "@/lib/db/schema";
+import type { JobKind, JobResult, JobStatus, JobStream } from "@/lib/domain/job";
+import type { ErrorCode } from "@/lib/errors";
 
-export {
-  ACTIVE_JOB_STATUSES,
-  JOB_CREATORS,
-  JOB_KINDS,
-  JOB_LOG_STREAMS,
-  JOB_STATUSES,
-  isJobKind,
-  isJobLogStream,
-  isJobStatus,
-} from "@/lib/domain/job";
-export type {
-  ActiveJobStatus,
-  CreateJobInput,
-  JobCreator,
-  JobKind,
-  JobLogStream,
-  JobResult,
-  JobResultStatus,
-  JobStatus,
-} from "@/lib/domain/job";
-export type { JobLogRow, JobRow };
+export type { JobLogRow, JobRow } from "@/lib/db/schema";
+export * from "@/lib/domain/job";
 
-export const DEFAULT_JOB_PAGE_SIZE = 50;
+export interface EnqueueResult {
+  outcome: "created" | "duplicate";
+  job: JobRow;
+}
+
+export interface CreateBatchResult {
+  batchId: string;
+  items: EnqueueResult[];
+}
 
 export interface JobListFilter {
   status?: JobStatus;
@@ -33,21 +23,43 @@ export interface JobListFilter {
   batchId?: string;
 }
 
-export interface JobListPage {
-  /** Maximum number of rows to return. Defaults to 50. */
-  limit?: number;
-  /** Number of rows to skip. Defaults to 0. */
-  offset?: number;
+export type JobPageSize = 50 | 100;
+
+export interface JobPageRequest {
+  page: number;
+  pageSize: JobPageSize;
 }
 
-export interface JobListResult {
+export interface JobPage {
   rows: JobRow[];
   total: number;
 }
 
-export interface ClaimNextJobOptions {
-  /** Servers already being processed by the worker. */
+export interface ClaimOptions {
   activeServers: ReadonlySet<string>;
-  /** Timestamp stored in `startedAt` for the claimed job. */
   now: number;
 }
+
+export interface FinishJobInput {
+  status: "succeeded" | "failed" | "interrupted" | "cancelled";
+  finishedAt: number;
+  errorCode?: ErrorCode;
+  errorMessage?: string;
+  result?: JobResult;
+}
+
+export interface AppendJobLogInput {
+  stream: JobStream;
+  chunk: string;
+  createdAt?: number;
+}
+
+export interface BatchDeleteOptions {
+  batchSize?: number;
+  maxBatches?: number;
+}
+
+export const DEFAULT_BATCH_DELETE_OPTIONS = {
+  batchSize: 500,
+  maxBatches: 10,
+} as const;

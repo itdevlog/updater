@@ -1,412 +1,640 @@
-import { tmpdir } from "node:os";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { NextRequest } from "next/server";
+import { nanoid } from "nanoid";
+import { utils } from "ssh2";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { GET as listServersRoute, POST as createServerRoute } from "@/app/api/servers/route";
+import {
+  DELETE as deleteServerRoute,
+  GET as getServerRoute,
+  PATCH as patchServerRoute,
+} from "@/app/api/servers/[id]/route";
+import { POST as confirmServerRoute } from "@/app/api/servers/[id]/confirm/route";
+import { POST as probeServerRoute } from "@/app/api/servers/[id]/probe/route";
+import { POST as probeRoute } from "@/app/api/servers/probe/route";
+import { mutationRateLimiter, probeRateLimiter } from "@/lib/auth/rate-limit";
+import { createSessionToken, SESSION_COOKIE } from "@/lib/auth/session";
+import { getDb, type Database } from "@/lib/db";
+import { createServer, getServer, updateServerStatus } from "@/lib/db/repositories/servers";
+import { jobLogs, jobs, packageUpdates, servers, services } from "@/lib/db/schema";
+import { startMockSshServer, type MockSshServer } from "../../helpers/ssh-server";
 
-import { eq } from "drizzle-orm";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+const SECRET = "s".repeat(32);
+const MIGRATIONS_DIR = path.resolve(process.cwd(), "drizzle");
+const BASE_URL = "http://updater.local";
 
-const state = vi.hoisted(() => ({ db: null as unknown }));
+let dataDir: string;
+let keysDir: string;
+let db: Database;
+let token: string;
+let ssh: MockSshServer | undefined;
 
-vi.mock("@/lib/db", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/db")>();
-  return {
-    ...actual,
-    getDb: () => state.db,
+interface ServerBody {
+  server: {
+    id: string;
+    name: string;
+    host: string;
+    port: number;
+    username: string;
+    keyFile: string;
+    hostKeyFingerprint: string | null;
+    tags: string[];
   };
-});
+}
 
-vi.mock("@/lib/ssh/connection", () => ({
-  probeServer: vi.fn(),
-}));
+interface ServersBody {
+  servers: ServerBody["server"][];
+}
 
-import { DELETE, GET, PATCH } from "@/app/api/servers/[id]/route";
-import { POST as CONFIRM } from "@/app/api/servers/[id]/confirm/route";
-import { POST as PROBE_EXISTING } from "@/app/api/servers/[id]/probe/route";
-import { GET as LIST, POST } from "@/app/api/servers/route";
-import { POST as PROBE_NEW } from "@/app/api/servers/probe/route";
-import { createTestDb } from "../../helpers/db";
-import type { Database } from "@/lib/db/client";
-import { createServer, getServer, listServers } from "@/lib/db/repositories/servers";
-import { jobs, services } from "@/lib/db/schema";
-import { probeServer } from "@/lib/ssh/connection";
+beforeAll(async () => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-servers-api-"));
+  keysDir = path.join(dataDir, "keys");
+  fs.mkdirSync(keysDir, { mode: 0o700 });
 
-const ORIGIN = "http://updater.local";
-
-const originalEnv = {
-  ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
-  SESSION_SECRET: process.env.SESSION_SECRET,
-  KEYS_DIR: process.env.KEYS_DIR,
-};
-
-const valid = {
-  name: "vps-1",
-  host: "192.0.2.10",
-  port: 22,
-  username: "root",
-  keyFile: "id_ed25519",
-  hostKeyFingerprint: "SHA256:abc",
-  tags: ["prod"],
-};
-
-function restoreEnv(key: keyof typeof originalEnv): void {
-  const value = originalEnv[key];
-  if (value === undefined) {
-    delete process.env[key];
-  } else {
-    process.env[key] = value;
+  let privateKey = "";
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const candidate = utils.generateKeyPairSync("ed25519").private;
+    if (!(utils.parseKey(candidate) instanceof Error)) {
+      privateKey = candidate;
+      break;
+    }
   }
-}
-
-function createRequest(
-  url: string,
-  body?: unknown,
-  options: { method?: string; origin?: string | null } = {},
-): Request {
-  const headers: Record<string, string> = { host: "updater.local" };
-  if (options.origin !== null) {
-    headers.origin = options.origin ?? ORIGIN;
+  if (privateKey.length === 0) {
+    throw new Error("Failed to generate a client key");
   }
-  if (body !== undefined) {
-    headers["content-type"] = "application/json";
-  }
-  return new Request(`${ORIGIN}${url}`, {
-    method: options.method ?? (body === undefined ? "GET" : "POST"),
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-}
+  fs.writeFileSync(path.join(keysDir, "id_ed25519"), privateKey, { mode: 0o600 });
+  fs.chmodSync(path.join(keysDir, "id_ed25519"), 0o600);
 
-function context(id: string): { params: Promise<{ id: string }> } {
-  return { params: Promise.resolve({ id }) };
-}
+  process.env.ADMIN_PASSWORD = "admin-password-123";
+  process.env.SESSION_SECRET = SECRET;
+  process.env.DATABASE_PATH = path.join(dataDir, "updater.db");
+  process.env.KEYS_DIR = keysDir;
+  process.env.MIGRATIONS_DIR = MIGRATIONS_DIR;
+  process.env.TRUST_PROXY = "false";
+  process.env.COOKIE_SECURE = "false";
 
-function db(): Database {
-  return state.db as Database;
-}
-
-const probeMock = vi.mocked(probeServer);
-
-beforeEach(() => {
-  state.db = createTestDb();
-  process.env.ADMIN_PASSWORD = "123456789012";
-  process.env.SESSION_SECRET = "s".repeat(32);
-  process.env.KEYS_DIR = path.join(tmpdir(), "updater-api-keys");
-  probeMock.mockReset();
-  probeMock.mockResolvedValue({ fingerprint: "SHA256:probed" });
+  db = getDb();
+  token = await createSessionToken(SECRET);
 });
 
 afterAll(() => {
-  restoreEnv("ADMIN_PASSWORD");
-  restoreEnv("SESSION_SECRET");
-  restoreEnv("KEYS_DIR");
+  try {
+    db.$client.close();
+  } catch {
+    // The shared connection may already be closed by a failing test.
+  }
+  fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
-describe("GET /api/servers", () => {
-  it("returns servers sorted by name ascending", async () => {
-    createServer(db(), { ...valid, name: "zulu", host: "192.0.2.11" });
-    createServer(db(), { ...valid, name: "alpha", host: "192.0.2.12" });
-
-    const response = await LIST(createRequest("/api/servers"));
-    const body = (await response.json()) as { servers: Array<{ name: string }> };
-
-    expect(response.status).toBe(200);
-    expect(body.servers.map((server) => server.name)).toEqual(["alpha", "zulu"]);
-  });
-
-  it("filters by search query and tag", async () => {
-    createServer(db(), { ...valid, name: "alpha", host: "alpha.example.com", tags: ["prod"] });
-    createServer(db(), { ...valid, name: "beta", host: "beta.example.com", tags: ["staging"] });
-
-    const byName = await LIST(createRequest("/api/servers?q=alp"));
-    expect(((await byName.json()) as { servers: unknown[] }).servers).toHaveLength(1);
-
-    const byHost = await LIST(createRequest("/api/servers?q=beta.example"));
-    expect(((await byHost.json()) as { servers: unknown[] }).servers).toHaveLength(1);
-
-    const byTag = await LIST(createRequest("/api/servers?tag=staging"));
-    const byTagBody = (await byTag.json()) as { servers: Array<{ name: string }> };
-    expect(byTagBody.servers.map((server) => server.name)).toEqual(["beta"]);
-  });
+beforeEach(() => {
+  db.delete(servers).run();
+  probeRateLimiter.reset("local");
+  mutationRateLimiter.reset("admin:local");
 });
 
-describe("POST /api/servers", () => {
-  it("rejects a request without an Origin header", async () => {
-    const response = await POST(createRequest("/api/servers", valid, { origin: null }));
+afterEach(async () => {
+  if (ssh !== undefined) {
+    await ssh.close();
+    ssh = undefined;
+  }
+});
 
-    expect(response.status).toBe(403);
-    expect(listServers(db())).toEqual([]);
+function request(
+  pathname: string,
+  init: ConstructorParameters<typeof NextRequest>[1] = {},
+  authenticated = true,
+): NextRequest {
+  const headers = new Headers(init.headers);
+
+  if (authenticated) {
+    headers.set("cookie", `${SESSION_COOKIE}=${token}`);
+  }
+  if (init.method !== undefined && init.method !== "GET") {
+    headers.set("origin", BASE_URL);
+  }
+
+  return new NextRequest(`${BASE_URL}${pathname}`, { ...init, headers });
+}
+
+function jsonRequest(pathname: string, body: unknown, authenticated = true): NextRequest {
+  return request(
+    pathname,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    authenticated,
+  );
+}
+
+function routeContext(id: string) {
+  return { params: Promise.resolve({ id }) };
+}
+
+async function startServer(): Promise<MockSshServer> {
+  ssh = await startMockSshServer({
+    handler: (command) => {
+      if (command.includes("id -u")) {
+        return { stdout: "0\n", code: 0 };
+      }
+
+      return { stdout: "unexpected command", code: 1 };
+    },
   });
 
-  it("rejects a missing fingerprint and does not persist anything", async () => {
-    const response = await POST(
-      createRequest("/api/servers", { ...valid, hostKeyFingerprint: undefined }),
+  return ssh;
+}
+
+async function probeHost(port: number): Promise<string> {
+  const response = await probeRoute(
+    jsonRequest("/api/servers/probe", {
+      host: "127.0.0.1",
+      port,
+      username: "root",
+    }),
+  );
+
+  expect(response.status).toBe(200);
+  return ((await response.json()) as { fingerprint: string }).fingerprint;
+}
+
+function insertServer(overrides: Partial<Parameters<typeof createServer>[1]> = {}) {
+  return createServer(db, {
+    name: "existing",
+    host: "127.0.0.1",
+    username: "root",
+    keyFile: "id_ed25519",
+    hostKeyFingerprint: `SHA256:${"a".repeat(43)}`,
+    tags: ["prod"],
+    ...overrides,
+  });
+}
+
+describe("server probe API", () => {
+  it("returns the host fingerprint without authentication, commands or persistence", async () => {
+    const server = await startServer();
+
+    const response = await probeRoute(
+      jsonRequest("/api/servers/probe", {
+        host: "127.0.0.1",
+        port: server.port,
+        username: "root",
+      }),
     );
 
-    expect(response).toMatchObject({ status: 400 });
-    expect(listServers(db())).toEqual([]);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ fingerprint: server.fingerprint });
+    expect(server.authAttempts).toBe(0);
+    expect(server.commands).toEqual([]);
+    expect(db.select().from(servers).all()).toEqual([]);
   });
 
-  it("rejects an invalid host", async () => {
-    const response = await POST(createRequest("/api/servers", { ...valid, host: "bad host" }));
+  it("requires a session and a same-origin request", async () => {
+    const server = await startServer();
+    const body = { host: "127.0.0.1", port: server.port, username: "root" };
+
+    const unauthenticated = await probeRoute(jsonRequest("/api/servers/probe", body, false));
+    expect(unauthenticated.status).toBe(401);
+
+    const crossOrigin = await probeRoute(
+      new NextRequest(`${BASE_URL}/api/servers/probe`, {
+        method: "POST",
+        headers: {
+          cookie: `${SESSION_COOKIE}=${token}`,
+          "content-type": "application/json",
+          origin: "http://evil.local",
+        },
+        body: JSON.stringify(body),
+      }),
+    );
+    expect(crossOrigin.status).toBe(403);
+    expect(await crossOrigin.json()).toMatchObject({ error: { code: "CSRF_REJECTED" } });
+    expect(server.authAttempts).toBe(0);
+  });
+
+  it("uses a separate 20-requests-per-minute per-IP probe budget", async () => {
+    const server = await startServer();
+    const body = {
+      host: "127.0.0.1",
+      port: server.port,
+      username: "root",
+    };
+
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const response = await probeRoute(jsonRequest("/api/servers/probe", body));
+      expect(response.status).toBe(200);
+    }
+
+    const blocked = await probeRoute(jsonRequest("/api/servers/probe", body));
+    expect(blocked.status).toBe(429);
+    expect(await blocked.json()).toMatchObject({ error: { code: "RATE_LIMITED" } });
+
+    // The mutation budget is independent: an invalid create is still a validation
+    // error, not a rate-limit error.
+    const create = await createServerRoute(
+      jsonRequest("/api/servers", {
+        name: "x",
+        host: "127.0.0.1",
+        port: server.port,
+        username: "root",
+        keyFile: "id_ed25519",
+      }),
+    );
+    expect(create.status).toBe(400);
+  });
+});
+
+describe("server create API", () => {
+  it("rejects a create without an explicitly supplied confirmed fingerprint", async () => {
+    const server = await startServer();
+
+    const response = await createServerRoute(
+      jsonRequest("/api/servers", {
+        name: "prod",
+        host: "127.0.0.1",
+        port: server.port,
+        username: "root",
+        keyFile: "id_ed25519",
+        tags: ["prod"],
+        hostKeyFingerprint: undefined,
+      }),
+    );
 
     expect(response.status).toBe(400);
-    expect(listServers(db())).toEqual([]);
+    expect(db.select().from(servers).all()).toEqual([]);
+    expect(server.commands).toEqual([]);
   });
 
-  it("creates a server only with a confirmed fingerprint", async () => {
-    const response = await POST(createRequest("/api/servers", valid));
-    const body = (await response.json()) as { server: { id: string; hostKeyFingerprint: string } };
+  it("authenticates with the confirmed fingerprint before persisting the server", async () => {
+    const server = await startServer();
+    const fingerprint = await probeHost(server.port);
 
-    expect(response.status).toBe(201);
-    expect(body.server.hostKeyFingerprint).toBe("SHA256:abc");
-    expect(getServer(db(), body.server.id)?.name).toBe("vps-1");
+    const response = await createServerRoute(
+      jsonRequest("/api/servers", {
+        name: "prod-1",
+        host: "127.0.0.1",
+        port: server.port,
+        username: "root",
+        keyFile: "id_ed25519",
+        tags: ["prod", "eu"],
+        hostKeyFingerprint: fingerprint,
+      }),
+    );
+    const body = (await response.json()) as ServerBody;
+
+    expect(response.status).toBe(200);
+    expect(body.server).toMatchObject({
+      name: "prod-1",
+      host: "127.0.0.1",
+      port: server.port,
+      username: "root",
+      keyFile: "id_ed25519",
+      hostKeyFingerprint: fingerprint,
+      tags: ["prod", "eu"],
+    });
+    expect(getServer(db, body.server.id)?.hostKeyFingerprint).toBe(fingerprint);
+    expect(server.authAttempts).toBeGreaterThan(0);
+    expect(server.commands.some((command) => command.includes("id -u"))).toBe(true);
   });
 
-  it("rejects a duplicate host, port and username", async () => {
-    createServer(db(), valid);
+  it("returns HOST_KEY_MISMATCH without persistence or remote commands when the key changed after probe", async () => {
+    const server = await startServer();
+    const probedFingerprint = await probeHost(server.port);
+    await server.rotateHostKey();
 
-    const response = await POST(createRequest("/api/servers", { ...valid, name: "duplicate" }));
+    expect(server.fingerprint).not.toBe(probedFingerprint);
+
+    const response = await createServerRoute(
+      jsonRequest("/api/servers", {
+        name: "prod-1",
+        host: "127.0.0.1",
+        port: server.port,
+        username: "root",
+        keyFile: "id_ed25519",
+        hostKeyFingerprint: probedFingerprint,
+      }),
+    );
 
     expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: "HOST_KEY_MISMATCH" } });
+    expect(db.select().from(servers).all()).toEqual([]);
+    expect(server.authAttempts).toBe(0);
+    expect(server.commands).toEqual([]);
+  });
+
+  it("rejects a key file outside KEYS_DIR without touching SSH", async () => {
+    const server = await startServer();
+    const fingerprint = await probeHost(server.port);
+
+    const response = await createServerRoute(
+      jsonRequest("/api/servers", {
+        name: "prod-1",
+        host: "127.0.0.1",
+        port: server.port,
+        username: "root",
+        keyFile: "../outside",
+        hostKeyFingerprint: fingerprint,
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    expect(db.select().from(servers).all()).toEqual([]);
+    expect(server.authAttempts).toBe(0);
+    expect(server.commands).toEqual([]);
+  });
+
+  it("rejects a hostKeyFingerprint on PATCH", async () => {
+    const server = insertServer();
+    const context = routeContext(server.id);
+
+    const response = await patchServerRoute(
+      request(`/api/servers/${server.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "renamed", hostKeyFingerprint: "SHA256:abc" }),
+      }),
+      context,
+    );
+
+    expect(response.status).toBe(400);
+    expect(getServer(db, server.id)?.name).toBe("existing");
   });
 });
 
-describe("GET /api/servers/[id]", () => {
-  it("returns a server and 404 for an unknown id", async () => {
-    const server = createServer(db(), valid);
+describe("server list and detail API", () => {
+  it("lists servers with tags decoded into an array", async () => {
+    insertServer({ tags: ["prod", "eu"] });
 
-    const found = await GET(createRequest(`/api/servers/${server.id}`), context(server.id));
-    expect(found.status).toBe(200);
+    const response = await listServersRoute(request("/api/servers"));
+    const body = (await response.json()) as ServersBody;
 
-    const missing = await GET(createRequest("/api/servers/missing"), context("missing"));
+    expect(response.status).toBe(200);
+    expect(body.servers).toHaveLength(1);
+    expect(body.servers[0]).toMatchObject({ name: "existing", tags: ["prod", "eu"] });
+  });
+
+  it("returns 404 for a missing server", async () => {
+    const id = nanoid();
+    const getResponse = await getServerRoute(request(`/api/servers/${id}`), routeContext(id));
+    expect(getResponse.status).toBe(404);
+
+    const patchResponse = await patchServerRoute(
+      request(`/api/servers/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "renamed" }),
+      }),
+      routeContext(id),
+    );
+    expect(patchResponse.status).toBe(404);
+
+    const confirmResponse = await confirmServerRoute(
+      jsonRequest(`/api/servers/${id}/confirm`, {
+        hostKeyFingerprint: `SHA256:${"a".repeat(43)}`,
+      }),
+      routeContext(id),
+    );
+    expect(confirmResponse.status).toBe(404);
+  });
+
+  it("updates non-identity fields without resetting the fingerprint", async () => {
+    const server = insertServer({ hostKeyFingerprint: `SHA256:${"b".repeat(43)}` });
+
+    const response = await patchServerRoute(
+      request(`/api/servers/${server.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "renamed", tags: ["eu"] }),
+      }),
+      routeContext(server.id),
+    );
+    const body = (await response.json()) as ServerBody;
+
+    expect(response.status).toBe(200);
+    expect(body.server).toMatchObject({
+      name: "renamed",
+      tags: ["eu"],
+      hostKeyFingerprint: `SHA256:${"b".repeat(43)}`,
+    });
+  });
+
+  it("resets the stored fingerprint and stale error when host or port changes", async () => {
+    const server = insertServer({ hostKeyFingerprint: `SHA256:${"b".repeat(43)}` });
+    updateServerStatus(db, server.id, {
+      status: "offline",
+      lastError: "SSH host key does not match the confirmed fingerprint",
+    });
+
+    const response = await patchServerRoute(
+      request(`/api/servers/${server.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ port: 2222 }),
+      }),
+      routeContext(server.id),
+    );
+    const body = (await response.json()) as ServerBody;
+
+    expect(response.status).toBe(200);
+    expect(body.server).toMatchObject({ port: 2222, hostKeyFingerprint: null });
+    expect(getServer(db, server.id)).toMatchObject({
+      hostKeyFingerprint: null,
+      status: "unknown",
+      lastError: null,
+    });
+  });
+});
+
+describe("server confirm API", () => {
+  it("probes an existing server without persisting or authenticating", async () => {
+    const server = await startServer();
+    const existing = insertServer({
+      port: server.port,
+      hostKeyFingerprint: server.fingerprint,
+    });
+
+    const response = await probeServerRoute(
+      request(`/api/servers/${existing.id}/probe`, { method: "POST" }),
+      routeContext(existing.id),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      fingerprint: server.fingerprint,
+      currentFingerprint: server.fingerprint,
+    });
+    expect(server.authAttempts).toBe(0);
+    expect(server.commands).toEqual([]);
+    expect(getServer(db, existing.id)?.hostKeyFingerprint).toBe(server.fingerprint);
+  });
+
+  it("keeps an identity patch unconfirmed when the following confirm fails", async () => {
+    const server = await startServer();
+    const oldFingerprint = server.fingerprint;
+    const existing = insertServer({
+      host: "127.0.0.1",
+      port: server.port,
+      hostKeyFingerprint: oldFingerprint,
+    });
+
+    const patchResponse = await patchServerRoute(
+      request(`/api/servers/${existing.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ host: "localhost" }),
+      }),
+      routeContext(existing.id),
+    );
+    const patched = (await patchResponse.json()) as ServerBody;
+
+    expect(patchResponse.status).toBe(200);
+    expect(patched.server).toMatchObject({ host: "localhost", hostKeyFingerprint: null });
+
+    await server.rotateHostKey();
+
+    const confirmResponse = await confirmServerRoute(
+      jsonRequest(`/api/servers/${existing.id}/confirm`, {
+        hostKeyFingerprint: oldFingerprint,
+      }),
+      routeContext(existing.id),
+    );
+
+    expect(confirmResponse.status).toBe(409);
+    expect(await confirmResponse.json()).toMatchObject({ error: { code: "HOST_KEY_MISMATCH" } });
+    expect(getServer(db, existing.id)).toMatchObject({
+      host: "localhost",
+      port: server.port,
+      hostKeyFingerprint: null,
+    });
+    expect(server.authAttempts).toBe(0);
+    expect(server.commands).toEqual([]);
+  });
+
+  it("rotates the fingerprint only after a successful authenticated connect", async () => {
+    const server = await startServer();
+    const existing = insertServer({
+      port: server.port,
+      hostKeyFingerprint: server.fingerprint,
+    });
+
+    await server.rotateHostKey();
+    const newFingerprint = server.fingerprint;
+    expect(newFingerprint).not.toBe(existing.hostKeyFingerprint);
+
+    const probe = await probeServerRoute(
+      request(`/api/servers/${existing.id}/probe`, { method: "POST" }),
+      routeContext(existing.id),
+    );
+    expect(probe.status).toBe(200);
+    expect(await probe.json()).toEqual({
+      fingerprint: newFingerprint,
+      currentFingerprint: existing.hostKeyFingerprint,
+    });
+    expect(getServer(db, existing.id)?.hostKeyFingerprint).toBe(existing.hostKeyFingerprint);
+
+    const confirm = await confirmServerRoute(
+      jsonRequest(`/api/servers/${existing.id}/confirm`, {
+        hostKeyFingerprint: newFingerprint,
+      }),
+      routeContext(existing.id),
+    );
+    const body = (await confirm.json()) as ServerBody;
+
+    expect(confirm.status).toBe(200);
+    expect(body.server.hostKeyFingerprint).toBe(newFingerprint);
+    expect(getServer(db, existing.id)?.hostKeyFingerprint).toBe(newFingerprint);
+    expect(server.authAttempts).toBeGreaterThan(0);
+  });
+
+  it("blocks a stale fingerprint after rotation without changing the stored value or running commands", async () => {
+    const server = await startServer();
+    const existing = insertServer({
+      port: server.port,
+      hostKeyFingerprint: server.fingerprint,
+    });
+
+    const probe = await probeServerRoute(
+      request(`/api/servers/${existing.id}/probe`, { method: "POST" }),
+      routeContext(existing.id),
+    );
+    const probed = (await probe.json()) as { fingerprint: string };
+    await server.rotateHostKey();
+
+    const confirm = await confirmServerRoute(
+      jsonRequest(`/api/servers/${existing.id}/confirm`, {
+        hostKeyFingerprint: probed.fingerprint,
+      }),
+      routeContext(existing.id),
+    );
+
+    expect(confirm.status).toBe(409);
+    expect(await confirm.json()).toMatchObject({ error: { code: "HOST_KEY_MISMATCH" } });
+    expect(getServer(db, existing.id)?.hostKeyFingerprint).toBe(existing.hostKeyFingerprint);
+    expect(server.authAttempts).toBe(0);
+    expect(server.commands).toEqual([]);
+  });
+});
+
+describe("server delete API", () => {
+  it("deletes the server and cascades dependent rows", async () => {
+    const server = insertServer();
+    const now = Date.now();
+    const serviceId = nanoid();
+    const jobId = nanoid();
+
+    db.insert(services)
+      .values({
+        id: serviceId,
+        serverId: server.id,
+        type: "compose",
+        name: "app",
+        identifier: "app",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+    db.insert(jobs)
+      .values({
+        id: jobId,
+        kind: "check",
+        serverId: server.id,
+        serviceId,
+        status: "queued",
+        createdAt: now,
+      })
+      .run();
+    db.insert(jobLogs)
+      .values({ jobId, seq: 1, stream: "system", chunk: "started", createdAt: now })
+      .run();
+    db.insert(packageUpdates)
+      .values({
+        serverId: server.id,
+        package: "openssl",
+        currentVersion: "1.0",
+        newVersion: "1.1",
+        checkedAt: now,
+      })
+      .run();
+
+    const response = await deleteServerRoute(
+      request(`/api/servers/${server.id}`, { method: "DELETE" }),
+      routeContext(server.id),
+    );
+
+    expect(response.status).toBe(200);
+    expect(getServer(db, server.id)).toBeUndefined();
+    expect(db.select().from(services).all()).toEqual([]);
+    expect(db.select().from(jobs).all()).toEqual([]);
+    expect(db.select().from(jobLogs).all()).toEqual([]);
+    expect(db.select().from(packageUpdates).all()).toEqual([]);
+
+    const missing = await deleteServerRoute(
+      request(`/api/servers/${server.id}`, { method: "DELETE" }),
+      routeContext(server.id),
+    );
     expect(missing.status).toBe(404);
-  });
-});
-
-describe("PATCH /api/servers/[id]", () => {
-  it("updates editable fields and keeps the fingerprint", async () => {
-    const server = createServer(db(), valid);
-
-    const response = await PATCH(
-      createRequest(
-        `/api/servers/${server.id}`,
-        { name: "renamed", tags: ["eu"] },
-        { method: "PATCH" },
-      ),
-      context(server.id),
-    );
-    const body = (await response.json()) as {
-      server: { name: string; tags: string[]; hostKeyFingerprint: string };
-      requiresFingerprint: boolean;
-    };
-
-    expect(response.status).toBe(200);
-    expect(body.requiresFingerprint).toBe(false);
-    expect(body.server.name).toBe("renamed");
-    expect(body.server.tags).toEqual(["eu"]);
-    expect(body.server.hostKeyFingerprint).toBe("SHA256:abc");
-  });
-
-  it("resets the fingerprint when the host changes", async () => {
-    const server = createServer(db(), valid);
-
-    const response = await PATCH(
-      createRequest(
-        `/api/servers/${server.id}`,
-        { host: "192.0.2.99", hostKeyFingerprint: "SHA256:ignored" },
-        { method: "PATCH" },
-      ),
-      context(server.id),
-    );
-    const body = (await response.json()) as {
-      server: { host: string; hostKeyFingerprint: string | null; tags: string[] };
-      requiresFingerprint: boolean;
-    };
-
-    expect(body.requiresFingerprint).toBe(true);
-    expect(body.server.hostKeyFingerprint).toBeNull();
-    expect(body.server.tags).toEqual(["prod"]);
-    expect(getServer(db(), server.id)?.hostKeyFingerprint).toBeNull();
-  });
-
-  it("resets the fingerprint when the port changes", async () => {
-    const server = createServer(db(), valid);
-
-    const response = await PATCH(
-      createRequest(`/api/servers/${server.id}`, { port: 2222 }, { method: "PATCH" }),
-      context(server.id),
-    );
-    const body = (await response.json()) as { requiresFingerprint: boolean };
-
-    expect(body.requiresFingerprint).toBe(true);
-    expect(getServer(db(), server.id)?.hostKeyFingerprint).toBeNull();
-  });
-
-  it("does not reset the fingerprint when only the username changes", async () => {
-    const server = createServer(db(), valid);
-
-    const response = await PATCH(
-      createRequest(`/api/servers/${server.id}`, { username: "deploy" }, { method: "PATCH" }),
-      context(server.id),
-    );
-    const body = (await response.json()) as { requiresFingerprint: boolean };
-
-    expect(body.requiresFingerprint).toBe(false);
-    expect(getServer(db(), server.id)?.hostKeyFingerprint).toBe("SHA256:abc");
-  });
-
-  it("returns 404 for an unknown server", async () => {
-    const response = await PATCH(
-      createRequest("/api/servers/missing", { name: "x" }, { method: "PATCH" }),
-      context("missing"),
-    );
-
-    expect(response.status).toBe(404);
-  });
-
-  it("rejects a cross-origin patch", async () => {
-    const server = createServer(db(), valid);
-
-    const response = await PATCH(
-      createRequest(
-        `/api/servers/${server.id}`,
-        { name: "x" },
-        { method: "PATCH", origin: "http://evil.example" },
-      ),
-      context(server.id),
-    );
-
-    expect(response.status).toBe(403);
-  });
-});
-
-describe("POST /api/servers/[id]/confirm", () => {
-  it("stores the confirmed fingerprint", async () => {
-    const server = createServer(db(), { ...valid, hostKeyFingerprint: null });
-
-    const response = await CONFIRM(
-      createRequest(`/api/servers/${server.id}/confirm`, { hostKeyFingerprint: "SHA256:new" }),
-      context(server.id),
-    );
-    const body = (await response.json()) as { server: { hostKeyFingerprint: string } };
-
-    expect(response.status).toBe(200);
-    expect(body.server.hostKeyFingerprint).toBe("SHA256:new");
-    expect(getServer(db(), server.id)?.hostKeyFingerprint).toBe("SHA256:new");
-  });
-
-  it("rejects an invalid fingerprint", async () => {
-    const server = createServer(db(), valid);
-
-    const response = await CONFIRM(
-      createRequest(`/api/servers/${server.id}/confirm`, { hostKeyFingerprint: "" }),
-      context(server.id),
-    );
-
-    expect(response.status).toBe(400);
-  });
-
-  it("returns 404 for an unknown server", async () => {
-    const response = await CONFIRM(
-      createRequest("/api/servers/missing/confirm", { hostKeyFingerprint: "SHA256:new" }),
-      context("missing"),
-    );
-
-    expect(response.status).toBe(404);
-  });
-});
-
-describe("probe routes", () => {
-  it("probes a new server without persisting it", async () => {
-    const response = await PROBE_NEW(
-      createRequest("/api/servers/probe", {
-        host: "192.0.2.10",
-        port: 22,
-        username: "root",
-        keyFile: "id_ed25519",
-      }),
-    );
-    const body = (await response.json()) as { fingerprint: string };
-
-    expect(response.status).toBe(200);
-    expect(body.fingerprint).toBe("SHA256:probed");
-    expect(listServers(db())).toEqual([]);
-    expect(probeMock).toHaveBeenCalledWith(
-      { host: "192.0.2.10", port: 22, username: "root", keyFile: "id_ed25519" },
-      { keysDir: process.env.KEYS_DIR },
-    );
-  });
-
-  it("probes an existing server without changing its fingerprint", async () => {
-    const server = createServer(db(), valid);
-
-    const response = await PROBE_EXISTING(
-      createRequest(`/api/servers/${server.id}/probe`, {}),
-      context(server.id),
-    );
-    const body = (await response.json()) as { fingerprint: string };
-
-    expect(response.status).toBe(200);
-    expect(body.fingerprint).toBe("SHA256:probed");
-    expect(getServer(db(), server.id)?.hostKeyFingerprint).toBe("SHA256:abc");
-  });
-
-  it("validates the probe payload", async () => {
-    const response = await PROBE_NEW(
-      createRequest("/api/servers/probe", {
-        host: "bad host",
-        port: 22,
-        username: "root",
-        keyFile: "id_ed25519",
-      }),
-    );
-
-    expect(response.status).toBe(400);
-    expect(probeMock).not.toHaveBeenCalled();
-  });
-});
-
-describe("DELETE /api/servers/[id]", () => {
-  it("cascades services and jobs", async () => {
-    const server = createServer(db(), valid);
-    const service = db()
-      .insert(services)
-      .values({ serverId: server.id, type: "systemd", name: "demo", identifier: "demo.service" })
-      .returning()
-      .get();
-    db().insert(jobs).values({ kind: "check", serverId: server.id, serviceId: service?.id }).run();
-
-    const response = await DELETE(
-      createRequest(`/api/servers/${server.id}`, undefined, { method: "DELETE" }),
-      context(server.id),
-    );
-
-    expect(response.status).toBe(200);
-    expect(getServer(db(), server.id)).toBeUndefined();
-    expect(db().select().from(services).where(eq(services.serverId, server.id)).all()).toEqual([]);
-    expect(db().select().from(jobs).where(eq(jobs.serverId, server.id)).all()).toEqual([]);
-  });
-
-  it("returns 404 for an unknown server", async () => {
-    const response = await DELETE(
-      createRequest("/api/servers/missing", undefined, { method: "DELETE" }),
-      context("missing"),
-    );
-
-    expect(response.status).toBe(404);
-  });
-
-  it("rejects a cross-origin delete", async () => {
-    const server = createServer(db(), valid);
-
-    const response = await DELETE(
-      createRequest(`/api/servers/${server.id}`, undefined, {
-        method: "DELETE",
-        origin: "http://evil.example",
-      }),
-      context(server.id),
-    );
-
-    expect(response.status).toBe(403);
-    expect(getServer(db(), server.id)).toBeDefined();
   });
 });

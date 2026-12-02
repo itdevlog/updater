@@ -1,0 +1,16 @@
+[
+  {
+    "Name": "demo",
+    "Status": "running(1)",
+    "ConfigFiles": ["/srv/app/compose.yml"]
+  },
+  {
+    "Status": "missing-name",
+    "ConfigFiles": ["/srv/orphan/compose.yml"]
+  },
+  {
+    "Name": "",
+    "Status": "empty-name",
+    "ConfigFiles": []
+  }
+]

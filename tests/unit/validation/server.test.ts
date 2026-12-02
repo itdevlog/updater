@@ -1,212 +1,211 @@
 import { describe, expect, it } from "vitest";
-
 import {
-  isValidHost,
-  serverConfirmSchema,
+  fingerprintSchema,
   serverInputSchema,
   serverPatchSchema,
   serverProbeSchema,
 } from "@/lib/validation/server";
 
-const valid = {
-  name: "vps-1",
+const VALID_INPUT = {
+  name: "prod-1",
   host: "192.0.2.10",
   port: 22,
-  username: "root",
+  username: "deploy",
   keyFile: "id_ed25519",
-  hostKeyFingerprint: "SHA256:abc",
   tags: ["prod"],
 };
 
-describe("isValidHost", () => {
-  it("accepts hostnames, localhost and IPv4 addresses", () => {
-    for (const host of ["example.com", "vps-1.internal", "localhost", "192.0.2.10", "10.0.0.1"]) {
-      expect(isValidHost(host), host).toBe(true);
+function expectFailure(
+  schema: { safeParse: (value: unknown) => { success: boolean } },
+  value: unknown,
+) {
+  expect(schema.safeParse(value).success).toBe(false);
+}
+
+describe("serverInputSchema", () => {
+  it("rejects the brief's host with whitespace", () => {
+    expect(
+      serverInputSchema.safeParse({
+        name: "x",
+        host: "bad host",
+        port: 22,
+        username: "root",
+        keyFile: "k",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("accepts hostnames, IPv4 and IPv6 addresses", () => {
+    for (const host of ["localhost", "example.test", "192.0.2.10", "2001:db8::1", "[::1]"]) {
+      expect(serverInputSchema.safeParse({ ...VALID_INPUT, host }).success).toBe(true);
     }
   });
 
-  it("rejects whitespace, shell metacharacters and malformed hosts", () => {
+  it("normalizes bracketed IPv6 to one unbracketed canonical value", () => {
+    const bracketed = serverInputSchema.safeParse({ ...VALID_INPUT, host: "[2001:db8::1]" });
+    const plain = serverInputSchema.safeParse({ ...VALID_INPUT, host: "2001:db8::1" });
+
+    expect(bracketed.success && bracketed.data.host).toBe("2001:db8::1");
+    expect(plain.success && plain.data.host).toBe("2001:db8::1");
+    expectFailure(serverInputSchema, { ...VALID_INPUT, host: "[[2001:db8::1]]" });
+  });
+
+  it("rejects whitespace, path-like and shell-injection hosts", () => {
     for (const host of [
       "",
       "bad host",
-      " host",
-      "host ",
+      "bad\thost",
+      "bad\nhost",
+      "../../etc/passwd",
+      "foo/bar",
+      "user@host",
       "host;rm -rf /",
-      "host|cat",
-      "host&whoami",
+      "host`id`",
       "$(id)",
-      "`id`",
-      "host'quote",
-      'host"quote',
-      "host\nnext",
-      "-leading",
-      "trailing-",
-      ".leading",
-      "trailing.",
-      "double..dot",
-      "999.999.999.999",
-      "192.0.2",
-      "192.0.2.999",
-      `${"a".repeat(64)}.com`,
-      `${"a".repeat(250)}.com`,
+      "host|cat",
+      "host&&id",
     ]) {
-      expect(isValidHost(host), host).toBe(false);
-    }
-  });
-});
-
-describe("serverInputSchema", () => {
-  it("accepts a complete server with a confirmed fingerprint", () => {
-    const result = serverInputSchema.safeParse(valid);
-
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data).toMatchObject({ ...valid, port: 22 });
+      expectFailure(serverInputSchema, { ...VALID_INPUT, host });
     }
   });
 
-  it("rejects an invalid host", () => {
-    expect(serverInputSchema.safeParse({ ...valid, host: "bad host" }).success).toBe(false);
+  it("requires a non-empty name within a bounded length", () => {
+    expectFailure(serverInputSchema, { ...VALID_INPUT, name: "" });
+    expectFailure(serverInputSchema, { ...VALID_INPUT, name: "   " });
+    expectFailure(serverInputSchema, { ...VALID_INPUT, name: "x".repeat(101) });
+    expect(serverInputSchema.safeParse({ ...VALID_INPUT, name: "  web-1  " }).success).toBe(true);
   });
 
-  it("requires a confirmed host key fingerprint", () => {
-    const withoutFingerprint = Object.fromEntries(
-      Object.entries(valid).filter(([key]) => key !== "hostKeyFingerprint"),
-    );
+  it("accepts only an integer port in 1..65535 and defaults it", () => {
+    for (const port of [0, 65_536, -1, 22.5, Number.NaN, "22"]) {
+      expectFailure(serverInputSchema, { ...VALID_INPUT, port });
+    }
 
-    expect(serverInputSchema.safeParse(withoutFingerprint).success).toBe(false);
-    expect(serverInputSchema.safeParse({ ...valid, hostKeyFingerprint: undefined }).success).toBe(
-      false,
-    );
-    expect(serverInputSchema.safeParse({ ...valid, hostKeyFingerprint: "" }).success).toBe(false);
-  });
-
-  it("defaults the port to 22", () => {
-    const withoutPort = Object.fromEntries(Object.entries(valid).filter(([key]) => key !== "port"));
-    const result = serverInputSchema.safeParse(withoutPort);
-
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data.port).toBe(22);
+    const withoutPort = { ...VALID_INPUT, port: undefined };
+    const parsed = serverInputSchema.safeParse(withoutPort);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.port).toBe(22);
     }
   });
 
-  it("coerces numeric strings for the port", () => {
-    const result = serverInputSchema.safeParse({ ...valid, port: "2222" });
-
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data.port).toBe(2222);
+  it("rejects unsafe usernames", () => {
+    for (const username of ["", "root user", "root;id", "root@host", "-root", "root\n"]) {
+      expectFailure(serverInputSchema, { ...VALID_INPUT, username });
+    }
+    for (const username of ["root", "deploy-user", "_svc", "deploy.user"]) {
+      expect(serverInputSchema.safeParse({ ...VALID_INPUT, username }).success).toBe(true);
     }
   });
 
-  it("rejects out-of-range and fractional ports", () => {
-    for (const port of [0, 65536, -1, 22.5]) {
-      expect(serverInputSchema.safeParse({ ...valid, port }).success, String(port)).toBe(false);
+  it("accepts only a key file name inside KEYS_DIR, never a path", () => {
+    for (const keyFile of [
+      "",
+      "..",
+      ".",
+      "../id_ed25519",
+      "/etc/passwd",
+      "keys/id_ed25519",
+      "keys\\id_ed25519",
+      "id_ed25519\0",
+      "id_ed25519\n",
+    ]) {
+      expectFailure(serverInputSchema, { ...VALID_INPUT, keyFile });
+    }
+    for (const keyFile of ["id_ed25519", ".key", "deploy_key.pem", "key-1_2"]) {
+      expect(serverInputSchema.safeParse({ ...VALID_INPUT, keyFile }).success).toBe(true);
     }
   });
 
-  it("accepts only a bare key filename", () => {
-    for (const keyFile of ["../id_ed25519", "/etc/passwd", "nested/id_ed25519", ".", "..", ""]) {
-      expect(serverInputSchema.safeParse({ ...valid, keyFile }).success, keyFile).toBe(false);
+  it("normalizes tags by trimming and removing duplicates", () => {
+    const parsed = serverInputSchema.safeParse({
+      ...VALID_INPUT,
+      tags: [" prod ", "prod", "eu"],
+    });
+
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.tags).toEqual(["prod", "eu"]);
+    }
+
+    expectFailure(serverInputSchema, { ...VALID_INPUT, tags: [""] });
+    expectFailure(serverInputSchema, { ...VALID_INPUT, tags: "prod" });
+    expectFailure(serverInputSchema, {
+      ...VALID_INPUT,
+      tags: Array.from({ length: 21 }, (_, index) => `tag-${index}`),
+    });
+  });
+
+  it("trims name and host and applies empty tags by default", () => {
+    const parsed = serverInputSchema.safeParse({
+      ...VALID_INPUT,
+      name: "  web-1  ",
+      host: "  example.test  ",
+      tags: undefined,
+    });
+
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.name).toBe("web-1");
+      expect(parsed.data.host).toBe("example.test");
+      expect(parsed.data.tags).toEqual([]);
     }
   });
 
-  it("enforces the name length", () => {
-    expect(serverInputSchema.safeParse({ ...valid, name: "" }).success).toBe(false);
-    expect(serverInputSchema.safeParse({ ...valid, name: "   " }).success).toBe(false);
-    expect(serverInputSchema.safeParse({ ...valid, name: "x".repeat(100) }).success).toBe(true);
-    expect(serverInputSchema.safeParse({ ...valid, name: "x".repeat(101) }).success).toBe(false);
-  });
-
-  it("limits tags to 20 entries of at most 32 characters each", () => {
-    const tags = Array.from({ length: 20 }, (_, index) => `tag-${index}`);
-    expect(serverInputSchema.safeParse({ ...valid, tags }).success).toBe(true);
-    expect(serverInputSchema.safeParse({ ...valid, tags: [...tags, "one-more"] }).success).toBe(
-      false,
-    );
-    expect(serverInputSchema.safeParse({ ...valid, tags: ["x".repeat(32)] }).success).toBe(true);
-    expect(serverInputSchema.safeParse({ ...valid, tags: ["x".repeat(33)] }).success).toBe(false);
-    expect(serverInputSchema.safeParse({ ...valid, tags: [""] }).success).toBe(false);
-  });
-
-  it("trims and deduplicates tags", () => {
-    const result = serverInputSchema.safeParse({ ...valid, tags: [" prod ", "prod", "eu"] });
-
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data.tags).toEqual(["prod", "eu"]);
-    }
-  });
-
-  it("rejects an invalid username", () => {
-    for (const username of ["", "root user", "root;id", "-root"]) {
-      expect(serverInputSchema.safeParse({ ...valid, username }).success, username).toBe(false);
-    }
+  it("rejects unknown fields, including a fingerprint supplied implicitly", () => {
+    expectFailure(serverInputSchema, { ...VALID_INPUT, hostKeyFingerprint: "SHA256:abc" });
+    expectFailure(serverInputSchema, { ...VALID_INPUT, extra: true });
   });
 });
 
 describe("serverPatchSchema", () => {
-  it("accepts a partial patch without a fingerprint", () => {
-    const result = serverPatchSchema.safeParse({ name: "renamed", tags: ["eu"] });
-
-    expect(result.success).toBe(true);
-  });
-
-  it("does not apply create-time defaults to omitted fields", () => {
-    const result = serverPatchSchema.safeParse({ name: "renamed" });
-
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data).toEqual({ name: "renamed" });
+  it("accepts a partial update", () => {
+    for (const patch of [{ name: "renamed" }, { host: "example.test" }, { tags: [] }]) {
+      expect(serverPatchSchema.safeParse(patch).success).toBe(true);
     }
   });
 
-  it("validates changed fields", () => {
-    expect(serverPatchSchema.safeParse({ host: "bad host" }).success).toBe(false);
-    expect(serverPatchSchema.safeParse({ port: 0 }).success).toBe(false);
-    expect(serverPatchSchema.safeParse({ keyFile: "../key" }).success).toBe(false);
+  it("requires at least one field", () => {
+    expect(serverPatchSchema.safeParse({}).success).toBe(false);
   });
 
-  it("does not allow setting the fingerprint through a patch", () => {
-    const result = serverPatchSchema.safeParse({
-      name: "renamed",
-      hostKeyFingerprint: "SHA256:abc",
-    });
+  it("never accepts a fingerprint or an unknown field", () => {
+    expectFailure(serverPatchSchema, { hostKeyFingerprint: "SHA256:abc" });
+    expectFailure(serverPatchSchema, { name: "x", hostKeyFingerprint: "SHA256:abc" });
+    expectFailure(serverPatchSchema, { name: "x", extra: true });
+  });
 
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data).not.toHaveProperty("hostKeyFingerprint");
-    }
+  it("validates the same field constraints as creation", () => {
+    expectFailure(serverPatchSchema, { host: "bad host" });
+    expectFailure(serverPatchSchema, { port: 0 });
+    expectFailure(serverPatchSchema, { keyFile: "/etc/passwd" });
   });
 });
 
 describe("serverProbeSchema", () => {
-  it("requires connection fields but not a fingerprint", () => {
+  it("requires connection identity but not a private key or display name", () => {
     expect(
-      serverProbeSchema.safeParse({
-        host: "192.0.2.10",
-        port: 22,
-        username: "root",
-        keyFile: "id_ed25519",
-      }).success,
+      serverProbeSchema.safeParse({ host: "127.0.0.1", port: 22, username: "root" }).success,
     ).toBe(true);
-    expect(
-      serverProbeSchema.safeParse({
-        host: "bad host",
-        port: 22,
-        username: "root",
-        keyFile: "id_ed25519",
-      }).success,
-    ).toBe(false);
+    expect(serverProbeSchema.safeParse({ host: "127.0.0.1", username: "root" }).success).toBe(true);
+    expectFailure(serverProbeSchema, { host: "bad host", username: "root" });
+    expectFailure(serverProbeSchema, { host: "127.0.0.1", username: "bad user" });
   });
 });
 
-describe("serverConfirmSchema", () => {
-  it("requires a non-empty SHA256 fingerprint", () => {
-    expect(serverConfirmSchema.safeParse({ hostKeyFingerprint: "SHA256:abc" }).success).toBe(true);
-    expect(serverConfirmSchema.safeParse({ hostKeyFingerprint: "" }).success).toBe(false);
-    expect(serverConfirmSchema.safeParse({ hostKeyFingerprint: "md5:abc" }).success).toBe(false);
-    expect(serverConfirmSchema.safeParse({}).success).toBe(false);
+describe("fingerprintSchema", () => {
+  it("accepts only a full SHA256 fingerprint", () => {
+    expect(fingerprintSchema.safeParse(`SHA256:${"a".repeat(43)}`).success).toBe(true);
+    for (const value of [
+      "SHA256:",
+      "SHA256:abc",
+      "MD5:abc",
+      `sha256:${"a".repeat(43)}`,
+      `SHA256:${"a".repeat(42)}`,
+      `SHA256:${"a".repeat(44)}`,
+      `SHA256:${"a".repeat(42)}=`,
+    ]) {
+      expectFailure(fingerprintSchema, value);
+    }
   });
 });

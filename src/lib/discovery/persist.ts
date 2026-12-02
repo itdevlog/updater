@@ -1,60 +1,37 @@
 import type { Database } from "@/lib/db/client";
-import {
-  markMissingServices,
-  upsertDiscoveredService,
-  type ServiceKey,
-} from "@/lib/db/repositories/services";
+import { markMissingServices, upsertDiscoveredService } from "@/lib/db/repositories/services";
 import { updateServerDiscovery, updateServerStatus } from "@/lib/db/repositories/servers";
-import type { ServiceType } from "@/lib/domain/types";
-import { UpdaterError } from "@/lib/errors";
+import type { ServiceCandidate, ServiceType } from "@/lib/domain/types";
+import type { ScanResult } from "@/lib/discovery/types";
 
-import type { ScanResult } from "./types";
+const SERVICE_TYPES: readonly ServiceType[] = ["compose", "git", "systemd", "container"];
 
-export interface PersistScanResult {
+export interface PersistScanCounts {
   created: number;
   updated: number;
   missing: number;
 }
 
 /**
- * Types whose discovery step completed successfully. `undefined` means the
- * result predates structured steps, so every type is eligible for `missing`.
- */
-function scannedTypes(result: ScanResult): ServiceType[] | undefined {
-  const steps = result.steps;
-  if (steps === undefined) {
-    return undefined;
-  }
-
-  const types: ServiceType[] = [];
-  if (steps.compose) types.push("compose");
-  if (steps.git) types.push("git");
-  if (steps.systemd) types.push("systemd");
-  if (steps.containers) types.push("container");
-  return types;
-}
-
-/**
- * Persists a finished scan: refreshes the server's environment and online
- * status, upserts every candidate (preserving user-owned state/config through
- * the repository), and marks previously seen services that disappeared.
+ * Applies one scan result. Only types whose coverage is `complete` feed
+ * mark-missing; partial or failed coverage never turns a stored service into
+ * `missing`.
  */
 export function persistScanResult(
   db: Database,
   serverId: string,
   result: ScanResult,
   now: number,
-): PersistScanResult {
-  const server = updateServerDiscovery(db, serverId, {
-    osName: result.environment.os?.name ?? null,
-    osVersion: result.environment.os?.version ?? null,
-    dockerVersion: result.environment.dockerVersion,
-    composeVersion: result.environment.composeVersion,
-    systemdAvailable: result.environment.systemdAvailable,
-    aptAvailable: result.environment.aptAvailable,
-  });
-  if (server === undefined) {
-    throw new UpdaterError("NOT_FOUND", `Server "${serverId}" not found`);
+): PersistScanCounts {
+  if (result.environment !== undefined) {
+    updateServerDiscovery(db, serverId, {
+      osName: result.environment.osName,
+      osVersion: result.environment.osVersion,
+      dockerVersion: result.environment.dockerVersion,
+      composeVersion: result.environment.composeVersion,
+      systemdAvailable: result.environment.systemdAvailable,
+      aptAvailable: result.environment.aptAvailable,
+    });
   }
 
   updateServerStatus(db, serverId, {
@@ -63,21 +40,48 @@ export function persistScanResult(
     lastError: null,
   });
 
+  const seen: Partial<Record<ServiceType, Set<string>>> = {};
+  for (const type of SERVICE_TYPES) {
+    if (result.coverage[type]?.status === "complete") {
+      seen[type] = new Set<string>();
+    }
+  }
+
   let created = 0;
   let updated = 0;
-  const seen: ServiceKey[] = [];
+  const persisted = new Set<string>();
 
   for (const candidate of result.candidates) {
+    const key = `${candidate.type}\u0000${candidate.identifier}`;
+    if (persisted.has(key)) {
+      continue;
+    }
+    persisted.add(key);
+
     const outcome = upsertDiscoveredService(db, serverId, candidate, now);
     if (outcome.created) {
       created += 1;
     } else {
       updated += 1;
     }
-    seen.push({ type: candidate.type, identifier: candidate.identifier });
+
+    seen[candidate.type]?.add(candidate.identifier);
   }
 
-  const missing = markMissingServices(db, serverId, seen, now, scannedTypes(result));
+  const missing = markMissingServices(db, serverId, seen, now);
 
   return { created, updated, missing };
+}
+
+/** Keeps the scan job result shape JSON-safe for coverage/warnings persistence. */
+export function scanResultJobResult(result: ScanResult): {
+  warnings: string[];
+  coverage: ScanResult["coverage"];
+  candidates: ServiceCandidate[];
+} {
+  return {
+    warnings: [...result.warnings],
+    coverage: result.coverage,
+    candidates: result.candidates,
+  };
 }

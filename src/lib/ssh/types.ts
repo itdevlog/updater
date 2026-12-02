@@ -1,30 +1,26 @@
-/** Default TCP/handshake timeout for opening an SSH connection. */
-export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
-
-/** Default per-command timeout when the caller does not provide one. */
-export const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
-
-/** Default cap for captured command output and remote file reads (1 MiB). */
-export const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
-
 export interface ExecResult {
   stdout: string;
   stderr: string;
+  /**
+   * Shell-style exit code. Signal termination is never reported as `0`:
+   * known signals use `128 + signal number` (for example SIGKILL → 137),
+   * unknown signals use `255`.
+   */
   code: number;
+  /**
+   * True when the byte limit dropped stdout or stderr bytes. Callers must not
+   * treat the captured output as complete when this flag is set.
+   */
+  truncated?: boolean;
 }
 
 export interface ExecOptions {
   timeoutMs?: number;
-  /**
-   * Maximum number of bytes captured (and forwarded) per output stream.
-   * Additional bytes are discarded.
-   */
   maxBytes?: number;
-  /** Optional abort signal for this command. */
+  /** Optional caller abort; closing the executor settles pending work once. */
   signal?: AbortSignal;
 }
 
-/** Receives live command output. Implemented by the job log writer. */
 export interface LogSink {
   info(message: string): void;
   stdout(chunk: string): void;
@@ -33,10 +29,10 @@ export interface LogSink {
 }
 
 export interface RemoteExecutor {
-  exec(command: string, options?: ExecOptions): Promise<ExecResult>;
-  stream(command: string, sink: LogSink, options?: ExecOptions): Promise<ExecResult>;
-  readFile(path: string, maxBytes?: number, options?: ExecOptions): Promise<string>;
-  isRoot: boolean;
+  readonly isRoot: boolean;
+  exec(command: string, opts?: ExecOptions): Promise<ExecResult>;
+  stream(command: string, sink: LogSink, opts?: ExecOptions): Promise<ExecResult>;
+  readFile(path: string, maxBytes?: number): Promise<string>;
   close(): void;
 }
 
@@ -49,6 +45,7 @@ export interface ExecContext {
   signal: AbortSignal;
 }
 
+/** The connection fields needed to reach a configured server. */
 export interface ServerConnectionInput {
   host: string;
   port: number;
@@ -58,11 +55,4 @@ export interface ServerConnectionInput {
 
 export interface KeyFile {
   name: string;
-  size: number;
-  modifiedAt: number;
-}
-
-export interface ServerConnectionDeps {
-  keysDir: string;
-  connectTimeoutMs?: number;
 }

@@ -1,56 +1,28 @@
-import type { NextResponse } from "next/server";
-
-import {
-  jsonError,
-  jsonOk,
-  jsonValidationError,
-  readJsonBody,
-  toErrorResponse,
-} from "@/lib/api/response";
-import { assertSameOrigin } from "@/lib/auth/origin";
-import { getDb } from "@/lib/db";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
 import { getSettings, updateSettings } from "@/lib/db/repositories/settings";
-import { settingsFormSchema, settingsPatchSchema } from "@/lib/validation/settings";
+import { setLocaleCookie } from "@/lib/i18n/locale-cookie";
+import { getServerRouteContext } from "@/lib/servers/api";
+import { settingsPatchSchema } from "@/lib/validation/settings";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
+export const GET = apiHandler({}, async () => {
+  const { db } = getServerRouteContext();
 
-/** Returns the fully merged settings, including values still at their defaults. */
-export async function GET(): Promise<NextResponse> {
-  try {
-    return jsonOk(getSettings(getDb()));
-  } catch (error) {
-    return toErrorResponse(error);
-  }
-}
+  return jsonOk(getSettings(db));
+});
 
 /**
- * Applies a validated partial update and returns the merged settings. The
- * scheduler and retention runner re-read persisted settings on every tick, so
- * interval and retention changes apply without a restart.
+ * Partial settings updates are applied and returned in the same response, so
+ * the settings form can display the new values without a page restart. A
+ * locale change also updates the precedence cookie used by `getLocale`.
  */
-export async function PATCH(request: Request): Promise<NextResponse> {
-  try {
-    assertSameOrigin(request);
+export const PATCH = apiHandler({ body: settingsPatchSchema }, async ({ body }) => {
+  const { db } = getServerRouteContext();
+  const next = updateSettings(db, body);
 
-    const body = await readJsonBody(request);
-    if (body === undefined) {
-      return jsonError("VALIDATION_ERROR", "Request body must be valid JSON", 400);
-    }
-
-    const parsed = settingsPatchSchema.safeParse(body);
-    if (!parsed.success) {
-      return jsonValidationError(parsed.error);
-    }
-
-    const db = getDb();
-    const merged = settingsFormSchema.safeParse({ ...getSettings(db), ...parsed.data });
-    if (!merged.success) {
-      return jsonValidationError(merged.error);
-    }
-
-    return jsonOk(updateSettings(db, parsed.data));
-  } catch (error) {
-    return toErrorResponse(error);
+  if (body.locale !== undefined) {
+    await setLocaleCookie(body.locale);
   }
-}
+
+  return jsonOk(next);
+});

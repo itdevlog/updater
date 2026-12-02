@@ -1,32 +1,13 @@
-import type { NextResponse } from "next/server";
-
-import { jsonOk, toErrorResponse } from "@/lib/api/response";
-import { getDb } from "@/lib/db";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
+import { getServerRouteContext } from "@/lib/servers/api";
 import { getService } from "@/lib/db/repositories/services";
-import { strategyFor } from "@/lib/updaters";
+import { buildServicePlanPreview } from "@/lib/updaters";
+import { serviceIdSchema } from "@/lib/validation/service";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
+export const GET = apiHandler({ params: serviceIdSchema }, async ({ params }) => {
+  const { db } = getServerRouteContext();
+  const service = getService(db, params.id);
 
-export interface ServicePreviewRouteContext {
-  params: Promise<{ id: string }>;
-}
-
-/**
- * Returns the exact commands an apply would run. Preview is read-only and
- * available for any service state, including disabled or missing services.
- */
-export async function GET(
-  _request: Request,
-  context: ServicePreviewRouteContext,
-): Promise<NextResponse> {
-  try {
-    const { id } = await context.params;
-    const service = getService(getDb(), id);
-    const preview = strategyFor(service).preview(service);
-
-    return jsonOk({ preview });
-  } catch (error) {
-    return toErrorResponse(error);
-  }
-}
+  return jsonOk(buildServicePlanPreview(service));
+});

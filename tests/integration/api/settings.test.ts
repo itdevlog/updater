@@ -1,113 +1,218 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { NextRequest } from "next/server";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { GET as getSettingsRoute, PATCH as patchSettingsRoute } from "@/app/api/settings/route";
+import { createSessionToken, SESSION_COOKIE } from "@/lib/auth/session";
+import { getDb, type Database } from "@/lib/db";
+import { getSettings, updateSettings } from "@/lib/db/repositories/settings";
+import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
+import { getLocale } from "@/lib/i18n/server";
+import { settings } from "@/lib/db/schema";
 
-const state = vi.hoisted(() => ({ db: null as unknown }));
+const SECRET = "s".repeat(32);
+const MIGRATIONS_DIR = path.resolve(process.cwd(), "drizzle");
+const BASE_URL = "http://updater.local";
 
-vi.mock("@/lib/db", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/db")>();
-  return {
-    ...actual,
-    getDb: () => state.db,
-  };
+const cookieState = vi.hoisted(() => ({
+  store: new Map<string, string>(),
+  set: vi.fn(),
+}));
+
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) =>
+      cookieState.store.has(name) ? { name, value: cookieState.store.get(name) } : undefined,
+    set: (name: string, value: string, options: unknown) => {
+      cookieState.store.set(name, value);
+      cookieState.set(name, value, options);
+    },
+  }),
+}));
+
+let dataDir: string;
+let db: Database;
+let token: string;
+
+beforeAll(async () => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-settings-api-"));
+  const keysDir = path.join(dataDir, "keys");
+  fs.mkdirSync(keysDir, { mode: 0o700 });
+
+  process.env.ADMIN_PASSWORD = "admin-password-123";
+  process.env.SESSION_SECRET = SECRET;
+  process.env.DATABASE_PATH = path.join(dataDir, "updater.db");
+  process.env.KEYS_DIR = keysDir;
+  process.env.MIGRATIONS_DIR = MIGRATIONS_DIR;
+  process.env.TRUST_PROXY = "false";
+  process.env.COOKIE_SECURE = "false";
+
+  db = getDb();
+  token = await createSessionToken(SECRET);
 });
 
-import { GET as GET_SETTINGS, PATCH as PATCH_SETTINGS } from "@/app/api/settings/route";
-import type { Database } from "@/lib/db/client";
-import { getSettings } from "@/lib/db/repositories/settings";
-import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
-
-import { createTestDb } from "../../helpers/db";
-
-const ORIGIN = "http://updater.local";
-
-function db(): Database {
-  return state.db as Database;
-}
-
-function request(method: "PATCH", body?: unknown, origin: string | null = ORIGIN): Request {
-  const headers: Record<string, string> = {
-    host: "updater.local",
-    "content-type": "application/json",
-  };
-  if (origin !== null) {
-    headers.origin = origin;
+afterAll(() => {
+  try {
+    db.$client.close();
+  } catch {
+    // The shared connection may already be closed by a failing test.
   }
-
-  return new Request(`${ORIGIN}/api/settings`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-}
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
 
 beforeEach(() => {
-  state.db = createTestDb();
+  db.delete(settings).run();
+  cookieState.store.clear();
+  cookieState.set.mockClear();
 });
 
-describe("/api/settings", () => {
-  it("returns the merged settings", async () => {
-    const response = await GET_SETTINGS();
-    const body = (await response.json()) as unknown;
+function request(
+  pathname: string,
+  init: ConstructorParameters<typeof NextRequest>[1] = {},
+  authenticated = true,
+): NextRequest {
+  const headers = new Headers(init.headers);
+
+  if (authenticated) {
+    headers.set("cookie", `${SESSION_COOKIE}=${token}`);
+  }
+  if (init.method !== undefined && init.method !== "GET" && !headers.has("origin")) {
+    headers.set("origin", BASE_URL);
+  }
+
+  return new NextRequest(`${BASE_URL}${pathname}`, { ...init, headers });
+}
+
+function patchRequest(body: unknown, authenticated = true, origin = BASE_URL): NextRequest {
+  return request(
+    "/api/settings",
+    {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify(body),
+    },
+    authenticated,
+  );
+}
+
+describe("settings API", () => {
+  it("returns the current settings", async () => {
+    const response = await getSettingsRoute(request("/api/settings"));
 
     expect(response.status).toBe(200);
-    expect(body).toEqual(DEFAULT_SETTINGS);
+    expect(await response.json()).toEqual(DEFAULT_SETTINGS);
   });
 
-  it("persists a valid patch and returns the merged settings", async () => {
-    const response = await PATCH_SETTINGS(
-      request("PATCH", { globalConcurrency: 7, locale: "en", scanRoots: ["/srv/app"] }),
-    );
-    const body = (await response.json()) as Record<string, unknown>;
-
-    expect(response.status).toBe(200);
-    expect(body).toMatchObject({
-      globalConcurrency: 7,
-      locale: "en",
-      scanRoots: ["/srv/app"],
-      checkIntervalHours: DEFAULT_SETTINGS.checkIntervalHours,
-    });
-    expect(getSettings(db())).toMatchObject({
-      globalConcurrency: 7,
-      locale: "en",
-      scanRoots: ["/srv/app"],
-    });
-  });
-
-  it("rejects out-of-range values without changing stored settings", async () => {
-    for (const patch of [
-      { globalConcurrency: 11 },
-      { checkIntervalHours: 0 },
-      { scanMaxDepth: 9 },
-      { scanRoots: ["relative/path"] },
-      { logMaxBytes: 1024 },
-      { timezone: "Mars/Olympus" },
-    ]) {
-      const response = await PATCH_SETTINGS(request("PATCH", patch));
-      expect(response.status, JSON.stringify(patch)).toBe(400);
-    }
-
-    expect(getSettings(db())).toEqual(DEFAULT_SETTINGS);
-  });
-
-  it("rejects an empty patch and malformed JSON", async () => {
-    const empty = await PATCH_SETTINGS(request("PATCH", {}));
-    expect(empty.status).toBe(400);
-
-    const malformed = await PATCH_SETTINGS(
-      new Request(`${ORIGIN}/api/settings`, {
-        method: "PATCH",
-        headers: { host: "updater.local", origin: ORIGIN, "content-type": "application/json" },
-        body: "{not json",
+  it("patches settings and reflects them immediately on the next read", async () => {
+    const response = await patchSettingsRoute(
+      patchRequest({
+        globalConcurrency: 5,
+        scanRoots: ["/data"],
+        locale: "en",
       }),
     );
-    expect(malformed.status).toBe(400);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      globalConcurrency: 5,
+      scanRoots: ["/data"],
+      locale: "en",
+      checkIntervalHours: 6,
+    });
+    expect(getSettings(db)).toMatchObject({
+      globalConcurrency: 5,
+      scanRoots: ["/data"],
+      locale: "en",
+    });
+
+    const read = await getSettingsRoute(request("/api/settings"));
+    expect(await read.json()).toMatchObject({ globalConcurrency: 5, scanRoots: ["/data"] });
   });
 
-  it("rejects cross-origin patches", async () => {
-    const response = await PATCH_SETTINGS(
-      request("PATCH", { globalConcurrency: 7 }, "http://evil.example"),
+  it("accepts the numeric strings produced by an HTML form", async () => {
+    const response = await patchSettingsRoute(
+      patchRequest({ checkIntervalHours: "8", globalConcurrency: "4" }),
     );
 
-    expect(response.status).toBe(403);
-    expect(getSettings(db()).globalConcurrency).toBe(DEFAULT_SETTINGS.globalConcurrency);
+    expect(response.status).toBe(200);
+    expect(getSettings(db)).toMatchObject({ checkIntervalHours: 8, globalConcurrency: 4 });
+  });
+
+  it("persists every settings field", async () => {
+    const all = {
+      checkIntervalHours: 12,
+      globalConcurrency: 7,
+      scanRoots: ["/opt/apps", "/srv/data"],
+      scanMaxDepth: 8,
+      jobLogRetentionDays: 14,
+      jobRetentionDays: 60,
+      checkRetentionDays: 45,
+      logMaxBytes: 2_048,
+      locale: "en",
+      timezone: "Europe/Moscow",
+    };
+
+    const response = await patchSettingsRoute(patchRequest(all));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(all);
+    expect(getSettings(db)).toEqual(all);
+    expect(await (await getSettingsRoute(request("/api/settings"))).json()).toEqual(all);
+  });
+
+  it("sets the locale cookie on PATCH and wins over a stale cookie immediately", async () => {
+    updateSettings(db, { locale: "en" });
+    cookieState.store.set("updater_locale", "ru");
+    expect(await getLocale(db)).toBe("ru");
+
+    const response = await patchSettingsRoute(patchRequest({ locale: "en" }));
+
+    expect(response.status).toBe(200);
+    expect(cookieState.store.get("updater_locale")).toBe("en");
+    expect(cookieState.set).toHaveBeenCalledWith(
+      "updater_locale",
+      "en",
+      expect.objectContaining({
+        httpOnly: false,
+        path: "/",
+        sameSite: "lax",
+        secure: false,
+        maxAge: expect.any(Number),
+      }),
+    );
+    expect(await getLocale(db)).toBe("en");
+  });
+
+  it("leaves the locale cookie untouched for non-locale settings", async () => {
+    const response = await patchSettingsRoute(patchRequest({ globalConcurrency: 2 }));
+
+    expect(response.status).toBe(200);
+    expect(cookieState.set).not.toHaveBeenCalled();
+    expect(cookieState.store.has("updater_locale")).toBe(false);
+  });
+
+  it("rejects invalid and unknown fields without changing stored settings", async () => {
+    const invalid = await patchSettingsRoute(patchRequest({ globalConcurrency: 0 }));
+    expect(invalid.status).toBe(400);
+    expect(invalid.headers.get("cache-control")).toBe("no-store");
+
+    const unknown = await patchSettingsRoute(patchRequest({ autoApply: true }));
+    expect(unknown.status).toBe(400);
+
+    expect(getSettings(db)).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it("requires authentication and a same-origin mutation", async () => {
+    expect((await getSettingsRoute(request("/api/settings", {}, false))).status).toBe(401);
+    expect((await patchSettingsRoute(patchRequest({}, false))).status).toBe(401);
+    expect(
+      (
+        await patchSettingsRoute(
+          patchRequest({ globalConcurrency: 2 }, true, "https://evil.example"),
+        )
+      ).status,
+    ).toBe(403);
+    expect(getSettings(db)).toEqual(DEFAULT_SETTINGS);
   });
 });

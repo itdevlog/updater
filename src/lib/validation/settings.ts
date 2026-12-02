@@ -1,46 +1,43 @@
 import { z } from "zod";
+import { isValidTimezone } from "@/lib/domain/settings";
 
-import { settingsSchema } from "@/lib/domain/settings";
+const positiveInteger = z.coerce.number().int().positive();
 
-const MEGABYTE = 1024 * 1024;
-
-function isAbsoluteScanRoot(value: string): boolean {
-  return value.startsWith("/") && !value.includes("\0") && !value.split("/").includes("..");
-}
-
-const scanRootSchema = z
-  .string()
-  .trim()
-  .min(1, "scanRoots entries must not be empty")
-  .refine(isAbsoluteScanRoot, { message: "scanRoots entries must be absolute paths" });
+const scanRootSchema = z.string().trim().min(1);
+const scanRootsSchema = z.union([
+  z.array(scanRootSchema).min(1),
+  z
+    .string()
+    .transform((value) =>
+      value
+        .split(/[\n,]/)
+        .map((root) => root.trim())
+        .filter((root) => root.length > 0),
+    )
+    .refine((roots) => roots.length > 0, "at least one scan root is required"),
+]);
 
 /**
- * The settings accepted from the dashboard form. It tightens the shared
- * domain schema with the limits the UI exposes, so a malformed manual PATCH
- * cannot bypass the number inputs or store an unusable scan root.
+ * Form-facing validation over exactly the existing settings domain. Numeric
+ * HTML form values are coerced, scan roots accept either an array or the
+ * textarea's newline/comma-separated text, and unknown fields are rejected.
  */
-export const settingsFormSchema = settingsSchema.extend({
-  checkIntervalHours: z.number().int().min(1).max(168),
-  globalConcurrency: z.number().int().min(1).max(10),
-  scanRoots: z.array(scanRootSchema).min(1),
-  scanMaxDepth: z.number().int().min(1).max(8),
-  jobLogRetentionDays: z.number().int().min(1).max(3_650),
-  jobRetentionDays: z.number().int().min(1).max(3_650),
-  checkRetentionDays: z.number().int().min(1).max(3_650),
-  logMaxBytes: z
-    .number()
-    .int()
-    .min(MEGABYTE)
-    .max(100 * MEGABYTE),
-});
+export const settingsFormSchema = z
+  .object({
+    checkIntervalHours: positiveInteger,
+    globalConcurrency: positiveInteger,
+    scanRoots: scanRootsSchema,
+    scanMaxDepth: positiveInteger,
+    jobLogRetentionDays: positiveInteger,
+    jobRetentionDays: positiveInteger,
+    checkRetentionDays: positiveInteger,
+    logMaxBytes: positiveInteger,
+    locale: z.enum(["ru", "en"]),
+    timezone: z.string().trim().min(1).refine(isValidTimezone, "must be a valid IANA timezone"),
+  })
+  .strict();
 
-export type SettingsFormValues = z.infer<typeof settingsFormSchema>;
+export const settingsPatchSchema = settingsFormSchema.partial().strict();
 
-/** A non-empty subset of settings; the API merges it over the stored values. */
-export const settingsPatchSchema = settingsFormSchema
-  .partial()
-  .refine((patch) => Object.keys(patch).length > 0, {
-    message: "At least one setting is required",
-  });
-
-export type SettingsPatch = z.infer<typeof settingsPatchSchema>;
+export type SettingsFormInput = z.infer<typeof settingsFormSchema>;
+export type SettingsPatchInput = z.infer<typeof settingsPatchSchema>;

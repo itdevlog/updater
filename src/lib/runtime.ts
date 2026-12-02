@@ -1,185 +1,204 @@
 import { loadEnv, type AppEnv } from "@/lib/config/env";
-import { getDb, type Database } from "@/lib/db";
-import { migrateDatabase } from "@/lib/db/migrate";
+import { getDb, migrateDatabase, type Database } from "@/lib/db";
+import { createLogger, getLogger, setLogger } from "@/lib/logger";
+import { recoverRunningJobs } from "@/lib/db/repositories/jobs";
 import { getSettings } from "@/lib/db/repositories/settings";
 import type { Settings } from "@/lib/domain/settings";
-import { jobLogBus, type JobLogBus } from "@/lib/jobs/bus";
-import { createJobDeps, type JobDeps } from "@/lib/jobs/execute";
-import { recoverRunningJobs } from "@/lib/jobs/queue";
-import { RetentionRunner } from "@/lib/jobs/retention";
-import { JobScheduler } from "@/lib/jobs/scheduler";
-import { JobWorker } from "@/lib/jobs/worker";
+import { scanServer } from "@/lib/discovery";
+import { strategyFor } from "@/lib/updaters";
+import { connectServer } from "@/lib/ssh/connection";
+import type { RemoteExecutor } from "@/lib/ssh/types";
+import type { JobDeps } from "./jobs/execute";
+import type { JobLogBus } from "./jobs/bus";
+import { startRetention } from "./jobs/retention";
+import { startScheduler } from "./jobs/scheduler";
+import { JobWorker, type JobRun, type JobWorkerSettings } from "./jobs/worker";
+
+const RUNTIME_KEY = Symbol.for("updater.app-runtime");
 
 export interface AppRuntime {
   env: AppEnv;
   db: Database;
-  settings: Settings;
-  bus: JobLogBus;
   worker: JobWorker;
-  scheduler: JobScheduler;
-  retention: RetentionRunner;
+  stop(): Promise<void>;
+}
+
+export interface StartRuntimeWorkerOptions {
+  deps?: JobDeps;
+  settings?: JobWorkerSettings;
+  run?: JobRun;
+  now?: () => number;
+  bus?: JobLogBus;
+}
+
+export interface StartRuntimeSchedulerOptions {
+  settings?: Settings | (() => Settings);
+  now?: () => number;
+  intervalMs?: number;
+}
+
+export interface StartRuntimeRetentionOptions {
+  settings?: Settings | (() => Settings);
+  now?: () => number;
+  intervalMs?: number;
 }
 
 export interface StartRuntimeOptions {
   env?: AppEnv;
   db?: Database;
-  settings?: Settings;
-  bus?: JobLogBus;
-  deps?: Omit<Partial<JobDeps>, "db">;
-  /** Set false in tests that only need migrations/recovery; starts no loops. */
-  startWorker?: boolean;
+  worker?: StartRuntimeWorkerOptions;
+  /** Pass `false` to disable the scheduler in a test or maintenance process. */
+  scheduler?: StartRuntimeSchedulerOptions | false;
+  /** Pass `false` to disable retention in a test or maintenance process. */
+  retention?: StartRuntimeRetentionOptions | false;
 }
 
 interface RuntimeGlobal {
-  __updaterRuntime?: AppRuntime;
-  __updaterRuntimeStarting?: Promise<AppRuntime>;
-  __updaterRuntimeStopping?: Promise<void>;
+  [RUNTIME_KEY]?: AppRuntime;
 }
 
-const globals = globalThis as typeof globalThis & RuntimeGlobal;
-
-async function boot(options: StartRuntimeOptions): Promise<AppRuntime> {
-  const env = options.env ?? loadEnv();
-  const db = options.db ?? getDb();
-
-  migrateDatabase(db, env.migrationsDir);
-
-  // Any `running` row belongs to a process that no longer exists: it must not
-  // block the queue forever.
-  recoverRunningJobs(db, Date.now());
-
-  const settings = options.settings ?? getSettings(db);
-  const bus = options.bus ?? jobLogBus;
-
-  // Re-read settings on every tick/job/retention pass so edits apply without a
-  // restart. If the stored settings ever become unreadable, keep the boot
-  // snapshot running.
-  const currentSettings = (): Settings => {
-    try {
-      return getSettings(db);
-    } catch {
-      return settings;
-    }
-  };
-
-  const deps = createJobDeps(db, settings, {
-    ...options.deps,
-    keysDir: env.keysDir,
-    settings: options.deps?.settings ?? currentSettings,
-  });
-
-  const worker = new JobWorker({ db, deps, settings: currentSettings, bus });
-  const scheduler = new JobScheduler({
-    db,
-    settings: currentSettings,
-  });
-  const retention = new RetentionRunner({
-    db,
-    settings: currentSettings,
-  });
-
-  if (options.startWorker !== false) {
-    // Retention first so expired queued jobs cannot be claimed, then the
-    // worker, and finally the scheduler that refills the queue.
-    retention.start();
-    worker.start();
-    scheduler.start();
-  }
-
-  return { env, db, settings, bus, worker, scheduler, retention };
-}
+let starting: Promise<AppRuntime> | undefined;
 
 /**
- * Boots the single in-process runtime: migrate, recover interrupted jobs,
- * prune expired data, and start the worker, scheduler, and daily retention.
- * The promise and the resulting runtime are cached on `globalThis` so Next.js
- * dev reloads and duplicate instrumentation calls share one set of loops and
- * one SQLite handle.
+ * Initializes the single-process runtime in a strict order: env, database,
+ * migrations, recovery, then the worker, scheduler, and retention.
  */
 export async function startRuntime(options: StartRuntimeOptions = {}): Promise<AppRuntime> {
-  // Serialize against an in-progress stop: a start requested while stopping
-  // must create a fresh runtime only after the old loops are fully stopped.
-  const stopping = globals.__updaterRuntimeStopping;
-  if (stopping !== undefined) {
-    await stopping;
+  const existing = getRuntime();
+  if (existing !== undefined) {
+    return existing;
+  }
+  if (starting !== undefined) {
+    return starting;
   }
 
-  if (globals.__updaterRuntime !== undefined) {
-    return globals.__updaterRuntime;
-  }
-  if (globals.__updaterRuntimeStarting !== undefined) {
-    return globals.__updaterRuntimeStarting;
-  }
+  starting = createRuntime(options).finally(() => {
+    starting = undefined;
+  });
 
-  const starting = boot(options)
-    .then((runtime) => {
-      globals.__updaterRuntime = runtime;
-      return runtime;
-    })
-    .finally(() => {
-      globals.__updaterRuntimeStarting = undefined;
-    });
-
-  globals.__updaterRuntimeStarting = starting;
   return starting;
 }
 
 export function getRuntime(): AppRuntime | undefined {
-  return globals.__updaterRuntime;
+  return (globalThis as RuntimeGlobal)[RUNTIME_KEY];
 }
 
-/**
- * Stops everything the current runtime started. If a boot is still in flight,
- * it is awaited first: its worker/scheduler/retention must never publish live
- * timers after the stop promise resolves.
- */
-async function stopRuntimeNow(): Promise<void> {
-  const runtime = globals.__updaterRuntime;
-  const starting = globals.__updaterRuntimeStarting;
-
-  globals.__updaterRuntime = undefined;
-  globals.__updaterRuntimeStarting = undefined;
-
-  let booted: AppRuntime | undefined;
-  if (starting !== undefined) {
-    try {
-      booted = await starting;
-    } catch {
-      // A failed boot has no loops to stop.
-      booted = undefined;
-    }
-
-    // boot() publishes in its `.then`; remove that publication because this
-    // stop now owns the runtime.
-    if (globals.__updaterRuntime === booted) {
-      globals.__updaterRuntime = undefined;
-    }
-  }
-
-  const target = runtime ?? booted;
-  if (target !== undefined) {
-    target.scheduler.stop();
-    target.retention.stop();
-    await target.worker.stop();
-  }
+/** Test-only seam; production never needs to tear the singleton down. */
+export function resetRuntimeForTests(): void {
+  delete (globalThis as RuntimeGlobal)[RUNTIME_KEY];
+  starting = undefined;
 }
 
-/**
- * Stops the scheduler and retention timers, drains in-flight jobs, and clears
- * the singleton. Joins a boot that is still in flight and is safe to call more
- * than once; intended for tests/shutdown.
- */
-export function stopRuntime(): Promise<void> {
-  const existing = globals.__updaterRuntimeStopping;
-  if (existing !== undefined) {
-    return existing;
-  }
+async function createRuntime(options: StartRuntimeOptions): Promise<AppRuntime> {
+  const env = options.env ?? loadEnv();
+  setLogger(createLogger(env.logLevel));
+  const db = options.db ?? getDb();
+  const now = options.worker?.now ?? (() => Date.now());
 
-  const stopping = stopRuntimeNow().finally(() => {
-    if (globals.__updaterRuntimeStopping === stopping) {
-      globals.__updaterRuntimeStopping = undefined;
-    }
+  migrateDatabase(db, env.migrationsDir);
+  recoverRunningJobs(db, now());
+
+  const deps = options.worker?.deps ?? createDefaultDeps(db, env);
+  const worker = new JobWorker({
+    db,
+    deps,
+    settings: options.worker?.settings ?? getSettings(db),
+    run: options.worker?.run,
+    now,
+    bus: options.worker?.bus,
   });
-  globals.__updaterRuntimeStopping = stopping;
-  return stopping;
+
+  worker.start();
+
+  let schedulerStop: (() => void) | undefined;
+  let retentionStop: (() => void) | undefined;
+
+  try {
+    schedulerStop =
+      options.scheduler === false
+        ? () => undefined
+        : startScheduler({
+            db,
+            settings: options.scheduler?.settings ?? (() => getSettings(db)),
+            now: options.scheduler?.now ?? now,
+            intervalMs: options.scheduler?.intervalMs,
+          });
+
+    retentionStop =
+      options.retention === false
+        ? () => undefined
+        : startRetention({
+            db,
+            settings: options.retention?.settings ?? (() => getSettings(db)),
+            now: options.retention?.now ?? now,
+            intervalMs: options.retention?.intervalMs,
+          });
+  } catch (error) {
+    getLogger().error(
+      { event: "runtime.bootstrap_failed", error: errorMessage(error) },
+      "runtime bootstrap failed",
+    );
+    retentionStop?.();
+    schedulerStop?.();
+    try {
+      await worker.stop();
+    } catch (stopError) {
+      getLogger().error(
+        { event: "runtime.cleanup_failed", error: errorMessage(stopError) },
+        "runtime cleanup failed",
+      );
+    }
+    throw error;
+  }
+
+  const runtime: AppRuntime = {
+    env,
+    db,
+    worker,
+    stop: async () => {
+      schedulerStop?.();
+      retentionStop?.();
+      await worker.stop();
+      if (getRuntime() === runtime) {
+        resetRuntimeForTests();
+      }
+    },
+  };
+
+  (globalThis as RuntimeGlobal)[RUNTIME_KEY] = runtime;
+
+  return runtime;
+}
+
+function createDefaultDeps(db: Database, env: AppEnv): JobDeps {
+  const settings = getSettings(db);
+
+  return {
+    db,
+    connect: async (server, signal): Promise<RemoteExecutor> => {
+      const connection = await connectServer(
+        {
+          host: server.host,
+          port: server.port,
+          username: server.username,
+          keyFile: server.keyFile,
+          hostKeyFingerprint: server.hostKeyFingerprint ?? "",
+        },
+        { keysDir: env.keysDir },
+        signal,
+      );
+
+      return connection.executor;
+    },
+    scanServer,
+    strategyFor,
+    settings: {
+      scanRoots: settings.scanRoots,
+      scanMaxDepth: settings.scanMaxDepth,
+    },
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

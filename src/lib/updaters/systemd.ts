@@ -1,323 +1,264 @@
-import { assertSafeAbsolutePath, shellQuote } from "@/lib/domain/command";
-import type { Service } from "@/lib/domain/service";
+import { privilegedCommand, shellQuote } from "@/lib/domain/command";
+import type { CommandPlan, PlannedCommand } from "@/lib/domain/command-plan";
 import type { GitConfig } from "@/lib/domain/service-config";
-import type { CheckResult, ServiceStatus } from "@/lib/domain/types";
-import { UpdaterError, errorCodeOf, type ErrorCode } from "@/lib/errors";
+import type { ServiceOfType } from "@/lib/domain/service";
+import type { CheckResult } from "@/lib/domain/types";
+import { parseSystemctlShow } from "@/lib/discovery/parsers/systemd";
+import { UpdaterError, type ErrorCode } from "@/lib/errors";
 import type { ExecContext, ExecResult, LogSink } from "@/lib/ssh/types";
+import { executePlan } from "./execution";
+import { applyGit, checkGit, previewGit } from "./git";
+import { updaterCommand, updaterExecOptions, type ApplyResult } from "./types";
 
-import {
-  applyFailure,
-  commandFailure,
-  isDiverged,
-  previewOf,
-  runApplyPlan,
-  type ApplyStep,
-} from "./apply-step";
-import { runUpdaterCommand } from "./docker";
-import { checkGit, gitCheckDetails } from "./git";
-import type { ApplyResult, CommandPreview } from "./types";
+const SHOW_PROPERTIES = "ActiveState,SubState,ExecMainStartTimestamp";
 
-export type SystemdService = Extract<Service, { type: "systemd" }>;
-
-export interface SystemdPreviewOptions {
-  /** Root hosts run systemctl without `sudo -n`; defaults to false. */
+/** Retained for API compatibility; plans now choose the branch remotely. */
+export interface SystemdPlanOptions {
   isRoot?: boolean;
 }
 
-interface SystemdShowState {
-  activeState: string | null;
-  subState: string | null;
-  execMainStartTimestamp: string | null;
-}
-
-const EMPTY_STATE: SystemdShowState = {
-  activeState: null,
-  subState: null,
-  execMainStartTimestamp: null,
-};
-
-/** Narrows a generic service to the systemd variant or fails loudly. */
-export function assertSystemdService(service: Service): SystemdService {
-  if (service.type !== "systemd") {
-    throw new UpdaterError("CONFIG_INVALID", `expected a systemd service, got "${service.type}"`);
-  }
-  return service;
-}
-
-function firstLine(text: string): string {
-  return text.split(/\r?\n/, 1)[0]?.trim() ?? "";
-}
-
-function failureDetail(result: ExecResult): string {
-  const detail = firstLine(result.stderr) || firstLine(result.stdout);
-  return detail === "" ? "" : `: ${detail}`;
-}
-
-function errorText(error: unknown): string {
-  if (error instanceof UpdaterError) {
-    return `${error.code}: ${error.message}`;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-function requireUnit(value: string): string {
-  const unit = typeof value === "string" ? value.trim() : "";
-  if (unit === "" || unit.includes("\0")) {
-    throw new UpdaterError("CONFIG_INVALID", "systemd unit must be a non-empty value");
-  }
-  return unit;
-}
-
-function showCommand(unit: string): string {
-  return `systemctl show --no-pager --property=ActiveState,SubState,ExecMainStartTimestamp ${shellQuote(unit)}`;
-}
-
-/** Parses the `Key=Value` properties emitted by `systemctl show`. */
-export function parseSystemdShowState(text: string): SystemdShowState {
-  const properties = new Map<string, string>();
-
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    const separator = line.indexOf("=");
-    if (separator <= 0) {
-      continue;
-    }
-    properties.set(line.slice(0, separator).trim(), line.slice(separator + 1).trim());
-  }
-
-  const value = (key: string): string | null => {
-    const property = properties.get(key);
-    return property === undefined || property === "" ? null : property;
-  };
-
-  return {
-    activeState: value("ActiveState"),
-    subState: value("SubState"),
-    execMainStartTimestamp: value("ExecMainStartTimestamp"),
-  };
-}
-
-function systemdGitConfig(repoPath: string): GitConfig {
-  return {
-    repoPath,
-    branch: null,
-    remote: null,
-    buildCommand: null,
-    restartCommand: null,
-    restartKind: null,
-    systemdUnit: null,
-    composeProject: null,
-  };
-}
-
-function errorResult(
-  errorMessage: string,
-  errorCode: ErrorCode,
-  details: Record<string, unknown>,
-): CheckResult {
-  return {
-    status: "error",
-    currentVersion: null,
-    availableVersion: null,
-    updateAvailable: false,
-    details,
-    errorCode,
-    errorMessage,
-  };
-}
-
 /**
- * Checks one systemd unit. The unit state is always read with `systemctl show`;
- * when a repository is attached, update availability comes from the git check,
- * otherwise a configured `updateCommand` makes the result `unknown` because the
- * command is not executed during a check. Without either, the unit is
- * monitoring-only: `ok` when active, `unknown` otherwise.
+ * Reads the unit state. A unit with an update command cannot prove whether an
+ * update is available until apply, so its check status stays `unknown`.
  */
 export async function checkSystemd(
   ctx: ExecContext,
-  service: SystemdService,
+  service: ServiceOfType<"systemd">,
 ): Promise<CheckResult> {
   const config = service.config;
-  const unit = requireUnit(config.unit);
-  const unitDetails = { unit };
+  const show = await runCommand(
+    ctx,
+    `systemctl show ${shellQuote(config.unit)} --property=${SHOW_PROPERTIES}`,
+  );
 
-  let show: ExecResult;
-  try {
-    show = await runUpdaterCommand(ctx, showCommand(unit));
-  } catch (error) {
-    if (ctx.signal.aborted) {
-      throw error;
-    }
-    return errorResult(errorText(error), errorCodeOf(error), { ...unitDetails, ...EMPTY_STATE });
-  }
-
-  if (show.code !== 0) {
-    return errorResult(
-      `systemctl show failed with exit code ${show.code}${failureDetail(show)}`,
-      "COMMAND_FAILED",
-      { ...unitDetails, ...EMPTY_STATE },
-    );
-  }
-
-  const state = parseSystemdShowState(show.stdout);
-  const details = { ...unitDetails, ...state };
-
-  if (config.repoPath !== null) {
-    const repoPath = assertSafeAbsolutePath(config.repoPath, "systemd repoPath");
-    const git = await checkGit(ctx, systemdGitConfig(repoPath));
-
-    return {
-      status: git.status,
-      currentVersion: git.currentVersion,
-      availableVersion: git.availableVersion,
-      updateAvailable: git.updateAvailable,
-      details: { ...details, mode: "git", repoPath, ...gitCheckDetails(git) },
-      ...(git.errorCode === undefined ? {} : { errorCode: git.errorCode }),
-      ...(git.errorMessage === undefined ? {} : { errorMessage: git.errorMessage }),
-    };
-  }
-
-  const updateCommand = config.updateCommand?.trim() ?? "";
-  if (updateCommand !== "") {
+  if (!isUsable(show)) {
     return {
       status: "unknown",
       currentVersion: null,
       availableVersion: null,
       updateAvailable: false,
-      details: { ...details, mode: "update_command", updateCommand },
-      errorMessage: "systemd updateCommand is not executed during check",
+      details: {
+        unit: config.unit,
+        repoPath: config.repoPath,
+        activeState: null,
+        subState: null,
+        execMainStartTimestamp: null,
+        updateCommandPresent: hasText(config.updateCommand),
+      },
+      errorCode: "COMMAND_FAILED",
+      errorMessage: "systemd unit state could not be read",
     };
   }
 
-  const status: ServiceStatus = state.activeState === "active" ? "ok" : "unknown";
+  const details = parseSystemctlShow(show.stdout);
+  const baseDetails = {
+    unit: config.unit,
+    repoPath: config.repoPath,
+    activeState: details.activeState,
+    subState: details.subState,
+    execMainStartTimestamp: details.execMainStartTimestamp,
+    updateCommandPresent: hasText(config.updateCommand),
+  };
+
+  if (config.repoPath !== null) {
+    const git = await checkGit(ctx, gitConfigFor(service));
+    const status = combinedGitStatus(git.status, details.activeState);
+
+    return {
+      status,
+      currentVersion: git.currentVersion ?? details.execMainStartTimestamp,
+      availableVersion: git.availableVersion,
+      updateAvailable: status === "update_available",
+      details: { ...baseDetails, git: git.details },
+      ...(git.errorCode === undefined ? {} : { errorCode: git.errorCode }),
+      ...(git.errorMessage === undefined ? {} : { errorMessage: git.errorMessage }),
+    };
+  }
+
+  if (hasText(config.updateCommand)) {
+    return {
+      status: "unknown",
+      currentVersion: details.execMainStartTimestamp,
+      availableVersion: null,
+      updateAvailable: false,
+      details: baseDetails,
+    };
+  }
+
   return {
-    status,
-    currentVersion: null,
+    status: details.activeState === "active" ? "ok" : "unknown",
+    currentVersion: details.execMainStartTimestamp,
     availableVersion: null,
     updateAvailable: false,
-    details: { ...details, mode: "monitoring" },
+    details: baseDetails,
   };
 }
 
-/** Builds `[sudo -n] systemctl restart '<unit>'` with a quoted unit. */
-export function buildSystemdRestartCommand(unit: string, isRoot = false): string {
-  const safeUnit = requireUnit(unit);
-  const prefix = isRoot ? "" : "sudo -n ";
-  return `${prefix}systemctl restart ${shellQuote(safeUnit)}`;
-}
-
 /**
- * Returns the exact commands a systemd update would run: a git dirty check and
- * pull for repository-backed units, or the configured update command, followed
- * by restart and status probes. A unit with neither source is monitor-only and
- * cannot be applied.
+ * Builds the systemd plan. A unit linked to a git repository delegates to the
+ * git plan so the restart target is owned by exactly one service. A standalone
+ * unit requires an explicit update command.
  */
-function systemdApplySteps(service: SystemdService, isRoot: boolean): ApplyStep[] {
+export function previewSystemd(
+  service: ServiceOfType<"systemd">,
+  _options: SystemdPlanOptions = {},
+): CommandPlan {
+  void _options;
   const config = service.config;
-  const unit = requireUnit(config.unit);
-  const steps: ApplyStep[] = [];
-
   if (config.repoPath !== null) {
-    const repoPath = assertSafeAbsolutePath(config.repoPath, "systemd repoPath");
-    steps.push({
-      role: "check-dirty",
-      label: "Check working tree",
-      command: `git -C ${shellQuote(repoPath)} status --porcelain=v1`,
-    });
-    steps.push({
-      role: "git-pull",
-      label: "Pull source",
-      command: `git -C ${shellQuote(repoPath)} pull --ff-only`,
-    });
-  } else {
-    const updateCommand = config.updateCommand?.trim() ?? "";
-    if (updateCommand === "") {
-      throw new UpdaterError(
-        "CONFIG_INVALID",
-        "systemd service without repoPath or updateCommand cannot be applied",
-      );
-    }
-    if (updateCommand.includes("\0")) {
-      throw new UpdaterError("CONFIG_INVALID", "systemd updateCommand must not contain NUL bytes");
-    }
-    steps.push({ role: "update-command", label: "Run update command", command: updateCommand });
+    return previewGit(gitServiceFor(service));
+  }
+  if (!hasText(config.updateCommand)) {
+    return { version: 1, steps: [] };
   }
 
-  steps.push({
-    role: "restart",
-    label: "Restart service",
-    command: buildSystemdRestartCommand(unit, isRoot),
-  });
-  steps.push({
-    role: "status",
-    label: "Check service status",
-    command: `systemctl is-active ${shellQuote(unit)}`,
-  });
-  steps.push({
-    role: "status",
-    label: "Show recent service logs",
-    command: `systemctl status --no-pager -n 5 ${shellQuote(unit)}`,
-  });
+  const unit = shellQuote(config.unit);
+  const steps: PlannedCommand[] = [
+    {
+      phase: "mutate",
+      command: privilegedUserCommand(config.updateCommand.trim()),
+      mutating: true,
+      stopOnFailure: true,
+      labelKey: "updates.systemd.update",
+    },
+    {
+      phase: "mutate",
+      command: privilegedCommand(`systemctl restart ${unit}`),
+      mutating: true,
+      stopOnFailure: true,
+      labelKey: "updates.systemd.restart",
+    },
+    {
+      phase: "postcheck",
+      command: `systemctl is-active ${unit}`,
+      mutating: false,
+      stopOnFailure: false,
+      labelKey: "updates.systemd.active",
+    },
+    {
+      phase: "postcheck",
+      command: `systemctl status --no-pager -n 5 ${unit}`,
+      mutating: false,
+      stopOnFailure: false,
+      labelKey: "updates.systemd.status",
+    },
+  ];
 
-  return steps;
+  return { version: 1, steps };
 }
 
-/** Returns the exact commands a systemd update would run. */
-export function previewSystemd(
-  service: SystemdService,
-  options: SystemdPreviewOptions = {},
-): CommandPreview[] {
-  return previewOf(systemdApplySteps(service, options.isRoot ?? false));
-}
-
-/**
- * Applies a systemd update: git pull or the configured update command, then a
- * restart and informational status probes. The restart is only attempted when
- * the source update succeeded. There is no automatic rollback.
- */
+/** Executes exactly the supplied plan for a standalone unit or its git plan. */
 export async function applySystemd(
   ctx: ExecContext,
-  service: SystemdService,
+  service: ServiceOfType<"systemd">,
   log: LogSink,
+  plan: CommandPlan,
 ): Promise<ApplyResult> {
-  assertSystemdService(service);
-  const steps = systemdApplySteps(service, ctx.isRoot);
-
-  try {
-    return await runApplyPlan(ctx, log, steps, (step, result) => {
-      switch (step.role) {
-        case "check-dirty":
-          return applyFailure("COMMAND_FAILED", commandFailure("git status", result), {
-            command: step.command,
-          });
-        case "git-pull":
-          return isDiverged(result)
-            ? applyFailure("GIT_DIVERGED", commandFailure("git pull", result), {
-                command: step.command,
-              })
-            : applyFailure("GIT_PULL_FAILED", commandFailure("git pull", result), {
-                command: step.command,
-              });
-        case "update-command":
-          return applyFailure("COMMAND_FAILED", commandFailure("update command", result), {
-            command: step.command,
-          });
-        case "restart":
-          return applyFailure(
-            "SYSTEMD_RESTART_FAILED",
-            commandFailure("systemctl restart", result),
-            { command: step.command },
-          );
-        default:
-          return applyFailure("COMMAND_FAILED", commandFailure("systemd apply step", result), {
-            command: step.command,
-          });
-      }
-    });
-  } catch (error) {
-    if (ctx.signal.aborted) {
-      throw error;
-    }
-    return applyFailure(errorCodeOf(error), errorText(error), {});
+  if (service.config.repoPath !== null) {
+    return applyGit(ctx, gitServiceFor(service), log, plan);
   }
+
+  if (!hasText(service.config.updateCommand)) {
+    throw new UpdaterError("CONFIG_INVALID", "systemd updateCommand is required to apply updates");
+  }
+
+  return executePlan(ctx, log, plan, systemdFailureCode);
+}
+
+/**
+ * User-provided update commands may already select their own privilege. Leave a
+ * leading `sudo ...` untouched; otherwise add the same root/non-root branch as
+ * the restart so root-only hosts never depend on sudo.
+ */
+function privilegedUserCommand(command: string): string {
+  return /^\s*sudo(?:\s|$)/.test(command) ? command : privilegedCommand(command);
+}
+
+function systemdFailureCode(step: PlannedCommand): ErrorCode {
+  return step.labelKey === "updates.systemd.restart" ? "SYSTEMD_RESTART_FAILED" : "COMMAND_FAILED";
+}
+
+function gitConfigFor(service: ServiceOfType<"systemd">): GitConfig {
+  return {
+    repoPath: service.config.repoPath as string,
+    branch: null,
+    remote: null,
+    buildCommand: null,
+    restartCommand: `systemctl restart ${shellQuote(service.config.unit)}`,
+    restartKind: "systemd",
+    systemdUnit: service.config.unit,
+    composeProject: null,
+  };
+}
+
+/**
+ * Presents a repository-linked systemd unit through the git strategy. The
+ * sudo prefix follows the checked-in root/non-root convention; callers that
+ * only have the immutable strategy interface see the non-root default.
+ */
+function gitServiceFor(service: ServiceOfType<"systemd">): ServiceOfType<"git"> {
+  const restartCommand = privilegedCommand(`systemctl restart ${shellQuote(service.config.unit)}`);
+
+  return {
+    id: service.id,
+    serverId: service.serverId,
+    type: "git",
+    name: service.name,
+    identifier: service.identifier,
+    path: service.path,
+    config: {
+      repoPath: service.config.repoPath as string,
+      branch: null,
+      remote: null,
+      buildCommand: null,
+      restartCommand,
+      restartKind: "systemd",
+      systemdUnit: service.config.unit,
+      composeProject: null,
+    },
+    state: service.state,
+    previousState: service.previousState,
+    status: service.status,
+    currentVersion: service.currentVersion,
+    availableVersion: service.availableVersion,
+    updateAvailable: service.updateAvailable,
+    lastCheckedAt: service.lastCheckedAt,
+    lastAppliedAt: service.lastAppliedAt,
+    lastError: service.lastError,
+    createdAt: service.createdAt,
+    updatedAt: service.updatedAt,
+  };
+}
+
+function combinedGitStatus(
+  gitStatus: CheckResult["status"],
+  activeState: string | null,
+): CheckResult["status"] {
+  if (gitStatus === "error") {
+    return "error";
+  }
+  if (gitStatus === "unknown") {
+    return "unknown";
+  }
+  if (gitStatus === "update_available") {
+    return "update_available";
+  }
+
+  return activeState === "active" ? "ok" : "unknown";
+}
+
+async function runCommand(ctx: ExecContext, command: string): Promise<ExecResult | null> {
+  try {
+    return await ctx.executor.exec(updaterCommand(command), updaterExecOptions(ctx));
+  } catch {
+    return null;
+  }
+}
+
+function isUsable(result: ExecResult | null): result is ExecResult {
+  return result !== null && result.code === 0 && result.truncated !== true;
+}
+
+function hasText(value: string | null): value is string {
+  return value !== null && value.trim().length > 0;
 }

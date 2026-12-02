@@ -1,0 +1,12 @@
+NOTE: This is only a simulation!
+Reading package lists...
+Reading state information...
+Calculating upgrade...
+The following packages will be upgraded:
+  curl libssl3 tzdata
+3 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst curl [8.5.0-2ubuntu10.6] (8.5.0-2ubuntu10.7 Ubuntu:24.04/noble-updates [amd64])
+Inst libssl3 [3.0.13-0ubuntu3.4] (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])
+Inst tzdata [2024a-2ubuntu1] (2024b-0ubuntu0.24.04 Ubuntu:24.04/noble-updates [all])
+Conf curl (8.5.0-2ubuntu10.7 Ubuntu:24.04/noble-updates [amd64])
+Conf libssl3 (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-security [amd64])

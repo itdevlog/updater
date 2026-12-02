@@ -1,23 +1,48 @@
 import { describe, expect, it } from "vitest";
-
+import { privilegedCommand } from "@/lib/domain/command";
+import { hashCommandPlan, type CommandPlan } from "@/lib/domain/command-plan";
 import type { ComposeConfig, GitConfig, SystemdConfig } from "@/lib/domain/service-config";
-import type { Service } from "@/lib/domain/service";
-import { previewCompose } from "@/lib/updaters/compose";
-import { previewGit } from "@/lib/updaters/git";
-import { previewSystemd } from "@/lib/updaters/systemd";
-import { strategyFor } from "@/lib/updaters";
-
-import { fakeCtx, type FakeCommandSpec } from "../../helpers/fake-executor";
+import type { ServiceOfType } from "@/lib/domain/service";
+import type { ExecOptions, ExecResult, LogSink } from "@/lib/ssh/types";
+import {
+  buildServicePlanPreview,
+  previewCompose,
+  previewGit,
+  previewSystemd,
+  strategyFor,
+} from "@/lib/updaters";
+import {
+  FakeExecutor,
+  fakeCtx,
+  type FakeCommandRule,
+  type FakeExecContext,
+  type FakeExecutorOptions,
+} from "../../helpers/fake-executor";
 import { FakeLogSink } from "../../helpers/fake-log";
 
-function baseService(type: Service["type"]): Omit<Service, "type" | "config"> {
+function gitService(overrides: Partial<GitConfig> = {}): ServiceOfType<"git"> {
+  const config: GitConfig = {
+    repoPath: "/srv/repo",
+    branch: "main",
+    remote: "origin",
+    buildCommand: "npm run build",
+    restartCommand: "sudo -n systemctl restart 'api.service'",
+    restartKind: "systemd",
+    systemdUnit: "api.service",
+    composeProject: null,
+    ...overrides,
+  };
+
   return {
-    id: `service-${type}`,
-    serverId: "server-1",
-    name: "service",
-    identifier: "service",
-    path: null,
+    id: "svc_git",
+    serverId: "srv_1",
+    type: "git",
+    name: "repo",
+    identifier: config.repoPath,
+    path: config.repoPath,
+    config,
     state: "enabled",
+    previousState: null,
     status: "unknown",
     currentVersion: null,
     availableVersion: null,
@@ -27,507 +52,512 @@ function baseService(type: Service["type"]): Omit<Service, "type" | "config"> {
     lastError: null,
     createdAt: 0,
     updatedAt: 0,
-  } as Omit<Service, "type" | "config">;
+  };
 }
 
-function composeService(config: Partial<ComposeConfig> = {}): Service {
-  const merged: ComposeConfig = {
+function composeService(overrides: Partial<ComposeConfig> = {}): ServiceOfType<"compose"> {
+  const config: ComposeConfig = {
     projectName: "demo",
-    workdir: "/srv/a b",
-    configFiles: ["/srv/a b/compose.yml"],
-    buildServices: [],
-    ...config,
+    workdir: "/srv/demo",
+    configFiles: ["/srv/demo/compose.yml"],
+    buildServices: ["api"],
+    ...overrides,
   };
 
   return {
-    ...baseService("compose"),
+    id: "svc_compose",
+    serverId: "srv_1",
     type: "compose",
-    config: merged,
-  } as Service;
-}
-
-function gitService(config: Partial<GitConfig> = {}): Service {
-  const merged: GitConfig = {
-    repoPath: "/srv/repo",
-    branch: "main",
-    remote: null,
-    buildCommand: null,
-    restartCommand: "sudo -n systemctl restart api",
-    restartKind: "systemd",
-    systemdUnit: "api.service",
-    composeProject: null,
-    ...config,
+    name: config.projectName,
+    identifier: `compose:${config.projectName}`,
+    path: config.workdir,
+    config,
+    state: "enabled",
+    previousState: null,
+    status: "unknown",
+    currentVersion: null,
+    availableVersion: null,
+    updateAvailable: false,
+    lastCheckedAt: null,
+    lastAppliedAt: null,
+    lastError: null,
+    createdAt: 0,
+    updatedAt: 0,
   };
-
-  return {
-    ...baseService("git"),
-    type: "git",
-    config: merged,
-  } as Service;
 }
 
-function systemdService(config: Partial<SystemdConfig> = {}): Service {
-  const merged: SystemdConfig = {
+function systemdService(overrides: Partial<SystemdConfig> = {}): ServiceOfType<"systemd"> {
+  const config: SystemdConfig = {
     unit: "api.service",
     repoPath: null,
-    updateCommand: null,
-    ...config,
+    updateCommand: "/opt/api/update.sh",
+    ...overrides,
   };
 
   return {
-    ...baseService("systemd"),
+    id: "svc_systemd",
+    serverId: "srv_1",
     type: "systemd",
-    config: merged,
-  } as Service;
+    name: config.unit,
+    identifier: config.unit,
+    path: config.repoPath,
+    config,
+    state: "enabled",
+    previousState: null,
+    status: "unknown",
+    currentVersion: null,
+    availableVersion: null,
+    updateAvailable: false,
+    lastCheckedAt: null,
+    lastAppliedAt: null,
+    lastError: null,
+    createdAt: 0,
+    updatedAt: 0,
+  };
 }
 
-const GIT_STATUS = /git -C .* status --porcelain=v1$/;
-const GIT_PULL = /git -C .* pull --ff-only$/;
-const GIT_REV_PARSE = /git -C .* rev-parse --is-inside-work-tree/;
-const COMPOSE_PULL = /docker compose .* pull$/;
-const COMPOSE_BUILD = /docker compose .* build$/;
-const COMPOSE_UP = /docker compose .* up -d$/;
-const COMPOSE_PS = /docker compose .* ps --format json$/;
-const SYSTEMD_RESTART = /systemctl restart/;
-const SYSTEMD_ACTIVE = /systemctl is-active/;
-const SYSTEMD_STATUS = /systemctl status --no-pager -n 5/;
+const GIT_COMMANDS: FakeCommandRule[] = [
+  [/status --porcelain=v1/, { stdout: "" }],
+  [/pull --ff-only/, { code: 0 }],
+  [/bash -lc 'npm run build'/, { code: 0 }],
+  [/systemctl restart/, { code: 0 }],
+  [/systemctl is-active/, { stdout: "active\n" }],
+];
 
-function composeCommands(): FakeCommandSpec[] {
-  return [
-    [GIT_REV_PARSE, { stdout: "true\n" }],
-    [GIT_STATUS, { stdout: "" }],
-    [GIT_PULL, { code: 0 }],
-    [COMPOSE_PULL, { code: 0 }],
-    [COMPOSE_BUILD, { code: 0 }],
-    [COMPOSE_UP, { code: 0 }],
-    [COMPOSE_PS, { code: 0 }],
-  ];
+const COMPOSE_COMMANDS: FakeCommandRule[] = [
+  [/git -C .* status --porcelain/, { stdout: "" }],
+  [/git -C .* pull --ff-only/, { code: 0 }],
+  [/docker compose .* pull/, { code: 0 }],
+  [/docker compose .* build/, { code: 0 }],
+  [/docker compose .* up -d/, { code: 0 }],
+  [/docker compose .* ps --format json/, { stdout: "[]\n" }],
+];
+
+/**
+ * A transport that can lose the connection immediately after a command is
+ * sent. `reexecCount` counts commands that were sent more than once, which is
+ * exactly the automatic retry this task forbids.
+ */
+class DisconnectExecutor extends FakeExecutor {
+  readonly streamed: string[] = [];
+
+  constructor(
+    private readonly disconnectAt: RegExp | null,
+    options: FakeExecutorOptions = {},
+  ) {
+    super(options);
+  }
+
+  override async stream(command: string, sink: LogSink, opts?: ExecOptions): Promise<ExecResult> {
+    this.streamed.push(command);
+    sink.command(command);
+
+    if (this.disconnectAt !== null && this.disconnectAt.test(command)) {
+      this.commands.push(command);
+      throw new Error("SSH connection closed after command was sent");
+    }
+
+    return super.stream(command, sink, opts);
+  }
+
+  get reexecCount(): number {
+    return this.streamed.length - new Set(this.streamed).size;
+  }
 }
 
-function gitCommands(): FakeCommandSpec[] {
-  return [
-    [GIT_STATUS, { stdout: "" }],
-    [GIT_PULL, { code: 0 }],
-    [SYSTEMD_RESTART, { code: 0 }],
-    [SYSTEMD_ACTIVE, { code: 0, stdout: "active\n" }],
-  ];
+function disconnectCtx(
+  disconnectAt: RegExp | null,
+  commands: FakeCommandRule[],
+): FakeExecContext & { reexecCount: number } {
+  const executor = new DisconnectExecutor(disconnectAt, { commands });
+  const log = new FakeLogSink();
+  const ctx: FakeExecContext & { reexecCount: number } = {
+    executor,
+    commands: executor.commands,
+    isRoot: false,
+    arch: "amd64",
+    log,
+    timeoutMs: 60_000,
+    signal: new AbortController().signal,
+    get reexecCount() {
+      return executor.reexecCount;
+    },
+  };
+
+  return ctx;
 }
 
-describe("applyCompose", () => {
-  it("runs git, pull, build and up in order (brief example)", async () => {
-    const service = composeService({ buildServices: ["web"] });
-    const ctx = fakeCtx({ commands: composeCommands() });
+function isMutating(plan: CommandPlan, command: string): boolean {
+  return plan.steps.some((step) => step.command === command && step.mutating);
+}
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+describe("compose apply", () => {
+  it("runs the supplied plan in pull/build/up order and reports a confirmed change", async () => {
+    const service = composeService();
+    const plan = previewCompose(service);
+    const ctx = fakeCtx({ commands: COMPOSE_COMMANDS });
+    const log = new FakeLogSink();
 
-    expect(result.success).toBe(true);
+    const result = await strategyFor(service).apply(ctx, service, log, plan);
+
+    expect(result).toMatchObject({
+      success: true,
+      phase: "complete",
+      remoteChange: "confirmed",
+    });
+    expect(ctx.commands).toEqual(plan.steps.map((step) => step.command));
     expect(ctx.commands.join("\n")).toMatch(/pull[\s\S]*build[\s\S]*up -d/);
-    expect(ctx.commands).toEqual([
-      "git -C '/srv/a b' rev-parse --is-inside-work-tree",
-      "git -C '/srv/a b' status --porcelain=v1",
-      "git -C '/srv/a b' pull --ff-only",
-      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' pull",
-      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' build",
-      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' up -d",
-      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' ps --format json",
-    ]);
   });
 
-  it("skips the git steps and proceeds to pull/build/up when the workdir is not a git repository", async () => {
-    const service = composeService({ buildServices: ["web"] });
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_REV_PARSE, { code: 128, stderr: "fatal: not a git repository" }],
-        [COMPOSE_PULL, { code: 0 }],
-        [COMPOSE_BUILD, { code: 0 }],
-        [COMPOSE_UP, { code: 0 }],
-        [COMPOSE_PS, { code: 0 }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result.success).toBe(true);
-    expect(ctx.commands.some((command) => command.includes("git pull"))).toBe(false);
-    expect(ctx.commands.some((command) => command.includes("git -C") && command.includes("status"))).toBe(
-      false,
-    );
-    expect(ctx.commands).toEqual([
-      "git -C '/srv/a b' rev-parse --is-inside-work-tree",
-      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' pull",
-      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' build",
-      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' up -d",
-      "docker compose -p 'demo' -f '/srv/a b/compose.yml' --project-directory '/srv/a b' ps --format json",
-    ]);
-  });
-
-  it("stops before any pull when the build worktree is dirty", async () => {
-    const service = composeService({ buildServices: ["web"] });
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_REV_PARSE, { stdout: "true\n" }],
-        [GIT_STATUS, { stdout: " M compose.yml\n" }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result).toMatchObject({ success: false, errorCode: "GIT_DIRTY" });
-    expect(ctx.commands).toEqual([
-      "git -C '/srv/a b' rev-parse --is-inside-work-tree",
-      "git -C '/srv/a b' status --porcelain=v1",
-    ]);
-  });
-
-  it("maps a diverged fast-forward pull to GIT_DIVERGED", async () => {
-    const service = composeService({ buildServices: ["web"] });
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_REV_PARSE, { stdout: "true\n" }],
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 1, stderr: "fatal: Not possible to fast-forward, aborting." }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result).toMatchObject({ success: false, errorCode: "GIT_DIVERGED" });
-    expect(ctx.commands.some((command) => command.includes("docker compose"))).toBe(false);
-  });
-
-  it("maps other pull failures to GIT_PULL_FAILED", async () => {
-    const service = composeService({ buildServices: ["web"] });
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_REV_PARSE, { stdout: "true\n" }],
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 1, stderr: "fatal: couldn't find remote ref main" }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result).toMatchObject({ success: false, errorCode: "GIT_PULL_FAILED" });
-  });
-
-  it("does not build or start containers when the image pull fails", async () => {
+  it("fails a dirty preflight with GIT_DIRTY before any mutation", async () => {
     const service = composeService();
+    const plan = previewCompose(service);
     const ctx = fakeCtx({
-      commands: [[COMPOSE_PULL, { code: 1, stderr: "manifest unknown" }]],
+      commands: [[/git -C .* status --porcelain/, { stdout: "## main...origin/main\n M file\n" }]],
     });
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
 
-    expect(result).toMatchObject({ success: false, errorCode: "COMPOSE_PULL_FAILED" });
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "GIT_DIRTY",
+      phase: "preflight",
+      remoteChange: "none",
+    });
+    expect(ctx.commands).toEqual([plan.steps[0]?.command]);
+    expect(ctx.commands.some((command) => command.includes("pull"))).toBe(false);
+  });
+
+  it("maps a failed preflight command to COMMAND_FAILED", async () => {
+    const service = composeService();
+    const plan = previewCompose(service);
+    const ctx = fakeCtx({ commands: [[/status --porcelain/, { code: 2 }]] });
+
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
+
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "COMMAND_FAILED",
+      phase: "preflight",
+      remoteChange: "none",
+    });
+    expect(ctx.commands).toHaveLength(1);
+  });
+
+  it("does not build or start after a failed compose pull", async () => {
+    const service = composeService();
+    const plan = previewCompose(service);
+    const ctx = fakeCtx({
+      commands: [
+        [/git -C .* status --porcelain/, { stdout: "" }],
+        [/git -C .* pull --ff-only/, { code: 0 }],
+        [/docker compose .* pull/, { code: 1, stderr: "registry unavailable" }],
+      ],
+    });
+
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
+
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "COMPOSE_PULL_FAILED",
+      phase: "mutate",
+      remoteChange: "confirmed",
+    });
+    expect(ctx.commands.some((command) => command.includes(" build"))).toBe(false);
     expect(ctx.commands.some((command) => command.includes(" up -d"))).toBe(false);
   });
 
-  it("does not start containers when the build fails", async () => {
-    const service = composeService({ buildServices: ["web"] });
+  it("does not start after a failed build and keeps the successful pull confirmed", async () => {
+    const service = composeService();
+    const plan = previewCompose(service);
     const ctx = fakeCtx({
       commands: [
-        [GIT_REV_PARSE, { stdout: "true\n" }],
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 0 }],
-        [COMPOSE_PULL, { code: 0 }],
-        [COMPOSE_BUILD, { code: 1, stderr: "compiler error" }],
+        [/git -C .* status --porcelain/, { stdout: "" }],
+        [/git -C .* pull --ff-only/, { code: 0 }],
+        [/docker compose .* pull/, { code: 0 }],
+        [/docker compose .* build/, { code: 1, stderr: "build failed" }],
       ],
     });
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
 
-    expect(result).toMatchObject({ success: false, errorCode: "BUILD_FAILED" });
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "BUILD_FAILED",
+      phase: "mutate",
+      remoteChange: "confirmed",
+    });
     expect(ctx.commands.some((command) => command.includes(" up -d"))).toBe(false);
   });
 
-  it("maps a failed up to COMPOSE_UP_FAILED", async () => {
+  it("reports COMPOSE_UP_FAILED after a successful pull and build", async () => {
     const service = composeService();
+    const plan = previewCompose(service);
     const ctx = fakeCtx({
       commands: [
-        [COMPOSE_PULL, { code: 0 }],
-        [COMPOSE_UP, { code: 1, stderr: "port is already allocated" }],
+        [/git -C .* status --porcelain/, { stdout: "" }],
+        [/git -C .* pull --ff-only/, { code: 0 }],
+        [/docker compose .* pull/, { code: 0 }],
+        [/docker compose .* build/, { code: 0 }],
+        [/docker compose .* up -d/, { code: 1, stderr: "port busy" }],
       ],
     });
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
 
-    expect(result).toMatchObject({ success: false, errorCode: "COMPOSE_UP_FAILED" });
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "COMPOSE_UP_FAILED",
+      phase: "mutate",
+      remoteChange: "confirmed",
+    });
   });
 
-  it("treats the final ps probe as best-effort", async () => {
+  it("keeps the apply successful when the best-effort ps post-check fails", async () => {
     const service = composeService();
+    const plan = previewCompose(service);
     const ctx = fakeCtx({
       commands: [
-        [COMPOSE_PULL, { code: 0 }],
-        [COMPOSE_UP, { code: 0 }],
-        [COMPOSE_PS, { code: 1, stderr: "format unsupported" }],
+        ...COMPOSE_COMMANDS.slice(0, 5),
+        [/docker compose .* ps --format json/, { code: 1, stderr: "ps failed" }],
+      ],
+    });
+    const log = new FakeLogSink();
+
+    const result = await strategyFor(service).apply(ctx, service, log, plan);
+
+    expect(result).toMatchObject({ success: true, phase: "complete", remoteChange: "confirmed" });
+    expect(log.infoMessages.some((message) => message.includes("Best-effort"))).toBe(true);
+  });
+
+  it("distinguishes a diverged git pull from a generic pull failure", async () => {
+    const service = composeService();
+    const plan = previewCompose(service);
+    const ctx = fakeCtx({
+      commands: [
+        [/git -C .* status --porcelain/, { stdout: "" }],
+        [
+          /git -C .* pull --ff-only/,
+          { code: 128, stderr: "fatal: Not possible to fast-forward, aborting." },
+        ],
       ],
     });
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
+
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "GIT_DIVERGED",
+      phase: "mutate",
+      remoteChange: "possible",
+    });
+  });
+
+  it("executes only the steps of the supplied plan", async () => {
+    const service = composeService();
+    const custom: CommandPlan = {
+      version: 1,
+      steps: [
+        {
+          phase: "mutate",
+          command: "docker compose -p 'demo' pull",
+          mutating: true,
+          stopOnFailure: true,
+          labelKey: "updates.compose.pull",
+        },
+        {
+          phase: "postcheck",
+          command: "docker compose -p 'demo' ps --format json",
+          mutating: false,
+          stopOnFailure: false,
+          labelKey: "updates.compose.status",
+        },
+      ],
+    };
+    const ctx = fakeCtx({ commands: COMPOSE_COMMANDS });
+
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), custom);
 
     expect(result.success).toBe(true);
-  });
-
-  it("previews exactly the commands apply executes (after the runtime git probe)", async () => {
-    const service = composeService({ buildServices: ["web"] });
-    if (service.type !== "compose") {
-      throw new Error("expected compose service");
-    }
-    const ctx = fakeCtx({ commands: composeCommands() });
-
-    await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    // The first command is the synchronous-preview-invisible git probe; the
-    // rest must match the preview exactly.
-    expect(ctx.commands[0]).toBe("git -C '/srv/a b' rev-parse --is-inside-work-tree");
-    expect(ctx.commands.slice(1)).toEqual(previewCompose(service).map((item) => item.command));
+    expect(ctx.commands).toEqual(custom.steps.map((step) => step.command));
   });
 });
 
-describe("applyGit", () => {
-  it("runs dirty check, pull, build, restart and status in order", async () => {
-    const service = gitService({ buildCommand: "npm ci && npm run build" });
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 0 }],
-        [/cd .*npm ci && npm run build$/, { code: 0 }],
-        [SYSTEMD_RESTART, { code: 0 }],
-        [SYSTEMD_ACTIVE, { code: 0, stdout: "active\n" }],
-      ],
-    });
+describe("git preview", () => {
+  it("returns an empty plan and a restart warning for a schema-valid restartless git service", () => {
+    const service = gitService({ restartCommand: null, restartKind: null, systemdUnit: null });
+    const emptyPlan: CommandPlan = { version: 1, steps: [] };
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+    const preview = buildServicePlanPreview(service);
 
-    expect(result.success).toBe(true);
-    expect(ctx.commands).toEqual([
-      "git -C '/srv/repo' status --porcelain=v1",
-      "git -C '/srv/repo' pull --ff-only",
-      "cd '/srv/repo' && npm ci && npm run build",
-      "sudo -n systemctl restart api",
-      "systemctl is-active 'api.service'",
-    ]);
-  });
-
-  it("rejects a dirty worktree before pulling (brief example)", async () => {
-    const service = gitService();
-    const ctx = fakeCtx({ commands: [[GIT_STATUS, { stdout: " M file\n" }]] });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result).toMatchObject({ success: false, errorCode: "GIT_DIRTY" });
-    expect(ctx.commands).toEqual(["git -C '/srv/repo' status --porcelain=v1"]);
-  });
-
-  it("validates restartCommand before any mutation", async () => {
-    const service = gitService({ restartCommand: null });
-    const ctx = fakeCtx();
-
-    await expect(strategyFor(service).apply(ctx, service, new FakeLogSink())).rejects.toMatchObject(
-      {
-        code: "CONFIG_INVALID",
-      },
-    );
-    expect(ctx.commands).toEqual([]);
-  });
-
-  it("maps pull divergence and other pull failures", async () => {
-    const diverged = fakeCtx({
-      commands: [
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 1, stderr: "fatal: Not possible to fast-forward" }],
-      ],
-    });
-    const failed = fakeCtx({
-      commands: [
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 1, stderr: "fatal: unable to access remote" }],
-      ],
-    });
-
-    await expect(
-      strategyFor(gitService()).apply(diverged, gitService(), new FakeLogSink()),
-    ).resolves.toMatchObject({ success: false, errorCode: "GIT_DIVERGED" });
-    await expect(
-      strategyFor(gitService()).apply(failed, gitService(), new FakeLogSink()),
-    ).resolves.toMatchObject({ success: false, errorCode: "GIT_PULL_FAILED" });
-  });
-
-  it("does not restart when the build fails", async () => {
-    const service = gitService({ buildCommand: "make build" });
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 0 }],
-        [/cd .*make build$/, { code: 1, stderr: "compile error" }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result).toMatchObject({ success: false, errorCode: "BUILD_FAILED" });
-    expect(ctx.commands.some((command) => command.includes("systemctl"))).toBe(false);
-  });
-
-  it("maps a failed restart to RESTART_FAILED", async () => {
-    const service = gitService();
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 0 }],
-        [SYSTEMD_RESTART, { code: 1, stderr: "Job for api.service failed" }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result).toMatchObject({ success: false, errorCode: "RESTART_FAILED" });
-    expect(ctx.commands.some((command) => command.includes("is-active"))).toBe(false);
-  });
-
-  it("keeps the update successful when the status probe fails", async () => {
-    const service = gitService();
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 0 }],
-        [SYSTEMD_RESTART, { code: 0 }],
-        [SYSTEMD_ACTIVE, { code: 3, stderr: "inactive" }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result.success).toBe(true);
-  });
-
-  it("previews exactly the commands apply executes", async () => {
-    const service = gitService({ buildCommand: "make build" });
-    if (service.type !== "git") {
-      throw new Error("expected git service");
-    }
-    const ctx = fakeCtx({
-      commands: [
-        [GIT_STATUS, { stdout: "" }],
-        [GIT_PULL, { code: 0 }],
-        [/cd .*make build$/, { code: 0 }],
-        [SYSTEMD_RESTART, { code: 0 }],
-        [SYSTEMD_ACTIVE, { code: 0 }],
-      ],
-    });
-
-    await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(previewGit(service).map((item) => item.command)).toEqual(ctx.commands);
+    expect(preview.commandPlan).toEqual(emptyPlan);
+    expect(preview.preview).toEqual([]);
+    expect(preview.commandPlanHash).toBe(hashCommandPlan(emptyPlan));
+    expect(preview.warnings.join(" ")).toMatch(/restart/i);
   });
 });
 
-describe("applySystemd", () => {
-  it("pulls a repository, restarts, and probes the unit", async () => {
-    const service = systemdService({ repoPath: "/srv/repo" });
-    const ctx = fakeCtx({ commands: gitCommands() });
+describe("git apply", () => {
+  it("fails a dirty preflight with GIT_DIRTY and no commands after it", async () => {
+    const service = gitService();
+    const plan = previewGit(service);
+    const ctx = fakeCtx({ commands: [[/status --porcelain=v1/, { code: 1 }]] });
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
 
-    expect(result.success).toBe(true);
-    expect(ctx.commands).toEqual([
-      "git -C '/srv/repo' status --porcelain=v1",
-      "git -C '/srv/repo' pull --ff-only",
-      "sudo -n systemctl restart 'api.service'",
-      "systemctl is-active 'api.service'",
-      "systemctl status --no-pager -n 5 'api.service'",
-    ]);
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "GIT_DIRTY",
+      phase: "preflight",
+      remoteChange: "none",
+    });
+    expect(ctx.commands).toEqual([plan.steps[0]?.command]);
   });
 
-  it("runs updateCommand when the unit has no repository", async () => {
-    const service = systemdService({ updateCommand: "  /opt/app/update.sh  " });
+  it("keeps a failed build after a successful pull as a confirmed failure", async () => {
+    const service = gitService();
+    const plan = previewGit(service);
     const ctx = fakeCtx({
       commands: [
-        [/\/opt\/app\/update.sh$/, { code: 0 }],
-        [SYSTEMD_RESTART, { code: 0 }],
-        [SYSTEMD_ACTIVE, { code: 0 }],
-        [SYSTEMD_STATUS, { code: 0 }],
+        [/status --porcelain=v1/, { code: 0 }],
+        [/pull --ff-only/, { code: 0 }],
+        [/bash -lc 'npm run build'/, { code: 1, stderr: "build failed" }],
       ],
     });
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
 
-    expect(result.success).toBe(true);
-    expect(ctx.commands).toEqual([
-      "/opt/app/update.sh",
-      "sudo -n systemctl restart 'api.service'",
-      "systemctl is-active 'api.service'",
-      "systemctl status --no-pager -n 5 'api.service'",
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "BUILD_FAILED",
+      phase: "mutate",
+      remoteChange: "confirmed",
+    });
+    expect(ctx.commands.some((command) => command.includes("systemctl restart"))).toBe(false);
+  });
+
+  it("reports possible when the connection drops after pull was sent", async () => {
+    const service = gitService({ buildCommand: null });
+    const plan = previewGit(service);
+    const ctx = disconnectCtx(/pull --ff-only/, [
+      [/status --porcelain=v1/, { code: 0 }],
+      [/pull --ff-only/, { code: 0 }],
+    ]);
+
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
+
+    expect(result).toMatchObject({
+      success: false,
+      errorCode: "GIT_PULL_FAILED",
+      phase: "mutate",
+      remoteChange: "possible",
+    });
+    expect(ctx.commands.filter((command) => isMutating(plan, command))).toHaveLength(1);
+    expect(ctx.reexecCount).toBe(0);
+  });
+
+  it.each([
+    { phase: "preflight", pattern: /status --porcelain=v1/, remoteChange: "none" },
+    { phase: "pull", pattern: /pull --ff-only/, remoteChange: "possible" },
+    // A completed pull is already a confirmed remote change even when the
+    // connection drops during a later build/restart.
+    { phase: "build", pattern: /bash -lc 'npm run build'/, remoteChange: "confirmed" },
+    { phase: "restart", pattern: /systemctl restart/, remoteChange: "confirmed" },
+  ])(
+    "keeps reexecCount at zero and reports $remoteChange when the connection drops at $phase",
+    async ({ pattern, remoteChange }) => {
+      const service = gitService();
+      const plan = previewGit(service);
+      const ctx = disconnectCtx(pattern, GIT_COMMANDS);
+
+      const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
+
+      expect(result.success).toBe(false);
+      expect(result.remoteChange).toBe(remoteChange);
+      expect(ctx.reexecCount).toBe(0);
+    },
+  );
+});
+
+describe("systemd apply", () => {
+  it("delegates a repository-linked unit to the git plan and restart", async () => {
+    const service = systemdService({ repoPath: "/srv/repo", updateCommand: null });
+    const plan = previewSystemd(service);
+
+    expect(plan.steps.some((step) => step.command.includes("pull --ff-only"))).toBe(true);
+    expect(plan.steps.filter((step) => step.command.includes("systemctl restart"))).toHaveLength(1);
+
+    const ctx = fakeCtx({ commands: GIT_COMMANDS });
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
+
+    expect(result).toMatchObject({
+      success: true,
+      phase: "complete",
+      remoteChange: "confirmed",
+    });
+    expect(ctx.commands).toEqual(plan.steps.map((step) => step.command));
+  });
+
+  it.each([
+    { label: "non-root", isRoot: false },
+    { label: "root", isRoot: true },
+  ])("generates one restart for $label", ({ isRoot }) => {
+    const service = systemdService({ repoPath: "/srv/repo", updateCommand: null });
+    const plan = previewSystemd(service, { isRoot });
+
+    expect(plan.steps.filter((step) => step.command.includes("systemctl restart"))).toEqual([
+      expect.objectContaining({
+        command: privilegedCommand("systemctl restart 'api.service'"),
+      }),
     ]);
   });
 
-  it("rejects a monitoring-only unit before running any command", async () => {
+  it("executes exactly one update command and one restart for a standalone unit", async () => {
     const service = systemdService();
-    const ctx = fakeCtx();
+    const plan = previewSystemd(service);
+    const ctx = fakeCtx({
+      commands: [
+        [/\/opt\/api\/update\.sh/, { code: 0 }],
+        [/systemctl restart/, { code: 0 }],
+      ],
+    });
 
-    await expect(strategyFor(service).apply(ctx, service, new FakeLogSink())).rejects.toMatchObject(
-      {
-        code: "CONFIG_INVALID",
-      },
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
+
+    expect(result).toMatchObject({ success: true, remoteChange: "confirmed" });
+    expect(ctx.commands.filter((command) => command.includes("/opt/api/update.sh"))).toHaveLength(
+      1,
     );
+    expect(ctx.commands.filter((command) => command.includes("systemctl restart"))).toHaveLength(1);
+  });
+
+  it("rejects an empty standalone configuration with CONFIG_INVALID and no commands", async () => {
+    const service = systemdService({ repoPath: null, updateCommand: null });
+    const plan: CommandPlan = { version: 1, steps: [] };
+    const ctx = fakeCtx({});
+
+    await expect(
+      strategyFor(service).apply(ctx, service, new FakeLogSink(), plan),
+    ).rejects.toMatchObject({ code: "CONFIG_INVALID" });
     expect(ctx.commands).toEqual([]);
   });
+});
 
-  it("does not restart when updateCommand fails", async () => {
-    const service = systemdService({ updateCommand: "/opt/app/update.sh" });
-    const ctx = fakeCtx({
-      commands: [[/\/opt\/app\/update.sh$/, { code: 1, stderr: "download failed" }]],
-    });
+describe("container apply", () => {
+  it("stays read-only and executes no commands", async () => {
+    const service = {
+      ...systemdService(),
+      id: "svc_container",
+      type: "container" as const,
+      identifier: "web",
+      config: { containerName: "web", image: "nginx:latest" },
+    };
+    const plan: CommandPlan = { version: 1, steps: [] };
+    const ctx = fakeCtx({});
 
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result).toMatchObject({ success: false, errorCode: "COMMAND_FAILED" });
-    expect(ctx.commands.some((command) => command.includes("restart"))).toBe(false);
-  });
-
-  it("maps a failed restart to SYSTEMD_RESTART_FAILED", async () => {
-    const service = systemdService({ updateCommand: "/opt/app/update.sh" });
-    const ctx = fakeCtx({
-      commands: [
-        [/\/opt\/app\/update.sh$/, { code: 0 }],
-        [SYSTEMD_RESTART, { code: 1, stderr: "unit failed" }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result).toMatchObject({ success: false, errorCode: "SYSTEMD_RESTART_FAILED" });
-  });
-
-  it("omits sudo when applying as root", async () => {
-    const service = systemdService({ updateCommand: "/opt/app/update.sh" });
-    const ctx = fakeCtx({
-      isRoot: true,
-      commands: [
-        [/\/opt\/app\/update.sh$/, { code: 0 }],
-        [SYSTEMD_RESTART, { code: 0 }],
-        [SYSTEMD_ACTIVE, { code: 0 }],
-        [SYSTEMD_STATUS, { code: 0 }],
-      ],
-    });
-
-    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(result.success).toBe(true);
-    expect(ctx.commands).toContain("systemctl restart 'api.service'");
-    expect(ctx.commands.join("\n")).not.toContain("sudo -n");
-  });
-
-  it("previews exactly the commands apply executes", async () => {
-    const service = systemdService({ repoPath: "/srv/repo" });
-    if (service.type !== "systemd") {
-      throw new Error("expected systemd service");
-    }
-    const ctx = fakeCtx({ commands: gitCommands() });
-
-    await strategyFor(service).apply(ctx, service, new FakeLogSink());
-
-    expect(previewSystemd(service).map((item) => item.command)).toEqual(ctx.commands);
+    await expect(
+      strategyFor(service).apply(ctx, service, new FakeLogSink(), plan),
+    ).rejects.toMatchObject({ code: "APPLY_NOT_SUPPORTED" });
+    expect(ctx.commands).toEqual([]);
   });
 });

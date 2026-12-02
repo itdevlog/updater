@@ -1,97 +1,137 @@
-import { UpdaterError } from "@/lib/errors";
+import path from "node:path";
+import type {
+  ComposeConfigInfo,
+  ComposeProjectInfo,
+  ComposeServiceInfo,
+} from "@/lib/discovery/types";
 
-import type { ComposeConfigInfo, ComposeProjectInfo, ComposeServiceInfo } from "../types";
-import { decodeJson, isRecord, stringField } from "./json";
+const EMPTY_CONFIG: ComposeConfigInfo = {
+  name: null,
+  services: [],
+  buildServices: [],
+  images: [],
+};
 
-function parseConfigFiles(value: unknown): string[] {
-  if (typeof value === "string") {
-    return value
-      .split(",")
-      .map((file) => file.trim())
-      .filter((file) => file !== "");
-  }
-
-  if (Array.isArray(value)) {
-    return value
-      .filter((file): file is string => typeof file === "string")
-      .map((file) => file.trim())
-      .filter((file) => file !== "");
-  }
-
-  return [];
-}
-
-/**
- * Parses `docker compose ls --all --format json`. `ConfigFiles` is reported by
- * Docker as a comma-separated string; later versions may return an array.
- */
-export function parseComposeLs(json: unknown): ComposeProjectInfo[] {
-  const decoded = decodeJson(json, "docker compose ls");
-  if (decoded === null) {
+export function parseComposeLs(json: string): ComposeProjectInfo[] {
+  const parsed = parseJson(json);
+  if (!Array.isArray(parsed)) {
     return [];
-  }
-  if (!Array.isArray(decoded)) {
-    throw new UpdaterError("INTERNAL", "unexpected docker compose ls output: expected an array");
   }
 
   const projects: ComposeProjectInfo[] = [];
-  for (const item of decoded) {
+  for (const item of parsed) {
     if (!isRecord(item)) {
       continue;
     }
 
-    const name = stringField(item, "Name") ?? stringField(item, "name");
-    if (name === null || name.trim() === "") {
+    const name = nonEmptyString(item.Name) ?? nonEmptyString(item.name);
+    if (name === null) {
       continue;
     }
 
+    const status = nonEmptyString(item.Status) ?? nonEmptyString(item.status) ?? "";
+    const configFiles = parseConfigFiles(item.ConfigFiles ?? item.configFiles);
     projects.push({
       name,
-      status: stringField(item, "Status") ?? stringField(item, "status") ?? "",
-      configFiles: parseConfigFiles(item.ConfigFiles ?? item.configFiles),
+      status,
+      configFiles,
+      workdir: configFiles[0] ? path.posix.dirname(configFiles[0]) : "",
     });
   }
 
   return projects;
 }
 
-function parseService(name: string, service: Record<string, unknown>): ComposeServiceInfo {
-  const image = stringField(service, "image");
-  const build = service.build;
-
-  return {
-    name,
-    image: image === null || image.trim() === "" ? null : image,
-    build: build !== undefined && build !== null,
-  };
-}
-
-/**
- * Parses `docker compose config --format json`, keeping the project name and
- * the image/build information needed for candidate configuration.
- */
-export function parseComposeConfig(json: unknown): ComposeConfigInfo {
-  const decoded = decodeJson(json, "docker compose config");
-  if (decoded === null) {
-    return { name: null, services: [] };
-  }
-  if (!isRecord(decoded)) {
-    throw new UpdaterError("INTERNAL", "unexpected docker compose config output: expected object");
+export function parseComposeConfig(json: string): ComposeConfigInfo {
+  const parsed = parseJson(json);
+  if (!isRecord(parsed)) {
+    return { ...EMPTY_CONFIG };
   }
 
-  const name = stringField(decoded, "name");
+  const name = nonEmptyString(parsed.name) ?? nonEmptyString(parsed.projectName);
+
+  if (!isRecord(parsed.services)) {
+    return { ...EMPTY_CONFIG, name };
+  }
+
   const services: ComposeServiceInfo[] = [];
+  const buildServices: string[] = [];
+  const images: string[] = [];
+  const seenImages = new Set<string>();
 
-  if (isRecord(decoded.services)) {
-    for (const [serviceName, service] of Object.entries(decoded.services)) {
-      if (isRecord(service)) {
-        services.push(parseService(serviceName, service));
-      }
+  for (const [serviceName, value] of Object.entries(parsed.services)) {
+    if (!isRecord(value)) {
+      continue;
+    }
+
+    const image = nonEmptyString(value.image);
+    const build = typeof value.build === "string" ? value.build.length > 0 : isRecord(value.build);
+
+    services.push({ name: serviceName, image, build });
+
+    if (build) {
+      buildServices.push(serviceName);
+    }
+    if (image !== null && !seenImages.has(image)) {
+      seenImages.add(image);
+      images.push(image);
     }
   }
 
-  return {
-    name: name === null || name.trim() === "" ? null : name,
-    services,
-  };
+  return { name, services, buildServices, images };
+}
+
+function parseConfigFiles(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.filter((entry): entry is string => typeof entry === "string").map(trimNonEmpty);
+  }
+  if (typeof value !== "string") {
+    return [];
+  }
+
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  if (trimmed.startsWith("[")) {
+    try {
+      return parseConfigFiles(JSON.parse(trimmed));
+    } catch {
+      return [];
+    }
+  }
+
+  return trimmed
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function parseJson(text: string): unknown {
+  if (text.trim().length === 0) {
+    return undefined;
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function trimNonEmpty(value: string): string {
+  return value.trim();
 }

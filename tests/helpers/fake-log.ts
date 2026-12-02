@@ -1,42 +1,32 @@
 import type { LogSink } from "@/lib/ssh/types";
 
-export type LogEntryType = "info" | "stdout" | "stderr" | "command";
-
-export interface LogEntry {
-  type: LogEntryType;
-  message: string;
-}
-
-/**
- * In-memory `LogSink` used by updater tests. Every call is retained in order so
- * tests can assert both the streamed output and the commands that were logged.
- */
+/** In-memory log sink used by updater strategy tests. */
 export class FakeLogSink implements LogSink {
-  readonly entries: LogEntry[] = [];
+  readonly infoMessages: string[] = [];
+  readonly stdoutChunks: string[] = [];
+  readonly stderrChunks: string[] = [];
+  readonly commands: string[] = [];
 
   info(message: string): void {
-    this.entries.push({ type: "info", message });
+    this.infoMessages.push(message);
   }
 
   stdout(chunk: string): void {
-    this.entries.push({ type: "stdout", message: chunk });
+    this.stdoutChunks.push(chunk);
   }
 
   stderr(chunk: string): void {
-    this.entries.push({ type: "stderr", message: chunk });
+    this.stderrChunks.push(chunk);
   }
 
   command(command: string): void {
-    this.entries.push({ type: "command", message: command });
+    this.commands.push(command);
   }
 
-  /** Commands recorded through `command()`, in order. */
-  get commands(): string[] {
-    return this.entries.filter((entry) => entry.type === "command").map((entry) => entry.message);
-  }
-
-  /** All recorded text concatenated, useful for loose assertions. */
-  get text(): string {
-    return this.entries.map((entry) => entry.message).join("");
+  reset(): void {
+    this.infoMessages.length = 0;
+    this.stdoutChunks.length = 0;
+    this.stderrChunks.length = 0;
+    this.commands.length = 0;
   }
 }

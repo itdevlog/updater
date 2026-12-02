@@ -1,353 +1,292 @@
 "use client";
 
-import { Save } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-
-import { actionErrorKey } from "@/components/servers/api-error";
-import { Alert, AlertTitle } from "@/components/ui/alert";
+import { useState, type FormEvent } from "react";
+import { toast } from "sonner";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import type { Settings } from "@/lib/domain/settings";
-import { setLocaleAction } from "@/lib/i18n/actions";
 import { useI18n } from "@/lib/i18n/client";
-import type { Locale } from "@/lib/i18n/config";
-import { shouldSyncLocale } from "@/lib/i18n/locale-sync";
 import { settingsFormSchema } from "@/lib/validation/settings";
 
-const MEGABYTE = 1024 * 1024;
-
-interface FormState {
+interface FormValues {
   checkIntervalHours: string;
   globalConcurrency: string;
   scanRoots: string;
   scanMaxDepth: string;
-  jobRetentionDays: string;
   jobLogRetentionDays: string;
+  jobRetentionDays: string;
   checkRetentionDays: string;
-  logMaxMegabytes: string;
-  locale: Locale;
+  logMaxBytes: string;
+  locale: "ru" | "en";
   timezone: string;
 }
 
-function formStateFor(settings: Settings): FormState {
-  return {
-    checkIntervalHours: String(settings.checkIntervalHours),
-    globalConcurrency: String(settings.globalConcurrency),
-    scanRoots: settings.scanRoots.join("\n"),
-    scanMaxDepth: String(settings.scanMaxDepth),
-    jobRetentionDays: String(settings.jobRetentionDays),
-    jobLogRetentionDays: String(settings.jobLogRetentionDays),
-    checkRetentionDays: String(settings.checkRetentionDays),
-    logMaxMegabytes: String(Number((settings.logMaxBytes / MEGABYTE).toFixed(2))),
-    locale: settings.locale,
-    timezone: settings.timezone,
-  };
-}
-
-function payloadFor(state: FormState): Record<string, unknown> {
-  return {
-    checkIntervalHours: Number(state.checkIntervalHours),
-    globalConcurrency: Number(state.globalConcurrency),
-    scanRoots: state.scanRoots
-      .split("\n")
-      .map((root) => root.trim())
-      .filter((root) => root !== ""),
-    scanMaxDepth: Number(state.scanMaxDepth),
-    jobRetentionDays: Number(state.jobRetentionDays),
-    jobLogRetentionDays: Number(state.jobLogRetentionDays),
-    checkRetentionDays: Number(state.checkRetentionDays),
-    logMaxBytes: Math.round(Number(state.logMaxMegabytes) * MEGABYTE),
-    locale: state.locale,
-    timezone: state.timezone.trim(),
-  };
-}
-
-export interface SettingsFormProps {
-  initialSettings: Settings;
-}
-
-interface NumberFieldProps {
-  id: string;
-  label: string;
-  hint?: string;
-  value: string;
-  min: number;
-  max: number;
-  invalid?: boolean;
-  onChange: (value: string) => void;
-}
-
-function NumberField({ id, label, hint, value, min, max, invalid, onChange }: NumberFieldProps) {
-  return (
-    <div className="space-y-1.5">
-      <Label htmlFor={id}>{label}</Label>
-      <Input
-        aria-invalid={invalid === true ? true : undefined}
-        id={id}
-        max={max}
-        min={min}
-        onChange={(event) => onChange(event.target.value)}
-        step={1}
-        type="number"
-        value={value}
-      />
-      {hint === undefined ? null : <p className="text-muted-foreground text-xs">{hint}</p>}
-    </div>
-  );
-}
-
-/**
- * Edits every persisted setting. Numeric inputs are validated by the shared
- * settings schema before the PATCH request, so the browser and the server
- * agree on the same limits.
- */
-export function SettingsForm({ initialSettings }: SettingsFormProps) {
+export function SettingsForm({ initialSettings }: { initialSettings: Settings }) {
   const { t } = useI18n();
   const router = useRouter();
-  const [form, setForm] = useState<FormState>(() => formStateFor(initialSettings));
-  const [fieldErrors, setFieldErrors] = useState<ReadonlySet<string>>(new Set());
-  const [pending, setPending] = useState(false);
+  const [values, setValues] = useState<FormValues>(() => toFormValues(initialSettings));
+  const [saved, setSaved] = useState<Settings>(initialSettings);
+  const [busy, setBusy] = useState(false);
   const [errorKey, setErrorKey] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [invalidFields, setInvalidFields] = useState<string[]>([]);
 
-  function setField<K extends keyof FormState>(field: K, value: FormState[K]): void {
-    setForm((current) => ({ ...current, [field]: value }));
+  function update<K extends keyof FormValues>(key: K, value: FormValues[K]) {
+    setValues((current) => ({ ...current, [key]: value }));
+    setInvalidFields((current) => current.filter((field) => field !== key));
   }
 
-  async function submit(): Promise<void> {
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
     setErrorKey(null);
-    setSaved(false);
 
-    const parsed = settingsFormSchema.safeParse(payloadFor(form));
+    const parsed = settingsFormSchema.safeParse(values);
     if (!parsed.success) {
-      setFieldErrors(
-        new Set(
-          parsed.error.issues
-            .map((issue) => issue.path[0])
-            .filter((field): field is string => typeof field === "string"),
+      setInvalidFields(
+        [...new Set(parsed.error.issues.map((issue) => String(issue.path[0] ?? "")))].filter(
+          (field) => field.length > 0,
         ),
       );
       setErrorKey("settings.form.invalid");
       return;
     }
-    setFieldErrors(new Set());
 
-    setPending(true);
+    setBusy(true);
     try {
       const response = await fetch("/api/settings", {
         method: "PATCH",
-        headers: { "content-type": "application/json" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(parsed.data),
       });
       if (!response.ok) {
-        setErrorKey(await actionErrorKey(response, "settings.form.error"));
+        setErrorKey(await errorKeyFor(response, "settings.form.error"));
         return;
       }
 
-      const settings = (await response.json()) as Settings;
-      // The locale cookie wins over stored settings, so mirror a changed
-      // language into the cookie or the UI would keep the old language.
-      if (shouldSyncLocale(initialSettings.locale, settings.locale)) {
-        await setLocaleAction(settings.locale);
-      }
-      setForm(formStateFor(settings));
-      setSaved(true);
+      const next = (await response.json()) as Settings;
+      setSaved(next);
+      setValues(toFormValues(next));
+      setInvalidFields([]);
+      toast.success(t("settings.form.saved"));
       router.refresh();
     } catch {
       setErrorKey("settings.form.error");
     } finally {
-      setPending(false);
+      setBusy(false);
     }
   }
 
-  const localeItems = [
-    { label: t("locale.ru"), value: "ru" },
-    { label: t("locale.en"), value: "en" },
-  ];
-  const invalid = (field: string): boolean => fieldErrors.has(field);
+  const fieldProps = (name: keyof FormValues) => ({
+    "aria-invalid": invalidFields.includes(name),
+    disabled: busy,
+  });
 
   return (
-    <form
-      className="space-y-4"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void submit();
-      }}
-    >
-      {errorKey === null ? null : (
-        <Alert variant="destructive">
-          <AlertTitle>{t(errorKey)}</AlertTitle>
+    <form className="space-y-4" onSubmit={submit}>
+      {errorKey !== null && (
+        <Alert aria-live="polite" variant="destructive">
+          <AlertDescription>{t(errorKey)}</AlertDescription>
         </Alert>
       )}
-      {saved ? (
-        <Alert>
-          <AlertTitle>{t("settings.form.saved")}</AlertTitle>
-        </Alert>
-      ) : null}
+
+      <Alert>
+        <AlertDescription>{t("settings.form.runtimeNote")}</AlertDescription>
+      </Alert>
 
       <Card>
         <CardHeader>
-          <CardTitle>{t("settings.sections.checks")}</CardTitle>
-          <CardDescription>{t("settings.sections.checksDescription")}</CardDescription>
+          <CardTitle>{t("settings.form.section.checks")}</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
           <NumberField
-            hint={t("settings.form.checkIntervalHint")}
-            id="checkIntervalHours"
-            invalid={invalid("checkIntervalHours")}
-            label={t("settings.form.checkInterval")}
-            max={168}
-            min={1}
-            onChange={(value) => setField("checkIntervalHours", value)}
-            value={form.checkIntervalHours}
+            hint={t("settings.form.checkIntervalHoursHint")}
+            id="settings-check-interval"
+            label={t("settings.form.checkIntervalHours")}
+            onChange={(value) => update("checkIntervalHours", value)}
+            value={values.checkIntervalHours}
+            {...fieldProps("checkIntervalHours")}
           />
           <NumberField
             hint={t("settings.form.globalConcurrencyHint")}
-            id="globalConcurrency"
-            invalid={invalid("globalConcurrency")}
+            id="settings-global-concurrency"
             label={t("settings.form.globalConcurrency")}
-            max={10}
-            min={1}
-            onChange={(value) => setField("globalConcurrency", value)}
-            value={form.globalConcurrency}
+            onChange={(value) => update("globalConcurrency", value)}
+            value={values.globalConcurrency}
+            {...fieldProps("globalConcurrency")}
           />
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>{t("settings.sections.discovery")}</CardTitle>
-          <CardDescription>{t("settings.sections.discoveryDescription")}</CardDescription>
+          <CardTitle>{t("settings.form.section.discovery")}</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
-          <div className="space-y-1.5 sm:col-span-2">
-            <Label htmlFor="scanRoots">{t("settings.form.scanRoots")}</Label>
+          <div className="space-y-1 sm:col-span-2">
+            <Label htmlFor="settings-scan-roots">{t("settings.form.scanRoots")}</Label>
             <Textarea
-              aria-invalid={invalid("scanRoots") ? true : undefined}
-              className="min-h-24 font-mono text-xs"
-              id="scanRoots"
-              onChange={(event) => setField("scanRoots", event.target.value)}
-              value={form.scanRoots}
+              {...fieldProps("scanRoots")}
+              id="settings-scan-roots"
+              onChange={(event) => update("scanRoots", event.target.value)}
+              rows={4}
+              value={values.scanRoots}
             />
             <p className="text-muted-foreground text-xs">{t("settings.form.scanRootsHint")}</p>
           </div>
           <NumberField
             hint={t("settings.form.scanMaxDepthHint")}
-            id="scanMaxDepth"
-            invalid={invalid("scanMaxDepth")}
+            id="settings-scan-depth"
             label={t("settings.form.scanMaxDepth")}
-            max={8}
-            min={1}
-            onChange={(value) => setField("scanMaxDepth", value)}
-            value={form.scanMaxDepth}
+            onChange={(value) => update("scanMaxDepth", value)}
+            value={values.scanMaxDepth}
+            {...fieldProps("scanMaxDepth")}
           />
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>{t("settings.sections.retention")}</CardTitle>
-          <CardDescription>{t("settings.sections.retentionDescription")}</CardDescription>
+          <CardTitle>{t("settings.form.section.retention")}</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
           <NumberField
-            hint={t("settings.form.retentionHint")}
-            id="jobRetentionDays"
-            invalid={invalid("jobRetentionDays")}
-            label={t("settings.form.jobRetentionDays")}
-            max={3650}
-            min={1}
-            onChange={(value) => setField("jobRetentionDays", value)}
-            value={form.jobRetentionDays}
-          />
-          <NumberField
-            hint={t("settings.form.retentionHint")}
-            id="jobLogRetentionDays"
-            invalid={invalid("jobLogRetentionDays")}
+            id="settings-job-log-retention"
             label={t("settings.form.jobLogRetentionDays")}
-            max={3650}
-            min={1}
-            onChange={(value) => setField("jobLogRetentionDays", value)}
-            value={form.jobLogRetentionDays}
+            onChange={(value) => update("jobLogRetentionDays", value)}
+            value={values.jobLogRetentionDays}
+            {...fieldProps("jobLogRetentionDays")}
           />
           <NumberField
-            hint={t("settings.form.retentionHint")}
-            id="checkRetentionDays"
-            invalid={invalid("checkRetentionDays")}
+            id="settings-job-retention"
+            label={t("settings.form.jobRetentionDays")}
+            onChange={(value) => update("jobRetentionDays", value)}
+            value={values.jobRetentionDays}
+            {...fieldProps("jobRetentionDays")}
+          />
+          <NumberField
+            id="settings-check-retention"
             label={t("settings.form.checkRetentionDays")}
-            max={3650}
-            min={1}
-            onChange={(value) => setField("checkRetentionDays", value)}
-            value={form.checkRetentionDays}
+            onChange={(value) => update("checkRetentionDays", value)}
+            value={values.checkRetentionDays}
+            {...fieldProps("checkRetentionDays")}
           />
           <NumberField
-            hint={t("settings.form.logMaxMegabytesHint")}
-            id="logMaxMegabytes"
-            invalid={invalid("logMaxBytes")}
-            label={t("settings.form.logMaxMegabytes")}
-            max={100}
-            min={1}
-            onChange={(value) => setField("logMaxMegabytes", value)}
-            value={form.logMaxMegabytes}
+            hint={t("settings.form.logMaxBytesHint")}
+            id="settings-log-max-bytes"
+            label={t("settings.form.logMaxBytes")}
+            onChange={(value) => update("logMaxBytes", value)}
+            value={values.logMaxBytes}
+            {...fieldProps("logMaxBytes")}
           />
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>{t("settings.sections.interface")}</CardTitle>
-          <CardDescription>{t("settings.sections.interfaceDescription")}</CardDescription>
+          <CardTitle>{t("settings.form.section.language")}</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <Label htmlFor="locale">{t("settings.form.locale")}</Label>
-            <Select
-              items={localeItems}
-              onValueChange={(value) => setField("locale", (value ?? "ru") as Locale)}
-              value={form.locale}
+          <div className="space-y-1">
+            <Label htmlFor="settings-locale">{t("settings.form.locale")}</Label>
+            <select
+              {...fieldProps("locale")}
+              className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3"
+              id="settings-locale"
+              onChange={(event) => update("locale", event.target.value as "ru" | "en")}
+              value={values.locale}
             >
-              <SelectTrigger aria-label={t("settings.form.locale")} id="locale" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {localeItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              <option value="ru">{t("locale.ru")}</option>
+              <option value="en">{t("locale.en")}</option>
+            </select>
           </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="timezone">{t("settings.form.timezone")}</Label>
+          <div className="space-y-1">
+            <Label htmlFor="settings-timezone">{t("settings.form.timezone")}</Label>
             <Input
-              aria-invalid={invalid("timezone") ? true : undefined}
-              id="timezone"
-              onChange={(event) => setField("timezone", event.target.value)}
-              value={form.timezone}
+              {...fieldProps("timezone")}
+              id="settings-timezone"
+              onChange={(event) => update("timezone", event.target.value)}
+              value={values.timezone}
             />
             <p className="text-muted-foreground text-xs">{t("settings.form.timezoneHint")}</p>
           </div>
         </CardContent>
       </Card>
 
-      <div className="flex justify-end">
-        <Button disabled={pending} type="submit">
-          <Save aria-hidden="true" />
-          {pending ? t("settings.form.saving") : t("common.save")}
+      <div className="flex flex-wrap items-center gap-3">
+        <Button disabled={busy} type="submit">
+          {busy ? t("settings.form.saving") : t("settings.form.save")}
         </Button>
+        <p className="text-muted-foreground text-xs" role="status">
+          {t("settings.form.savedValue", {
+            locale: t(`locale.${saved.locale}`),
+            timezone: saved.timezone,
+          })}
+        </p>
       </div>
     </form>
   );
+}
+
+function NumberField({
+  id,
+  label,
+  hint,
+  value,
+  onChange,
+  disabled,
+  "aria-invalid": ariaInvalid,
+}: {
+  id: string;
+  label: string;
+  hint?: string;
+  value: string;
+  onChange: (value: string) => void;
+  disabled?: boolean;
+  "aria-invalid"?: boolean;
+}) {
+  return (
+    <div className="space-y-1">
+      <Label htmlFor={id}>{label}</Label>
+      <Input
+        aria-invalid={ariaInvalid}
+        disabled={disabled}
+        id={id}
+        inputMode="numeric"
+        min={1}
+        onChange={(event) => onChange(event.target.value)}
+        step={1}
+        type="number"
+        value={value}
+      />
+      {hint !== undefined && <p className="text-muted-foreground text-xs">{hint}</p>}
+    </div>
+  );
+}
+
+function toFormValues(settings: Settings): FormValues {
+  return {
+    checkIntervalHours: String(settings.checkIntervalHours),
+    globalConcurrency: String(settings.globalConcurrency),
+    scanRoots: settings.scanRoots.join("\n"),
+    scanMaxDepth: String(settings.scanMaxDepth),
+    jobLogRetentionDays: String(settings.jobLogRetentionDays),
+    jobRetentionDays: String(settings.jobRetentionDays),
+    checkRetentionDays: String(settings.checkRetentionDays),
+    logMaxBytes: String(settings.logMaxBytes),
+    locale: settings.locale,
+    timezone: settings.timezone,
+  };
+}
+
+async function errorKeyFor(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: { code?: string } };
+    return body.error?.code === undefined ? fallback : `errors.${body.error.code}`;
+  } catch {
+    return fallback;
+  }
 }

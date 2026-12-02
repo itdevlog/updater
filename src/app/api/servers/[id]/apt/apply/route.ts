@@ -1,45 +1,46 @@
-import type { NextResponse } from "next/server";
-
-import { jsonError, jsonOk, toErrorResponse } from "@/lib/api/response";
-import { assertSameOrigin } from "@/lib/auth/origin";
-import { getDb } from "@/lib/db";
-import { createJob } from "@/lib/db/repositories/jobs";
+import { buildAptPlan } from "@/lib/apt";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
+import { mutationRateLimiter } from "@/lib/auth/rate-limit";
+import { enqueueJob } from "@/lib/db/repositories/jobs";
 import { getServer } from "@/lib/db/repositories/servers";
-import { hasActiveJobForServer } from "@/lib/jobs/queue";
+import { hashCommandPlan } from "@/lib/domain/command-plan";
+import { UpdaterError } from "@/lib/errors";
+import { toJobDto } from "@/lib/jobs/serialize";
+import { getServerRouteContext } from "@/lib/servers/api";
+import { aptApplySchema } from "@/lib/validation/apt";
+import { serverIdSchema } from "@/lib/validation/server";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
+export const POST = apiHandler(
+  {
+    params: serverIdSchema,
+    body: aptApplySchema,
+    rateLimit: mutationRateLimiter,
+  },
+  async ({ params, body }) => {
+    const { db } = getServerRouteContext();
+    const server = getServer(db, params.id);
 
-export interface ServerAptApplyRouteContext {
-  params: Promise<{ id: string }>;
-}
-
-/** Queues a server-wide apt upgrade followed by a best-effort recheck. */
-export async function POST(
-  request: Request,
-  context: ServerAptApplyRouteContext,
-): Promise<NextResponse> {
-  try {
-    assertSameOrigin(request);
-
-    const { id } = await context.params;
-    const db = getDb();
-    if (getServer(db, id) === undefined) {
-      return jsonError("NOT_FOUND", "Server not found", 404);
+    if (server === undefined) {
+      throw new UpdaterError("NOT_FOUND", `Server ${params.id} not found`);
     }
 
-    if (hasActiveJobForServer(db, id)) {
-      return jsonError("VALIDATION_ERROR", "A job is already active for this server", 409);
+    const commandPlan = buildAptPlan({ isRoot: false });
+    const commandPlanHash = hashCommandPlan(commandPlan);
+
+    if (commandPlanHash !== body.commandPlanHash) {
+      throw new UpdaterError(
+        "PREVIEW_STALE",
+        "The APT command plan changed since the preview; request a new preview",
+      );
     }
 
-    const job = createJob(db, {
+    const result = enqueueJob(db, {
       kind: "apt_apply",
-      serverId: id,
-      createdBy: "user",
+      serverId: server.id,
+      payload: { commandPlan, commandPlanHash },
     });
 
-    return jsonOk({ job }, { status: 202 });
-  } catch (error) {
-    return toErrorResponse(error);
-  }
-}
+    return jsonOk({ outcome: result.outcome, job: toJobDto(result.job) });
+  },
+);

@@ -1,149 +1,196 @@
-import { count, inArray } from "drizzle-orm";
-
+import { inArray } from "drizzle-orm";
 import type { Database } from "@/lib/db/client";
-import { listJobs } from "@/lib/db/repositories/jobs";
-import { jobs, servers, services, type JobRow } from "@/lib/db/schema";
-import type { JobKind, JobStatus } from "@/lib/domain/job";
-import type { JobListFilter, JobListPage } from "@/lib/jobs/types";
+import {
+  listBatchItems,
+  listJobs,
+  type BatchOutcome,
+  type JobListFilter,
+  type JobPageRequest,
+} from "@/lib/db/repositories/jobs";
+import { services, servers } from "@/lib/db/schema";
+import type { JobResult, JobResultItem } from "@/lib/domain/job";
+import { batchResultsNeedAttention } from "@/lib/jobs/result-summary";
+import { toJobDto, type JobDto } from "@/lib/jobs/serialize";
 
-export interface JobBatchProgress {
-  batchId: string;
-  total: number;
-  finished: number;
-  failed: number;
-  active: number;
-}
-
-export interface JobViewRow extends JobRow {
+export interface JobViewRow extends JobDto {
   serverName: string | null;
   serviceName: string | null;
-  batchProgress: JobBatchProgress | null;
+}
+
+export interface BatchItemOutcomeView {
+  serviceId: string;
+  outcome: BatchOutcome;
+  jobId: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
 }
 
 export interface JobsPageData {
   rows: JobViewRow[];
   total: number;
-  /** Progress for `filter.batchId`, or null when no batch filter is active. */
-  batchProgress: JobBatchProgress | null;
+  /** Whole-batch job status counts and per-item results, independent of the page. */
+  batchCounts?: Record<string, number>;
+  batchItems?: JobResultItem[];
+  /** Persisted bulk-request outcomes, including skipped/unsupported/failed rows. */
+  batchOutcomeCounts?: Record<BatchOutcome, number>;
+  batchItemOutcomes?: BatchItemOutcomeView[];
+  batchHasWarnings?: boolean;
 }
 
-const FINISHED_STATUSES: ReadonlySet<JobStatus> = new Set([
-  "succeeded",
-  "failed",
-  "cancelled",
-  "interrupted",
-]);
-
-function emptyProgress(batchId: string): JobBatchProgress {
-  return { batchId, total: 0, finished: 0, failed: 0, active: 0 };
-}
-
-function collectBatchProgress(
-  db: Database,
-  rows: readonly JobRow[],
-  selectedBatchId?: string,
-): Map<string, JobBatchProgress> {
-  const batchIds = [
-    ...new Set([
-      ...rows.map((row) => row.batchId).filter((id): id is string => id !== null),
-      ...(selectedBatchId === undefined ? [] : [selectedBatchId]),
-    ]),
-  ];
-  const progress = new Map<string, JobBatchProgress>();
-
-  if (batchIds.length === 0) {
-    return progress;
-  }
-
-  const counts = db
-    .select({ batchId: jobs.batchId, status: jobs.status, value: count() })
-    .from(jobs)
-    .where(inArray(jobs.batchId, batchIds))
-    .groupBy(jobs.batchId, jobs.status)
-    .all();
-
-  for (const row of counts) {
-    if (row.batchId === null) {
-      continue;
-    }
-
-    const entry = progress.get(row.batchId) ?? emptyProgress(row.batchId);
-    const value = Number(row.value);
-    entry.total += value;
-    if (FINISHED_STATUSES.has(row.status as JobStatus)) {
-      entry.finished += value;
-    }
-    if (row.status === "failed") {
-      entry.failed += value;
-    }
-    entry.active = entry.total - entry.finished;
-    progress.set(row.batchId, entry);
-  }
-
-  return progress;
-}
-
-function collectLabels(
-  db: Database,
-  rows: readonly JobRow[],
-): { serverNames: Map<string, string>; serviceNames: Map<string, string> } {
-  const serverIds = [...new Set(rows.map((row) => row.serverId))];
-  const serviceIds = [
-    ...new Set(rows.map((row) => row.serviceId).filter((id): id is string => id !== null)),
-  ];
-
-  const serverNames = new Map<string, string>();
-  if (serverIds.length > 0) {
-    for (const row of db
-      .select({ id: servers.id, name: servers.name })
-      .from(servers)
-      .where(inArray(servers.id, serverIds))
-      .all()) {
-      serverNames.set(row.id, row.name);
-    }
-  }
-
-  const serviceNames = new Map<string, string>();
-  if (serviceIds.length > 0) {
-    for (const row of db
-      .select({ id: services.id, name: services.name })
-      .from(services)
-      .where(inArray(services.id, serviceIds))
-      .all()) {
-      serviceNames.set(row.id, row.name);
-    }
-  }
-
-  return { serverNames, serviceNames };
+/** Polling is only useful while the filtered batch still has queued/running jobs. */
+export function batchProgressShouldPoll(
+  batchId: string | undefined,
+  statuses: readonly string[],
+): boolean {
+  return (
+    batchId !== undefined &&
+    batchId.length > 0 &&
+    statuses.some((status) => status === "queued" || status === "running")
+  );
 }
 
 /**
- * Loads one page of jobs for the jobs UI, adding display labels and batch
- * progress without issuing one query per row.
+ * Server-rendered jobs page data. Pagination and the stable `createdAt, id`
+ * tie-breaker live in the repository; this view only adds display names.
  */
 export async function getJobsPageData(
   db: Database,
-  filter: JobListFilter = {},
-  page: JobListPage = {},
+  filter: JobListFilter,
+  page: JobPageRequest,
 ): Promise<JobsPageData> {
-  const { rows, total } = listJobs(db, filter, page);
-  const { serverNames, serviceNames } = collectLabels(db, rows);
-  const progressByBatch = collectBatchProgress(db, rows, filter.batchId);
-  const selectedBatch =
-    filter.batchId === undefined
-      ? null
-      : (progressByBatch.get(filter.batchId) ?? emptyProgress(filter.batchId));
+  const result = listJobs(db, filter, page);
+  const serverIds = [...new Set(result.rows.map((row) => row.serverId))];
+  const serviceIds = [
+    ...new Set(
+      result.rows
+        .map((row) => row.serviceId)
+        .filter((id): id is string => id !== null && id !== undefined),
+    ),
+  ];
+
+  const serverNames = new Map(
+    serverIds.length === 0
+      ? []
+      : db
+          .select({ id: servers.id, name: servers.name })
+          .from(servers)
+          .where(inArray(servers.id, serverIds))
+          .all()
+          .map((row) => [row.id, row.name] as const),
+  );
+  const serviceNames = new Map(
+    serviceIds.length === 0
+      ? []
+      : db
+          .select({ id: services.id, name: services.name })
+          .from(services)
+          .where(inArray(services.id, serviceIds))
+          .all()
+          .map((row) => [row.id, row.name] as const),
+  );
+
+  const batch = filter.batchId === undefined ? undefined : summarizeBatch(db, filter.batchId);
 
   return {
-    rows: rows.map((row) => ({
-      ...row,
+    rows: result.rows.map((row) => ({
+      ...toJobDto(row),
       serverName: serverNames.get(row.serverId) ?? null,
       serviceName: row.serviceId === null ? null : (serviceNames.get(row.serviceId) ?? null),
-      batchProgress: row.batchId === null ? null : (progressByBatch.get(row.batchId) ?? null),
     })),
-    total,
-    batchProgress: selectedBatch,
+    total: result.total,
+    ...(batch === undefined ? {} : batch),
   };
 }
 
-export type { JobKind, JobListFilter, JobListPage, JobStatus };
+/**
+ * Reads every job in a batch, not only the first summary page. Bulk is capped
+ * at 100 items, but a server-wide update action can legitimately span more.
+ */
+function listAllBatchRows(db: Database, batchId: string): ReturnType<typeof listJobs>["rows"] {
+  const rows: ReturnType<typeof listJobs>["rows"] = [];
+  let page = 1;
+
+  while (true) {
+    const result = listJobs(db, { batchId }, { page, pageSize: 100 });
+    rows.push(...result.rows);
+    if (rows.length >= result.total || result.rows.length === 0) {
+      return rows;
+    }
+    page += 1;
+  }
+}
+
+function summarizeBatch(
+  db: Database,
+  batchId: string,
+): {
+  batchCounts: Record<string, number>;
+  batchItems: JobResultItem[];
+  batchOutcomeCounts?: Record<BatchOutcome, number>;
+  batchItemOutcomes?: BatchItemOutcomeView[];
+  batchHasWarnings: boolean;
+} {
+  const rows = listAllBatchRows(db, batchId);
+  const counts: Record<string, number> = {};
+  const items: JobResultItem[] = [];
+  const results: Array<JobResult | null> = [];
+
+  for (const row of rows) {
+    counts[row.status] = (counts[row.status] ?? 0) + 1;
+    const result = toJobDto(row).result;
+    results.push(result);
+    if (result?.items !== undefined) {
+      items.push(...result.items);
+    }
+  }
+
+  const ledger = listBatchItems(db, batchId);
+  const ledgerSummary =
+    ledger.length === 0
+      ? {}
+      : {
+          batchOutcomeCounts: countBatchOutcomes(ledger),
+          batchItemOutcomes: ledger.map((entry) => ({
+            serviceId: entry.serviceId,
+            outcome: entry.outcome,
+            jobId: entry.jobId,
+            errorCode: entry.errorCode,
+            errorMessage: entry.errorMessage,
+          })),
+        };
+
+  return {
+    batchCounts: counts,
+    batchItems: items,
+    ...ledgerSummary,
+    batchHasWarnings: batchResultsNeedAttention(results) || ledgerHasWarnings(ledger),
+  };
+}
+
+function countBatchOutcomes(
+  ledger: ReadonlyArray<{ outcome: BatchOutcome }>,
+): Record<BatchOutcome, number> {
+  const counts: Record<BatchOutcome, number> = {
+    created: 0,
+    skipped: 0,
+    unsupported: 0,
+    failed: 0,
+  };
+
+  for (const entry of ledger) {
+    counts[entry.outcome] += 1;
+  }
+
+  return counts;
+}
+
+function ledgerHasWarnings(
+  ledger: ReadonlyArray<{ outcome: BatchOutcome; errorCode: string | null }>,
+): boolean {
+  return ledger.some(
+    (entry) =>
+      entry.outcome === "unsupported" ||
+      entry.outcome === "failed" ||
+      (entry.errorCode !== null && entry.outcome !== "created"),
+  );
+}

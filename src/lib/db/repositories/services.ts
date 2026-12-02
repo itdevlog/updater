@@ -1,72 +1,68 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
-
-import { hydrateService, type Service } from "@/lib/domain/service";
-import { parseServiceConfig, type ServiceConfig } from "@/lib/domain/service-config";
-import type { CheckResult, ServiceCandidate, ServiceState, ServiceType } from "@/lib/domain/types";
+import { nanoid } from "nanoid";
+import type { Database } from "@/lib/db/client";
+import { serviceChecks, services, type ServiceRow } from "@/lib/db/schema";
+import { assertSafeAbsolutePath } from "@/lib/domain/command";
+import { parseServiceConfig } from "@/lib/domain/service-config";
+import {
+  hydrateService,
+  type Service,
+  type ServiceCandidate,
+  type ServiceOfType,
+} from "@/lib/domain/service";
+import {
+  isServiceState,
+  isServiceType,
+  type CheckResult,
+  type ServiceState,
+  type ServiceStatus,
+  type ServiceType,
+} from "@/lib/domain/types";
 import { UpdaterError } from "@/lib/errors";
+import { deleteBatchItemsForService } from "./jobs";
+import { assertValidCheckStatus, serializeCheckDetails } from "./checks";
 
-import type { Database } from "../client";
-import { serviceChecks, services, type ServiceRow } from "../schema";
-import { checkResultDetails } from "./checks";
+export type { Service, ServiceCandidate, ServiceRow };
 
-export interface ServiceFilter {
-  state?: ServiceState | ServiceState[];
-  type?: ServiceType;
+export interface ServiceListFilter {
+  state?: ServiceState | readonly ServiceState[];
+  type?: ServiceType | readonly ServiceType[];
+  status?: ServiceStatus | readonly ServiceStatus[];
 }
 
-export interface ServiceKey {
-  type: ServiceType;
-  identifier: string;
-}
-
-const MISSING_CANDIDATE_STATES: readonly ServiceState[] = ["discovered", "enabled", "disabled"];
-const USER_OWNED_STATES: readonly ServiceState[] = ["enabled", "disabled", "ignored"];
-
-function serviceKey(type: string, identifier: string): string {
-  return `${type}\u0000${identifier}`;
-}
-
-function requireServiceType(value: string): ServiceType {
-  switch (value) {
-    case "compose":
-    case "git":
-    case "systemd":
-    case "container":
-      return value;
-    default:
-      throw new UpdaterError("INTERNAL", `Service has unknown type "${value}"`);
-  }
-}
+type ServiceValues = Partial<typeof services.$inferInsert>;
 
 export function getServiceRow(db: Database, id: string): ServiceRow | undefined {
   return db.select().from(services).where(eq(services.id, id)).get();
 }
 
 export function getService(db: Database, id: string): Service {
-  const row = getServiceRow(db, id);
-  if (row === undefined) {
-    throw new UpdaterError("NOT_FOUND", `Service "${id}" not found`);
-  }
-
-  return hydrateService(row);
+  return hydrateService(requireServiceRow(db, id));
 }
 
 export function listServicesByServer(
   db: Database,
   serverId: string,
-  filter: ServiceFilter = {},
+  filter: ServiceListFilter = {},
 ): Service[] {
   const conditions = [eq(services.serverId, serverId)];
 
-  if (filter.state !== undefined) {
-    conditions.push(
-      Array.isArray(filter.state)
-        ? inArray(services.state, filter.state)
-        : eq(services.state, filter.state),
-    );
+  const states = toArray(filter.state);
+  if (states !== undefined) {
+    if (states.length === 0) return [];
+    conditions.push(inArray(services.state, states));
   }
-  if (filter.type !== undefined) {
-    conditions.push(eq(services.type, filter.type));
+
+  const types = toArray(filter.type);
+  if (types !== undefined) {
+    if (types.length === 0) return [];
+    conditions.push(inArray(services.type, types));
+  }
+
+  const statuses = toArray(filter.status);
+  if (statuses !== undefined) {
+    if (statuses.length === 0) return [];
+    conditions.push(inArray(services.status, statuses));
   }
 
   return db
@@ -78,266 +74,366 @@ export function listServicesByServer(
     .map(hydrateService);
 }
 
-/**
- * Inserts a newly discovered service or refreshes an existing one.
- *
- * User-owned states (`enabled`, `disabled`, `ignored`) keep their name and
- * config; only the path is refreshed when discovery later finds the service
- * elsewhere. Services that disappeared and came back become `discovered`
- * again. Existing `discovered` services get both path and config refreshed.
- */
-export function upsertDiscoveredService(
-  db: Database,
-  serverId: string,
-  candidate: ServiceCandidate,
-  now: number,
-): { service: Service; created: boolean } {
-  const config = parseServiceConfig(candidate.type, candidate.config);
-  const existing = db
-    .select()
-    .from(services)
-    .where(
-      and(
-        eq(services.serverId, serverId),
-        eq(services.type, candidate.type),
-        eq(services.identifier, candidate.identifier),
-      ),
-    )
-    .get();
-
-  if (existing === undefined) {
-    const created = db
-      .insert(services)
-      .values({
-        serverId,
-        type: candidate.type,
-        name: candidate.name,
-        identifier: candidate.identifier,
-        path: candidate.path,
-        config: JSON.stringify(config),
-        state: "discovered",
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning()
-      .get();
-
-    if (created === undefined) {
-      throw new UpdaterError("INTERNAL", "Failed to create service");
-    }
-
-    return { service: hydrateService(created), created: true };
-  }
-
-  const userOwned = USER_OWNED_STATES.includes(existing.state as ServiceState);
-  const values: Partial<typeof services.$inferInsert> = {
-    path: candidate.path,
-    updatedAt: now,
-  };
-
-  if (!userOwned) {
-    values.config = JSON.stringify(config);
-    if (existing.state === "missing") {
-      values.state = "discovered";
-    }
-  }
-
-  const updated = db
-    .update(services)
-    .set(values)
-    .where(eq(services.id, existing.id))
-    .returning()
-    .get();
-
-  if (updated === undefined) {
-    throw new UpdaterError("INTERNAL", `Failed to update service "${existing.id}"`);
-  }
-
-  return { service: hydrateService(updated), created: false };
+export function listEnabledServices(db: Database, serverId: string): Service[] {
+  return listServicesByServer(db, serverId, { state: "enabled" });
 }
 
-/**
- * Marks services that were not seen by the latest scan as `missing`. Ignored
- * services stay ignored; already-missing services are left untouched. When
- * `types` is supplied, only services of those types are considered, which lets
- * persistence skip types whose discovery step failed.
- */
+export function upsertDiscoveredService<C extends ServiceCandidate>(
+  db: Database,
+  serverId: string,
+  candidate: C,
+  now: number,
+): { service: ServiceOfType<C["type"]>; created: boolean } {
+  validateCandidateIdentity(candidate);
+
+  return db.transaction((tx) => {
+    const existing = tx
+      .select()
+      .from(services)
+      .where(
+        and(
+          eq(services.serverId, serverId),
+          eq(services.type, candidate.type),
+          eq(services.identifier, candidate.identifier),
+        ),
+      )
+      .get();
+
+    if (existing === undefined) {
+      const id = nanoid();
+      tx.insert(services)
+        .values({
+          id,
+          serverId,
+          type: candidate.type,
+          name: candidate.name,
+          identifier: candidate.identifier,
+          path: candidate.path,
+          config: serializeCandidateConfig(candidate),
+          state: "discovered",
+          previousState: null,
+          status: "unknown",
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      return {
+        service: hydrateService(requireServiceRowIn(tx, id)) as ServiceOfType<C["type"]>,
+        created: true,
+      };
+    }
+
+    const values: ServiceValues = {};
+    if (existing.path !== candidate.path) {
+      values.path = candidate.path;
+    }
+
+    if (existing.state === "discovered") {
+      const config = serializeCandidateConfig(candidate);
+      if (existing.config !== config) {
+        values.config = config;
+      }
+    } else if (existing.state === "missing") {
+      const restored = restoreState(existing.previousState);
+      values.state = restored;
+      values.previousState = null;
+      if (restored === "discovered") {
+        const config = serializeCandidateConfig(candidate);
+        if (existing.config !== config) {
+          values.config = config;
+        }
+      }
+    }
+    // enabled/disabled/ignored: discovery may only refresh `path`; name and config
+    // remain user-managed and the proposed config is intentionally not parsed.
+
+    if (Object.keys(values).length > 0) {
+      values.updatedAt = now;
+      tx.update(services).set(values).where(eq(services.id, existing.id)).run();
+    }
+
+    return {
+      service: hydrateService(requireServiceRowIn(tx, existing.id)) as ServiceOfType<C["type"]>,
+      created: false,
+    };
+  });
+}
+
 export function markMissingServices(
   db: Database,
   serverId: string,
-  seen: Iterable<ServiceKey>,
+  coverage: Partial<Record<ServiceType, Set<string>>>,
   now: number,
-  types?: readonly ServiceType[],
 ): number {
-  const seenKeys = new Set<string>();
-  for (const item of seen) {
-    seenKeys.add(serviceKey(item.type, item.identifier));
-  }
-  const scannedTypes = types === undefined ? null : new Set<string>(types);
+  const entries = Object.entries(coverage).filter(
+    (entry): entry is [ServiceType, Set<string>] =>
+      isServiceType(entry[0]) && entry[1] instanceof Set,
+  );
+
+  if (entries.length === 0) return 0;
 
   return db.transaction((tx) => {
-    const rows = tx.select().from(services).where(eq(services.serverId, serverId)).all();
     let marked = 0;
 
-    for (const row of rows) {
-      if (!MISSING_CANDIDATE_STATES.includes(row.state as ServiceState)) {
-        continue;
-      }
-      if (scannedTypes !== null && !scannedTypes.has(row.type)) {
-        continue;
-      }
-      if (seenKeys.has(serviceKey(row.type, row.identifier))) {
-        continue;
-      }
+    for (const [type, seen] of entries) {
+      const rows = tx
+        .select()
+        .from(services)
+        .where(
+          and(
+            eq(services.serverId, serverId),
+            eq(services.type, type),
+            inArray(services.state, ["discovered", "enabled", "disabled"]),
+          ),
+        )
+        .all();
 
-      const result = tx
-        .update(services)
-        .set({ state: "missing", updatedAt: now })
-        .where(and(eq(services.id, row.id), inArray(services.state, MISSING_CANDIDATE_STATES)))
-        .run();
-      marked += result.changes;
+      for (const row of rows) {
+        if (seen.has(row.identifier)) continue;
+
+        tx.update(services)
+          .set({ state: "missing", previousState: row.state, updatedAt: now })
+          .where(eq(services.id, row.id))
+          .run();
+        marked += 1;
+      }
     }
 
     return marked;
   });
 }
 
-/**
- * Replaces a service's config after validating it against the service's own
- * type. A config for a different type is rejected with `CONFIG_INVALID`.
- */
-export function updateServiceConfig(db: Database, id: string, config: ServiceConfig): Service {
-  const row = getServiceRow(db, id);
-  if (row === undefined) {
-    throw new UpdaterError("NOT_FOUND", `Service "${id}" not found`);
-  }
+export function updateServiceConfig(
+  db: Database,
+  id: string,
+  config: ServiceCandidate["config"],
+): Service {
+  const row = requireServiceRow(db, id);
+  const type = requireStoredType(row);
+  const parsed = parseServiceConfig(type, config);
 
-  const parsed = parseServiceConfig(requireServiceType(row.type), config);
-  const updated = db
-    .update(services)
-    .set({ config: JSON.stringify(parsed), updatedAt: Date.now() })
+  db.update(services)
+    .set({ config: JSON.stringify(parsed), updatedAt: nextUpdatedAt(row.updatedAt) })
     .where(eq(services.id, id))
-    .returning()
-    .get();
+    .run();
 
-  if (updated === undefined) {
-    throw new UpdaterError("INTERNAL", `Failed to update service "${id}"`);
-  }
-
-  return hydrateService(updated);
+  return hydrateService(requireServiceRow(db, id));
 }
 
-/** Renames a service; the identifier and config stay untouched. */
-export function updateServiceName(db: Database, id: string, name: string): Service {
-  const updated = db
-    .update(services)
-    .set({ name, updatedAt: Date.now() })
-    .where(eq(services.id, id))
-    .returning()
-    .get();
+export interface ServiceEditablePatch {
+  name?: string;
+  config?: unknown;
+}
 
-  if (updated === undefined) {
-    throw new UpdaterError("NOT_FOUND", `Service "${id}" not found`);
+/**
+ * Persists the user-editable service fields in one update. Every PATCH bumps
+ * `updatedAt` monotonically so it is a usable preview snapshot version even
+ * when two edits happen within the same millisecond.
+ */
+export function updateServiceDetails(
+  db: Database,
+  id: string,
+  patch: ServiceEditablePatch,
+): Service {
+  const row = requireServiceRow(db, id);
+  const type = requireStoredType(row);
+  const values: ServiceValues = {};
+
+  if (patch.name !== undefined) {
+    const name = patch.name.trim();
+    if (name.length === 0) {
+      throw new UpdaterError("VALIDATION_ERROR", "Service name must not be empty");
+    }
+    values.name = name;
+  }
+  if (patch.config !== undefined) {
+    values.config = JSON.stringify(parseServiceConfig(type, patch.config));
+  }
+  if (Object.keys(values).length === 0) {
+    throw new UpdaterError("VALIDATION_ERROR", "Service patch must contain at least one field");
   }
 
-  return hydrateService(updated);
+  values.updatedAt = nextUpdatedAt(row.updatedAt);
+  db.update(services).set(values).where(eq(services.id, id)).run();
+
+  return hydrateService(requireServiceRow(db, id));
 }
 
 export function setServiceState(db: Database, id: string, state: ServiceState): Service {
-  const updated = db
-    .update(services)
-    .set({ state, updatedAt: Date.now() })
-    .where(eq(services.id, id))
-    .returning()
-    .get();
-
-  if (updated === undefined) {
-    throw new UpdaterError("NOT_FOUND", `Service "${id}" not found`);
+  if (!isServiceState(state)) {
+    throw new UpdaterError("VALIDATION_ERROR", `Invalid service state "${String(state)}"`);
   }
 
-  return hydrateService(updated);
-}
-
-/** Records a successful apply without touching the check/status fields. */
-export function markServiceApplied(db: Database, id: string, appliedAt: number): Service {
-  const updated = db
-    .update(services)
-    .set({ lastAppliedAt: appliedAt, updatedAt: appliedAt })
-    .where(eq(services.id, id))
-    .returning()
-    .get();
-
-  if (updated === undefined) {
-    throw new UpdaterError("NOT_FOUND", `Service "${id}" not found`);
+  const row = requireServiceRow(db, id);
+  if (state === "missing" && row.state === "ignored") {
+    throw new UpdaterError(
+      "VALIDATION_ERROR",
+      `Ignored service ${id} cannot transition to missing`,
+    );
   }
 
-  return hydrateService(updated);
+  const values: ServiceValues = { state, updatedAt: nextUpdatedAt(row.updatedAt) };
+
+  if (state === "missing") {
+    if (row.state !== "missing") {
+      values.previousState = row.state;
+    }
+  } else {
+    values.previousState = null;
+  }
+
+  db.update(services).set(values).where(eq(services.id, id)).run();
+
+  return hydrateService(requireServiceRow(db, id));
 }
 
-/**
- * Records a check result: updates the denormalized fields on `services` and
- * appends a row to `service_checks` atomically.
- */
 export function updateServiceCheck(
   db: Database,
   serviceId: string,
   result: CheckResult,
   checkedAt: number,
 ): Service {
-  const updated = db.transaction((tx) => {
-    const row = tx
-      .update(services)
+  assertValidCheckStatus(result);
+  requireServiceRow(db, serviceId);
+
+  // Serialize before opening the transaction: an invalid `details` value must
+  // fail the call without touching either the service or its check history.
+  const details = serializeCheckDetails(result);
+  // Preserve the reason behind an `unknown` check without mislabeling the
+  // service status as an error. Any error code/message is explanatory data.
+  const lastError =
+    result.status === "error" || result.errorCode !== undefined || result.errorMessage !== undefined
+      ? (result.errorMessage ?? result.errorCode ?? null)
+      : null;
+
+  return db.transaction((tx) => {
+    tx.update(services)
       .set({
         status: result.status,
         currentVersion: result.currentVersion,
         availableVersion: result.availableVersion,
         updateAvailable: result.updateAvailable,
         lastCheckedAt: checkedAt,
-        lastError: result.errorMessage ?? result.errorCode ?? null,
-        updatedAt: checkedAt,
+        lastError,
       })
       .where(eq(services.id, serviceId))
-      .returning()
-      .get();
-
-    if (row === undefined) {
-      throw new UpdaterError("NOT_FOUND", `Service "${serviceId}" not found`);
-    }
+      .run();
 
     tx.insert(serviceChecks)
       .values({
+        id: nanoid(),
         serviceId,
         checkedAt,
         status: result.status,
         currentVersion: result.currentVersion,
         availableVersion: result.availableVersion,
-        details: JSON.stringify(checkResultDetails(result)),
+        details,
       })
       .run();
 
-    return row;
+    // Hydrate inside the transaction: if stored config became corrupt, both
+    // writes roll back instead of committing data that cannot be read back.
+    return hydrateService(requireServiceRowIn(tx, serviceId));
   });
-
-  return hydrateService(updated);
 }
 
-/**
- * Deletes a service only when it is not enabled. Enabled services are guarded
- * by `SERVICE_ENABLED` so a UI action cannot remove an active service by
- * accident. Returns false when the service does not exist.
- */
+/** Records a successful apply without changing the config version. */
+export function markServiceApplied(db: Database, id: string, appliedAt: number): Service {
+  requireServiceRow(db, id);
+
+  db.update(services).set({ lastAppliedAt: appliedAt }).where(eq(services.id, id)).run();
+
+  return hydrateService(requireServiceRow(db, id));
+}
+
 export function deleteServiceIfNotEnabled(db: Database, id: string): boolean {
   const row = getServiceRow(db, id);
-  if (row === undefined) {
-    return false;
-  }
+  if (row === undefined) return false;
+
   if (row.state === "enabled") {
-    throw new UpdaterError("SERVICE_ENABLED", `Service "${id}" is enabled and cannot be deleted`);
+    throw new UpdaterError(
+      "SERVICE_ENABLED",
+      `Service ${id} is enabled and cannot be deleted; disable it first`,
+    );
   }
+
+  deleteBatchItemsForService(db, id);
 
   return db.delete(services).where(eq(services.id, id)).run().changes > 0;
 }
 
-export function listEnabledServices(db: Database, serverId: string): Service[] {
-  return listServicesByServer(db, serverId, { state: "enabled" });
+function nextUpdatedAt(previous: number): number {
+  return Math.max(Date.now(), previous + 1);
+}
+
+function requireServiceRow(db: Database, id: string): ServiceRow {
+  const row = getServiceRow(db, id);
+  if (row === undefined) {
+    throw new UpdaterError("NOT_FOUND", `Service ${id} not found`);
+  }
+
+  return row;
+}
+
+function requireServiceRowIn(db: Pick<Database, "select">, id: string): ServiceRow {
+  const row = db.select().from(services).where(eq(services.id, id)).get();
+  if (row === undefined) {
+    throw new UpdaterError("NOT_FOUND", `Service ${id} not found`);
+  }
+
+  return row;
+}
+
+function requireStoredType(row: ServiceRow): ServiceType {
+  if (!isServiceType(row.type)) {
+    throw new UpdaterError(
+      "CONFIG_INVALID",
+      `CONFIG_INVALID: unknown stored service type "${row.type}" for ${row.id}`,
+    );
+  }
+
+  return row.type;
+}
+
+function validateCandidateIdentity(candidate: ServiceCandidate): void {
+  if (candidate.name.trim().length === 0) {
+    throw new UpdaterError("VALIDATION_ERROR", "Service name must not be empty");
+  }
+  if (candidate.identifier.trim().length === 0) {
+    throw new UpdaterError("VALIDATION_ERROR", "Service identifier must not be empty");
+  }
+  if (candidate.path !== null) {
+    try {
+      assertSafeAbsolutePath(candidate.path, `${candidate.type}.path`);
+    } catch (cause) {
+      if (cause instanceof UpdaterError) {
+        throw new UpdaterError("CONFIG_INVALID", `CONFIG_INVALID: ${cause.message}`, { cause });
+      }
+      throw cause;
+    }
+  }
+}
+
+function serializeCandidateConfig(candidate: ServiceCandidate): string {
+  return JSON.stringify(parseServiceConfig(candidate.type, candidate.config));
+}
+
+function restoreState(previousState: string | null): ServiceState {
+  if (
+    previousState === "discovered" ||
+    previousState === "enabled" ||
+    previousState === "disabled" ||
+    previousState === "ignored"
+  ) {
+    return previousState;
+  }
+
+  return "discovered";
+}
+
+function toArray<T>(value: T | readonly T[] | undefined): T[] | undefined {
+  if (value === undefined) return undefined;
+
+  return Array.isArray(value) ? [...value] : [value as T];
 }

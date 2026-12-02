@@ -1,75 +1,67 @@
 import { JobTable } from "@/components/jobs/JobTable";
 import { getDb } from "@/lib/db";
-import { listServers } from "@/lib/db/repositories/servers";
-import { isJobKind, isJobStatus, type JobKind, type JobStatus } from "@/lib/domain/job";
-import { getLocale, t } from "@/lib/i18n/server";
-import type { JobListFilter } from "@/lib/jobs/types";
+import { getSettings } from "@/lib/db/repositories/settings";
+import { t } from "@/lib/i18n/config";
+import { getLocale } from "@/lib/i18n/server";
+import { jobListQuerySchema } from "@/lib/validation/job";
 import { getJobsPageData } from "@/lib/views/jobs";
 
 export const dynamic = "force-dynamic";
 
-const PAGE_SIZE = 50;
-
 type SearchParams = Record<string, string | string[] | undefined>;
 
-function first(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
-}
-
-function readPositiveInteger(value: string | string[] | undefined, fallback: number): number {
-  const raw = first(value);
-  if (raw === undefined || !/^\d+$/.test(raw)) {
-    return fallback;
-  }
-  const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : fallback;
-}
-
-function readOptional(value: string | string[] | undefined): string | undefined {
-  const raw = first(value);
-  return raw === undefined || raw === "" ? undefined : raw;
-}
-
 export default async function JobsPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
-  const params = await searchParams;
   const db = getDb();
   const locale = await getLocale(db);
-
-  const statusValue = first(params.status);
-  const kindValue = first(params.kind);
-  const filter: JobListFilter = {
-    status:
-      statusValue !== undefined && isJobStatus(statusValue)
-        ? (statusValue as JobStatus)
-        : undefined,
-    kind: kindValue !== undefined && isJobKind(kindValue) ? (kindValue as JobKind) : undefined,
-    serverId: readOptional(params.serverId),
-    batchId: readOptional(params.batchId),
+  const settings = getSettings(db);
+  const parsed = jobListQuerySchema.safeParse(normalize(await searchParams));
+  const query = parsed.success ? parsed.data : jobListQuerySchema.parse({ page: 1, pageSize: 50 });
+  const pageSize = query.pageSize as 50 | 100;
+  const filter = {
+    ...(query.status === undefined ? {} : { status: query.status }),
+    ...(query.kind === undefined ? {} : { kind: query.kind }),
+    ...(query.serverId === undefined ? {} : { serverId: query.serverId }),
+    ...(query.batchId === undefined ? {} : { batchId: query.batchId }),
   };
-  const page = readPositiveInteger(params.page, 1);
-  const data = await getJobsPageData(db, filter, {
-    limit: PAGE_SIZE,
-    offset: (page - 1) * PAGE_SIZE,
-  });
+  const data = await getJobsPageData(db, filter, { page: query.page, pageSize });
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-6">
+    <section className="space-y-4">
       <div className="space-y-1">
-        <h1 className="font-heading text-2xl font-semibold tracking-tight">
-          {t(locale, "jobs.title")}
-        </h1>
+        <h1 className="text-2xl font-semibold tracking-tight">{t(locale, "jobs.title")}</h1>
         <p className="text-muted-foreground text-sm">{t(locale, "jobs.description")}</p>
       </div>
-
       <JobTable
-        batchProgress={data.batchProgress}
-        filter={filter}
-        limit={PAGE_SIZE}
-        page={page}
+        batchCounts={data.batchCounts}
+        batchHasWarnings={data.batchHasWarnings}
+        batchItemOutcomes={data.batchItemOutcomes}
+        batchItems={data.batchItems}
+        batchOutcomeCounts={data.batchOutcomeCounts}
+        filters={{
+          ...(query.status === undefined ? {} : { status: query.status }),
+          ...(query.kind === undefined ? {} : { kind: query.kind }),
+          ...(query.batchId === undefined ? {} : { batchId: query.batchId }),
+          ...(query.serverId === undefined ? {} : { serverId: query.serverId }),
+        }}
+        page={query.page}
+        pageSize={pageSize}
         rows={data.rows}
-        servers={listServers(db).map((server) => ({ id: server.id, name: server.name }))}
+        timezone={settings.timezone}
         total={data.total}
       />
-    </div>
+    </section>
   );
+}
+
+function normalize(params: SearchParams): Record<string, string> {
+  const result: Record<string, string> = {};
+
+  for (const [key, value] of Object.entries(params)) {
+    const first = Array.isArray(value) ? value[0] : value;
+    if (first !== undefined && first.length > 0) {
+      result[key] = first;
+    }
+  }
+
+  return result;
 }

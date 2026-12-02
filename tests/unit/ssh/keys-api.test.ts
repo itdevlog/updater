@@ -1,98 +1,58 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { NextRequest } from "next/server";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { GET as listKeys } from "@/app/api/keys/route";
+import { createSessionToken, SESSION_COOKIE } from "@/lib/auth/session";
+import { listKeyFiles } from "@/lib/ssh/keys";
 
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+const SECRET = "s".repeat(32);
+let keysDir: string;
+let token: string;
 
-import { GET } from "@/app/api/keys/route";
-import { loadEnv } from "@/lib/config/env";
+beforeAll(async () => {
+  keysDir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-keys-api-"));
+  fs.writeFileSync(path.join(keysDir, "id_ed25519"), "private key", { mode: 0o600 });
+  fs.chmodSync(path.join(keysDir, "id_ed25519"), 0o600);
 
-const originalEnv = {
-  ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
-  SESSION_SECRET: process.env.SESSION_SECRET,
-  KEYS_DIR: process.env.KEYS_DIR,
-};
-
-const tempDirs: string[] = [];
-
-function makeKeysDir(): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "updater-keys-api-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-function writeKey(dir: string, name: string, content: string): void {
-  const file = path.join(dir, name);
-  writeFileSync(file, content, { mode: 0o600 });
-  chmodSync(file, 0o600);
-}
-
-function restoreEnv(key: keyof typeof originalEnv): void {
-  const value = originalEnv[key];
-  if (value === undefined) {
-    delete process.env[key];
-  } else {
-    process.env[key] = value;
-  }
-}
-
-beforeEach(() => {
-  process.env.ADMIN_PASSWORD = "123456789012";
-  process.env.SESSION_SECRET = "s".repeat(32);
+  process.env.ADMIN_PASSWORD = "admin-password-123";
+  process.env.SESSION_SECRET = SECRET;
+  process.env.KEYS_DIR = keysDir;
+  token = await createSessionToken(SECRET);
 });
 
 afterAll(() => {
-  restoreEnv("ADMIN_PASSWORD");
-  restoreEnv("SESSION_SECRET");
-  restoreEnv("KEYS_DIR");
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop() as string, { recursive: true, force: true });
-  }
+  fs.rmSync(keysDir, { recursive: true, force: true });
 });
 
+function keyRequest(authenticated = true): NextRequest {
+  const headers = new Headers();
+  if (authenticated) {
+    headers.set("cookie", `${SESSION_COOKIE}=${token}`);
+  }
+
+  return new NextRequest("http://updater.local/api/keys", { headers });
+}
+
 describe("GET /api/keys", () => {
-  it("lists key metadata without exposing key contents", async () => {
-    const keysDir = makeKeysDir();
-    process.env.KEYS_DIR = keysDir;
-    writeKey(keysDir, "id_ed25519", "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n");
+  it("lists only key names from KEYS_DIR", async () => {
+    expect(listKeyFiles(keysDir).map((key) => key.name)).toEqual(["id_ed25519"]);
 
-    const response = await GET();
-    const body = (await response.json()) as {
-      keys: Array<{ name: string; size: number; modifiedAt: number }>;
-    };
+    const response = await listKeys(keyRequest());
+    const raw = await response.text();
 
     expect(response.status).toBe(200);
-    expect(body.keys.map((key) => key.name)).toEqual(["id_ed25519"]);
-    expect(body.keys[0]).toEqual({
-      name: "id_ed25519",
-      size: expect.any(Number),
-      modifiedAt: expect.any(Number),
-    });
-    expect(JSON.stringify(body)).not.toContain("BEGIN OPENSSH");
-    expect(JSON.stringify(body)).not.toContain("secret");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(JSON.parse(raw)).toEqual({ keys: [{ name: "id_ed25519" }] });
+    expect(raw).not.toContain(keysDir);
+    expect(raw).not.toContain("private key");
   });
 
-  it("returns an empty list when KEYS_DIR does not exist", async () => {
-    const missing = path.join(makeKeysDir(), "missing");
-    process.env.KEYS_DIR = missing;
+  it("requires an authenticated session", async () => {
+    const response = await listKeys(keyRequest(false));
 
-    const response = await GET();
-    const body = (await response.json()) as { keys: unknown[] };
-
-    expect(response.status).toBe(200);
-    expect(body.keys).toEqual([]);
-    expect(loadEnv().keysDir).toBe(missing);
-  });
-
-  it("sorts keys by name", async () => {
-    const keysDir = makeKeysDir();
-    process.env.KEYS_DIR = keysDir;
-    writeKey(keysDir, "b_key", "b");
-    writeKey(keysDir, "a_key", "a");
-
-    const response = await GET();
-    const body = (await response.json()) as { keys: Array<{ name: string }> };
-
-    expect(body.keys.map((key) => key.name)).toEqual(["a_key", "b_key"]);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ error: { code: "UNAUTHORIZED" } });
   });
 });

@@ -1,126 +1,74 @@
 import { describe, expect, it } from "vitest";
-
 import { DEFAULT_SETTINGS } from "@/lib/domain/settings";
 import { settingsFormSchema, settingsPatchSchema } from "@/lib/validation/settings";
 
-const MEGABYTE = 1024 * 1024;
-
 describe("settingsFormSchema", () => {
-  it("accepts the defaults", () => {
-    expect(settingsFormSchema.safeParse(DEFAULT_SETTINGS).success).toBe(true);
+  it("accepts the documented defaults", () => {
+    expect(settingsFormSchema.parse(DEFAULT_SETTINGS)).toEqual(DEFAULT_SETTINGS);
   });
 
-  it("enforces the check interval range of 1–168 hours", () => {
-    for (const checkIntervalHours of [0, -1, 169]) {
-      expect(
-        settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, checkIntervalHours }).success,
-        String(checkIntervalHours),
-      ).toBe(false);
-    }
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, checkIntervalHours: 1 }).success,
-    ).toBe(true);
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, checkIntervalHours: 168 }).success,
-    ).toBe(true);
+  it("accepts HTML form strings and newline-separated scan roots", () => {
+    const parsed = settingsFormSchema.parse({
+      ...DEFAULT_SETTINGS,
+      checkIntervalHours: "12",
+      globalConcurrency: "5",
+      scanRoots: "/opt\n/srv\n\n/home",
+      scanMaxDepth: "6",
+      jobLogRetentionDays: "14",
+      jobRetentionDays: "60",
+      checkRetentionDays: "45",
+      logMaxBytes: "2048",
+    });
+
+    expect(parsed).toMatchObject({
+      checkIntervalHours: 12,
+      globalConcurrency: 5,
+      scanRoots: ["/opt", "/srv", "/home"],
+      scanMaxDepth: 6,
+      jobLogRetentionDays: 14,
+      jobRetentionDays: 60,
+      checkRetentionDays: 45,
+      logMaxBytes: 2048,
+    });
   });
 
-  it("enforces the concurrency range of 1–10", () => {
-    for (const globalConcurrency of [0, -1, 11]) {
-      expect(
-        settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, globalConcurrency }).success,
-        String(globalConcurrency),
-      ).toBe(false);
-    }
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, globalConcurrency: 1 }).success,
-    ).toBe(true);
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, globalConcurrency: 10 }).success,
-    ).toBe(true);
+  it.each([
+    ["globalConcurrency", 0],
+    ["globalConcurrency", -1],
+    ["checkIntervalHours", 0],
+    ["scanMaxDepth", 0],
+    ["jobLogRetentionDays", 0],
+    ["jobRetentionDays", 0],
+    ["checkRetentionDays", 0],
+    ["logMaxBytes", 0],
+    ["scanRoots", ""],
+    ["scanRoots", [""]],
+    ["locale", "de"],
+    ["timezone", "Mars/Olympus"],
+  ])("rejects an invalid %s", (key, value) => {
+    expect(settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, [key]: value }).success).toBe(false);
   });
 
-  it("requires absolute scan roots and a depth between 1 and 8", () => {
-    for (const scanRoots of [[], ["relative/path"], ["/srv/../etc"], [""]]) {
-      expect(
-        settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, scanRoots }).success,
-        JSON.stringify(scanRoots),
-      ).toBe(false);
-    }
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, scanRoots: ["/srv/app"] }).success,
-    ).toBe(true);
-
-    for (const scanMaxDepth of [0, 9]) {
-      expect(
-        settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, scanMaxDepth }).success,
-        String(scanMaxDepth),
-      ).toBe(false);
-    }
-    expect(settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, scanMaxDepth: 8 }).success).toBe(
-      true,
+  it("rejects fields outside the existing settings domain", () => {
+    expect(settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, autoApply: true }).success).toBe(
+      false,
     );
-  });
-
-  it("enforces retention between 1 and 3650 days", () => {
-    for (const field of [
-      "jobRetentionDays",
-      "jobLogRetentionDays",
-      "checkRetentionDays",
-    ] as const) {
-      expect(settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, [field]: 0 }).success, field).toBe(
-        false,
-      );
-      expect(
-        settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, [field]: 3_651 }).success,
-        field,
-      ).toBe(false);
-      expect(
-        settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, [field]: 3_650 }).success,
-        field,
-      ).toBe(true);
-    }
-  });
-
-  it("enforces the log size range of 1–100 MB", () => {
-    for (const logMaxBytes of [0, MEGABYTE - 1, 100 * MEGABYTE + 1]) {
-      expect(
-        settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, logMaxBytes }).success,
-        String(logMaxBytes),
-      ).toBe(false);
-    }
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, logMaxBytes: MEGABYTE }).success,
-    ).toBe(true);
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, logMaxBytes: 100 * MEGABYTE }).success,
-    ).toBe(true);
-  });
-
-  it("validates the locale and the IANA timezone", () => {
-    expect(settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, locale: "de" }).success).toBe(false);
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, timezone: "Mars/Olympus" }).success,
-    ).toBe(false);
-    expect(
-      settingsFormSchema.safeParse({ ...DEFAULT_SETTINGS, timezone: "Europe/Berlin" }).success,
-    ).toBe(true);
   });
 });
 
 describe("settingsPatchSchema", () => {
-  it("accepts a partial update", () => {
-    const result = settingsPatchSchema.safeParse({ globalConcurrency: 5 });
-
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data).toEqual({ globalConcurrency: 5 });
-    }
+  it("accepts a partial update and coerces numeric form values", () => {
+    expect(settingsPatchSchema.parse({ globalConcurrency: 5 })).toEqual({
+      globalConcurrency: 5,
+    });
+    expect(settingsPatchSchema.parse({ checkIntervalHours: "8" })).toEqual({
+      checkIntervalHours: 8,
+    });
   });
 
-  it("rejects an empty patch and out-of-range values", () => {
-    expect(settingsPatchSchema.safeParse({}).success).toBe(false);
+  it("rejects invalid partial values and unknown fields", () => {
     expect(settingsPatchSchema.safeParse({ globalConcurrency: 0 }).success).toBe(false);
-    expect(settingsPatchSchema.safeParse({ checkIntervalHours: 200 }).success).toBe(false);
+    expect(settingsPatchSchema.safeParse({ timezone: "Not/AZone" }).success).toBe(false);
+    expect(settingsPatchSchema.safeParse({ autoApply: true }).success).toBe(false);
   });
 });

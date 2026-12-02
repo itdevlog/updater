@@ -1,16 +1,15 @@
 import { asc, eq } from "drizzle-orm";
+import type { Database } from "@/lib/db/client";
+import { packageUpdates, type PackageUpdateRow } from "@/lib/db/schema";
+import {
+  updateServer,
+  type ServerRow,
+  type UpdateServerInput,
+} from "@/lib/db/repositories/servers";
+import type { PackageUpdateInput } from "@/lib/domain/types";
+import { UpdaterError } from "@/lib/errors";
 
-import type { Database } from "../client";
-import { packageUpdates, servers, type PackageUpdateRow, type ServerRow } from "../schema";
-
-export type { PackageUpdateRow } from "../schema";
-
-export interface PackageUpdateInput {
-  package: string;
-  currentVersion: string;
-  newVersion: string;
-  isSecurity?: boolean;
-}
+export type { PackageUpdateInput, PackageUpdateRow };
 
 export interface PackageCheckTimes {
   packagesCheckedAt?: number | null;
@@ -18,8 +17,9 @@ export interface PackageCheckTimes {
 }
 
 /**
- * Replaces the complete apt update list for a server. Runs in a transaction so
- * a failed insert never leaves the server with a partially updated list.
+ * Atomically replaces a server's APT snapshot. Callers must only use this after
+ * a complete, successful apt check; an empty `rows` array intentionally clears
+ * the previous snapshot.
  */
 export function replacePackageUpdates(
   db: Database,
@@ -27,26 +27,51 @@ export function replacePackageUpdates(
   rows: readonly PackageUpdateInput[],
   checkedAt: number,
 ): PackageUpdateRow[] {
+  const unique = new Map<string, PackageUpdateInput>();
+
+  for (const row of rows) {
+    const packageName = row.package.trim();
+    if (packageName.length === 0) {
+      throw new UpdaterError("VALIDATION_ERROR", "Package name must not be empty");
+    }
+    if (row.currentVersion.length === 0 || row.newVersion.length === 0) {
+      throw new UpdaterError(
+        "VALIDATION_ERROR",
+        `Package ${packageName} must have current and new versions`,
+      );
+    }
+
+    unique.set(packageName, {
+      package: packageName,
+      currentVersion: row.currentVersion,
+      newVersion: row.newVersion,
+      isSecurity: row.isSecurity ?? false,
+    });
+  }
+
   return db.transaction((tx) => {
     tx.delete(packageUpdates).where(eq(packageUpdates.serverId, serverId)).run();
 
-    if (rows.length === 0) {
-      return [];
+    if (unique.size > 0) {
+      tx.insert(packageUpdates)
+        .values(
+          [...unique.values()].map((row) => ({
+            serverId,
+            package: row.package,
+            currentVersion: row.currentVersion,
+            newVersion: row.newVersion,
+            isSecurity: row.isSecurity,
+            checkedAt,
+          })),
+        )
+        .run();
     }
 
     return tx
-      .insert(packageUpdates)
-      .values(
-        rows.map((row) => ({
-          serverId,
-          package: row.package,
-          currentVersion: row.currentVersion,
-          newVersion: row.newVersion,
-          isSecurity: row.isSecurity ?? false,
-          checkedAt,
-        })),
-      )
-      .returning()
+      .select()
+      .from(packageUpdates)
+      .where(eq(packageUpdates.serverId, serverId))
+      .orderBy(asc(packageUpdates.package))
       .all();
   });
 }
@@ -60,23 +85,19 @@ export function listPackageUpdates(db: Database, serverId: string): PackageUpdat
     .all();
 }
 
-/**
- * Updates the package check timestamp and/or the apt check timestamp on the
- * owning server. Omitted fields are left unchanged.
- */
 export function updatePackageCheckTimes(
   db: Database,
   serverId: string,
   times: PackageCheckTimes,
-): ServerRow | undefined {
-  const values: Partial<typeof servers.$inferInsert> = { updatedAt: Date.now() };
+): ServerRow {
+  const patch: UpdateServerInput = {};
 
   if (times.packagesCheckedAt !== undefined) {
-    values.packagesCheckedAt = times.packagesCheckedAt;
+    patch.packagesCheckedAt = times.packagesCheckedAt;
   }
   if (times.lastAptCheckAt !== undefined) {
-    values.lastAptCheckAt = times.lastAptCheckAt;
+    patch.lastAptCheckAt = times.lastAptCheckAt;
   }
 
-  return db.update(servers).set(values).where(eq(servers.id, serverId)).returning().get();
+  return updateServer(db, serverId, patch);
 }

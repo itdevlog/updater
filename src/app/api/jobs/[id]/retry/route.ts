@@ -1,79 +1,51 @@
-import type { NextResponse } from "next/server";
-
-import { jsonError, jsonOk, toErrorResponse } from "@/lib/api/response";
-import { assertSameOrigin } from "@/lib/auth/origin";
-import { getDb } from "@/lib/db";
-import { createJob, getJob, listJobs } from "@/lib/db/repositories/jobs";
-import { isJobKind, type JobResultStatus } from "@/lib/domain/job";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
+import { mutationRateLimiter } from "@/lib/auth/rate-limit";
+import { enqueueJob, getJob } from "@/lib/db/repositories/jobs";
+import { isJobKind, isTerminalJobStatus } from "@/lib/domain/job";
 import { UpdaterError } from "@/lib/errors";
+import { toJobDto } from "@/lib/jobs/serialize";
+import { getServerRouteContext } from "@/lib/servers/api";
+import { jobIdSchema } from "@/lib/validation/job";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const RETRYABLE_STATUSES: ReadonlySet<string> = new Set<JobResultStatus>([
-  "failed",
-  "interrupted",
-  "cancelled",
-]);
+export const POST = apiHandler(
+  { params: jobIdSchema, rateLimit: mutationRateLimiter },
+  async ({ params }) => {
+    const { db } = getServerRouteContext();
+    const job = getJob(db, params.id);
 
-export interface JobRetryRouteContext {
-  params: Promise<{ id: string }>;
-}
-
-/**
- * Creates a new queued job with the same kind, server and service. The original
- * batch id is deliberately not copied: a single retry is not part of the old
- * batch, so it must not distort that batch's progress.
- */
-export async function POST(request: Request, context: JobRetryRouteContext): Promise<NextResponse> {
-  try {
-    assertSameOrigin(request);
-
-    const { id } = await context.params;
-    const db = getDb();
-    const job = getJob(db, id);
     if (job === undefined) {
-      return jsonError("NOT_FOUND", "Job not found", 404);
+      throw new UpdaterError("NOT_FOUND", `Job ${params.id} not found`);
     }
-    if (!RETRYABLE_STATUSES.has(job.status)) {
-      return jsonError(
-        "VALIDATION_ERROR",
-        "Only failed, interrupted, or cancelled jobs can be retried",
-        409,
+    if (!isTerminalJobStatus(job.status)) {
+      throw new UpdaterError("VALIDATION_ERROR", "Only a terminal job can be retried");
+    }
+    if (job.kind === "apply" || job.kind === "apt_apply") {
+      throw new UpdaterError(
+        "APPLY_RETRY_REQUIRES_PREVIEW",
+        "Apply jobs are not idempotent; run a new check/preview and confirm it again",
       );
     }
     if (!isJobKind(job.kind)) {
-      throw new UpdaterError("INTERNAL", `Job has unknown kind "${job.kind}"`);
+      throw new UpdaterError("VALIDATION_ERROR", `Job ${job.id} has an unknown kind`);
     }
 
-    // A retry is not a bypass for the duplicate guard used by the scan/check
-    // APIs: refuse to queue a second active job for the same server, kind and
-    // service (including the server-wide `serviceId = null` scope).
-    const active = listJobs(
-      db,
-      { kind: job.kind, serverId: job.serverId },
-      { limit: 500 },
-    ).rows.find(
-      (row) =>
-        (row.status === "queued" || row.status === "running") && row.serviceId === job.serviceId,
-    );
-    if (active !== undefined) {
-      return jsonError(
-        "VALIDATION_ERROR",
-        "An active job already exists for this server, kind, and service",
-        409,
-      );
-    }
-
-    const retried = createJob(db, {
+    const result = enqueueJob(db, {
       kind: job.kind,
       serverId: job.serverId,
-      serviceId: job.serviceId ?? undefined,
+      serviceId: job.serviceId,
       createdBy: "user",
     });
 
-    return jsonOk({ job: retried }, { status: 202 });
-  } catch (error) {
-    return toErrorResponse(error);
-  }
-}
+    // A conflicting active operation is returned as `duplicate`, matching the
+    // existing enqueue contract. The old terminal job is never modified.
+    return jsonOk({
+      outcome: result.outcome,
+      retryOf: job.id,
+      job: toJobDto(result.job),
+    });
+  },
+);

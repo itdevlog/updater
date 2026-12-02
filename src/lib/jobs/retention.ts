@@ -1,13 +1,13 @@
 import type { Database } from "@/lib/db/client";
 import { deleteServiceChecksBefore } from "@/lib/db/repositories/checks";
 import { deleteJobLogsBefore, deleteJobsBefore } from "@/lib/db/repositories/logs";
-import { getSettings } from "@/lib/db/repositories/settings";
 import type { Settings } from "@/lib/domain/settings";
+import { UpdaterError } from "@/lib/errors";
+import { getLogger } from "@/lib/logger";
 
-export const DAY_MS = 24 * 60 * 60 * 1000;
+export const RETENTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-/** Retention runs at startup and then once a day. */
-export const RETENTION_INTERVAL_MS = DAY_MS;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface RetentionResult {
   logs: number;
@@ -15,109 +15,72 @@ export interface RetentionResult {
   checks: number;
 }
 
-export interface RetentionOptions {
+export interface RetentionDeps {
   db: Database;
-  /**
-   * A function is re-evaluated on every run so settings changes apply without
-   * a restart. Defaults to reading the persisted settings from the database.
-   */
-  settings?: Settings | (() => Settings);
-  intervalMs?: number;
+  settings: Settings | (() => Settings);
   now?: () => number;
-  onError?: (error: unknown) => void;
-}
-
-function resolveSettings(db: Database, source: RetentionOptions["settings"]): Settings {
-  if (typeof source === "function") {
-    return source();
-  }
-  return source ?? getSettings(db);
+  intervalMs?: number;
 }
 
 /**
- * Deletes expired data and returns how many rows of each kind were removed.
- *
- * Rows exactly on the cutoff are kept; only strictly older rows are removed.
- * Logs are deleted before jobs so their deletion is counted independently of
- * the cascade from removing an expired job.
+ * Deletes expired history in bounded, short transactions. Logs are removed
+ * before jobs so their own retention window is honoured; active jobs and their
+ * logs are excluded by the repositories. Log, job, and check retention windows
+ * are independent settings.
  */
 export function runRetention(db: Database, now: number, settings: Settings): RetentionResult {
-  const logsBefore = now - settings.jobLogRetentionDays * DAY_MS;
-  const jobsBefore = now - settings.jobRetentionDays * DAY_MS;
-  const checksBefore = now - settings.checkRetentionDays * DAY_MS;
-
-  const logs = deleteJobLogsBefore(db, logsBefore);
-  const jobs = deleteJobsBefore(db, jobsBefore);
-  const checks = deleteServiceChecksBefore(db, checksBefore);
+  const logs = deleteJobLogsBefore(db, now - settings.jobLogRetentionDays * DAY_MS);
+  const jobs = deleteJobsBefore(db, now - settings.jobRetentionDays * DAY_MS);
+  const checks = deleteServiceChecksBefore(db, now - settings.checkRetentionDays * DAY_MS);
 
   return { logs, jobs, checks };
 }
 
-/** Runs retention at startup and every 24 hours. */
-export class RetentionRunner {
-  private readonly db: Database;
-  private readonly settings: RetentionOptions["settings"];
-  private readonly intervalMs: number;
-  private readonly now: () => number;
-  private readonly onError: ((error: unknown) => void) | undefined;
-
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private running = false;
-  private stopped = false;
-
-  constructor(options: RetentionOptions) {
-    this.db = options.db;
-    this.settings = options.settings;
-    this.intervalMs = options.intervalMs ?? RETENTION_INTERVAL_MS;
-    this.now = options.now ?? Date.now;
-    this.onError = options.onError;
-  }
-
-  start(): void {
-    if (this.running) {
-      return;
-    }
-
-    this.running = true;
-    this.stopped = false;
-    this.runNow();
-    this.timer = setInterval(() => {
-      this.runNow();
-    }, this.intervalMs);
-    this.timer.unref?.();
-  }
-
-  stop(): void {
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    this.running = false;
-    this.stopped = true;
-  }
-
-  isRunning(): boolean {
-    return this.running;
-  }
-
-  /** One retention pass; failures are reported instead of thrown. */
-  runNow(): RetentionResult | undefined {
-    if (this.stopped) {
-      return undefined;
-    }
-
-    try {
-      return runRetention(this.db, this.now(), resolveSettings(this.db, this.settings));
-    } catch (error) {
-      this.onError?.(error);
-      return undefined;
-    }
-  }
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-/** Starts retention and returns an idempotent stop function. */
-export function startRetention(options: RetentionOptions): () => void {
-  const runner = new RetentionRunner(options);
-  runner.start();
-  return () => runner.stop();
+/**
+ * Runs retention once at startup and then once per day. Overlapping runs are
+ * skipped so a slow delete never stacks another pass on top of itself.
+ */
+export function startRetention(deps: RetentionDeps): () => void {
+  const now = deps.now ?? (() => Date.now());
+  const readSettings =
+    typeof deps.settings === "function" ? deps.settings : () => deps.settings as Settings;
+  const intervalMs = deps.intervalMs ?? RETENTION_INTERVAL_MS;
+  if (!Number.isInteger(intervalMs) || intervalMs <= 0) {
+    throw new UpdaterError("CONFIG_INVALID", "Retention intervalMs must be a positive integer");
+  }
+  let stopped = false;
+  let running = false;
+
+  const run = (): void => {
+    if (stopped || running) {
+      return;
+    }
+    running = true;
+
+    try {
+      runRetention(deps.db, now(), readSettings());
+    } catch (error) {
+      // A transient database or settings failure must not kill the timer. The
+      // next run retries with bounded batches.
+      getLogger().error(
+        { event: "retention.pass_failed", error: errorMessage(error) },
+        "retention pass failed",
+      );
+    } finally {
+      running = false;
+    }
+  };
+
+  run();
+  const timer = setInterval(run, intervalMs);
+  timer.unref?.();
+
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }

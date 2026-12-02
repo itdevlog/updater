@@ -1,352 +1,496 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-
-import { Alert, AlertTitle } from "@/components/ui/alert";
+import { useState, type ReactNode } from "react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { buildStructuredRestart } from "@/lib/domain/restart";
 import type { Service } from "@/lib/domain/service";
-import { serviceConfigSchema } from "@/lib/domain/service-config";
-import type { ServiceType } from "@/lib/domain/types";
+import type { GitConfig } from "@/lib/domain/service-config";
 import { useI18n } from "@/lib/i18n/client";
-import { serviceFormErrorKey } from "@/lib/validation/service-form-errors";
-
-import { actionErrorKey } from "../servers/api-error";
+import { configDiffRows } from "@/lib/views/service-detail-state";
 
 export interface ServiceConfigEditorProps {
   service: Service;
+  onSaved?: (service: Service) => void;
 }
 
-type Values = Record<string, string>;
-
-interface FieldDefinition {
-  key: string;
-  labelKey: string;
-  hintKey?: string;
-  multiline?: boolean;
-  type?: "text" | "restartKind";
+interface Baseline {
+  name: string;
+  config: Record<string, unknown>;
 }
-
-function lines(value: string): string[] {
-  return value
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
-}
-
-function nullable(value: string): string | null {
-  const trimmed = value.trim();
-  return trimmed === "" ? null : trimmed;
-}
-
-function initialValues(service: Service): Values {
-  switch (service.type) {
-    case "compose":
-      return {
-        projectName: service.config.projectName,
-        configFiles: service.config.configFiles.join("\n"),
-        workdir: service.config.workdir,
-        buildServices: service.config.buildServices.join("\n"),
-      };
-    case "git":
-      return {
-        repoPath: service.config.repoPath,
-        branch: service.config.branch ?? "",
-        remote: service.config.remote ?? "",
-        buildCommand: service.config.buildCommand ?? "",
-        restartCommand: service.config.restartCommand ?? "",
-        restartKind: service.config.restartKind ?? "",
-        systemdUnit: service.config.systemdUnit ?? "",
-        composeProject: service.config.composeProject ?? "",
-      };
-    case "systemd":
-      return {
-        unit: service.config.unit,
-        repoPath: service.config.repoPath ?? "",
-        updateCommand: service.config.updateCommand ?? "",
-      };
-    case "container":
-      return {
-        containerName: service.config.containerName,
-        image: service.config.image,
-      };
-  }
-}
-
-function fieldsFor(type: ServiceType): FieldDefinition[] {
-  switch (type) {
-    case "compose":
-      return [
-        { key: "projectName", labelKey: "services.form.projectName" },
-        {
-          key: "configFiles",
-          labelKey: "services.form.configFiles",
-          hintKey: "services.form.configFilesHint",
-          multiline: true,
-        },
-        { key: "workdir", labelKey: "services.form.workdir" },
-        {
-          key: "buildServices",
-          labelKey: "services.form.buildServices",
-          hintKey: "services.form.buildServicesHint",
-          multiline: true,
-        },
-      ];
-    case "git":
-      return [
-        { key: "repoPath", labelKey: "services.form.repoPath" },
-        { key: "branch", labelKey: "services.form.branch" },
-        { key: "remote", labelKey: "services.form.remote" },
-        {
-          key: "buildCommand",
-          labelKey: "services.form.buildCommand",
-          multiline: true,
-        },
-        {
-          key: "restartCommand",
-          labelKey: "services.form.restartCommand",
-          multiline: true,
-        },
-        { key: "restartKind", labelKey: "services.form.restartKind", type: "restartKind" },
-        { key: "systemdUnit", labelKey: "services.form.systemdUnit" },
-        { key: "composeProject", labelKey: "services.form.composeProject" },
-      ];
-    case "systemd":
-      return [
-        { key: "unit", labelKey: "services.form.unit" },
-        { key: "repoPath", labelKey: "services.form.repoPath" },
-        {
-          key: "updateCommand",
-          labelKey: "services.form.updateCommand",
-          multiline: true,
-        },
-      ];
-    case "container":
-      return [
-        { key: "containerName", labelKey: "services.form.containerName" },
-        { key: "image", labelKey: "services.form.image" },
-      ];
-  }
-}
-
-function configFromValues(type: ServiceType, values: Values): unknown {
-  switch (type) {
-    case "compose":
-      return {
-        projectName: values.projectName ?? "",
-        configFiles: lines(values.configFiles ?? ""),
-        workdir: values.workdir ?? "",
-        buildServices: lines(values.buildServices ?? ""),
-      };
-    case "git":
-      return {
-        repoPath: values.repoPath ?? "",
-        branch: nullable(values.branch ?? ""),
-        remote: nullable(values.remote ?? ""),
-        buildCommand: nullable(values.buildCommand ?? ""),
-        restartCommand: nullable(values.restartCommand ?? ""),
-        restartKind: nullable(values.restartKind ?? ""),
-        systemdUnit: nullable(values.systemdUnit ?? ""),
-        composeProject: nullable(values.composeProject ?? ""),
-      };
-    case "systemd":
-      return {
-        unit: values.unit ?? "",
-        repoPath: nullable(values.repoPath ?? ""),
-        updateCommand: nullable(values.updateCommand ?? ""),
-      };
-    case "container":
-      return {
-        containerName: values.containerName ?? "",
-        image: values.image ?? "",
-      };
-  }
-}
-
-const RESTART_KINDS = ["systemd", "compose", "custom"] as const;
 
 /**
- * Type-specific strategy editor. Every submit is validated with the shared
- * `serviceConfigSchema(type)` before `PATCH /api/services/:id`, so the editor
- * cannot drift from what the updater will execute. Standalone container config
- * is read-only by design.
+ * Type-specific config editor. Structured restart-target changes rebuild the
+ * persisted restart command through the domain builder and show the exact
+ * before/after diff before saving. Container services stay read-only.
  */
-export function ServiceConfigEditor({ service }: ServiceConfigEditorProps) {
+export function ServiceConfigEditor({ service, onSaved }: ServiceConfigEditorProps) {
   const { t } = useI18n();
   const router = useRouter();
+  const initialConfig = service.config as unknown as Record<string, unknown>;
+  const [baseline, setBaseline] = useState<Baseline>({
+    name: service.name,
+    config: structuredClone(initialConfig),
+  });
   const [name, setName] = useState(service.name);
-  const [values, setValues] = useState<Values>(() => initialValues(service));
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [validationError, setValidationError] = useState<string | null>(null);
-  const [errorKey, setErrorKey] = useState<string | null>(null);
+  const [config, setConfig] = useState<Record<string, unknown>>(structuredClone(initialConfig));
   const [saving, setSaving] = useState(false);
+  const [errorKey, setErrorKey] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-
+  const [composeFilesText, setComposeFilesText] = useState("");
+  const [composeWorkdir, setComposeWorkdirValue] = useState(() =>
+    stringValue(initialConfig.repoPath),
+  );
+  const nameDiff =
+    name === baseline.name
+      ? []
+      : [
+          {
+            field: "name",
+            before: JSON.stringify(baseline.name),
+            after: JSON.stringify(name),
+          },
+        ];
+  const diff = [...nameDiff, ...configDiffRows(baseline.config, config)];
   const readOnly = service.type === "container";
-  const fields = fieldsFor(service.type);
 
-  function setField(key: string, value: string): void {
-    setValues((current) => ({ ...current, [key]: value }));
+  function setField(key: string, value: unknown) {
     setSaved(false);
+    setConfig((current) => ({ ...current, [key]: value }));
   }
 
-  async function save(): Promise<void> {
-    setErrorKey(null);
-    setValidationError(null);
-    setFieldErrors({});
+  function setNullable(key: string, value: string) {
+    setField(key, value.trim().length === 0 ? null : value);
+  }
 
-    const config = configFromValues(service.type, values);
-    const parsed = serviceConfigSchema(service.type).safeParse(config);
-    if (!parsed.success) {
-      const errors: Record<string, string> = {};
-      for (const issue of parsed.error.issues) {
-        const key = String(issue.path[0] ?? "");
-        if (key !== "" && errors[key] === undefined) {
-          errors[key] = serviceFormErrorKey(issue);
-        }
-      }
-      setFieldErrors(errors);
-      setValidationError(
-        parsed.error.issues[0] === undefined
-          ? "services.form.error"
-          : serviceFormErrorKey(parsed.error.issues[0]),
-      );
-      return;
-    }
+  function setRestartKind(kind: GitConfig["restartKind"]) {
+    const next = buildStructuredRestart(kind, {
+      systemdUnit: typeof config.systemdUnit === "string" ? config.systemdUnit : null,
+      composeProject: typeof config.composeProject === "string" ? config.composeProject : null,
+      composeConfigFiles: linesValue(composeFilesText),
+      composeWorkdir,
+      customCommand: typeof config.restartCommand === "string" ? config.restartCommand : null,
+    });
+    setSaved(false);
+    setConfig((current) => ({ ...current, ...next }));
+  }
 
+  function setSystemdUnit(value: string) {
+    setSaved(false);
+    setConfig((current) => ({
+      ...current,
+      ...buildStructuredRestart("systemd", {
+        systemdUnit: value,
+        isRoot: false,
+      }),
+    }));
+  }
+
+  function setComposeProject(value: string) {
+    setSaved(false);
+    setConfig((current) => ({
+      ...current,
+      ...buildStructuredRestart("compose", {
+        composeProject: value,
+        composeConfigFiles: linesValue(composeFilesText),
+        composeWorkdir,
+      }),
+    }));
+  }
+
+  function setComposeFiles(value: string) {
+    setSaved(false);
+    setComposeFilesText(value);
+    setConfig((current) => ({
+      ...current,
+      ...buildStructuredRestart("compose", {
+        composeProject: typeof current.composeProject === "string" ? current.composeProject : null,
+        composeConfigFiles: linesValue(value),
+        composeWorkdir,
+      }),
+    }));
+  }
+
+  function setComposeWorkdir(value: string) {
+    setSaved(false);
+    setComposeWorkdirValue(value);
+    setConfig((current) => ({
+      ...current,
+      ...buildStructuredRestart("compose", {
+        composeProject: typeof current.composeProject === "string" ? current.composeProject : null,
+        composeConfigFiles: linesValue(composeFilesText),
+        composeWorkdir: value,
+      }),
+    }));
+  }
+
+  async function save() {
     setSaving(true);
+    setErrorKey(null);
+    setSaved(false);
+
     try {
-      const trimmedName = name.trim();
       const response = await fetch(`/api/services/${service.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: trimmedName, config: parsed.data }),
+        body: JSON.stringify({ name, config }),
       });
+
       if (!response.ok) {
-        setErrorKey(await actionErrorKey(response, "services.form.error"));
+        setErrorKey(await errorKeyFor(response, "serviceDetail.config.error"));
         return;
       }
 
+      const body = (await response.json()) as { service: Service };
+      const nextConfig = body.service.config as unknown as Record<string, unknown>;
+      setName(body.service.name);
+      setConfig(structuredClone(nextConfig));
+      setBaseline({ name: body.service.name, config: structuredClone(nextConfig) });
       setSaved(true);
+      onSaved?.(body.service);
       router.refresh();
     } catch {
-      setErrorKey("services.form.error");
+      setErrorKey("serviceDetail.config.error");
     } finally {
       setSaving(false);
     }
   }
 
-  return (
-    <div className="space-y-4">
-      <p className="text-muted-foreground text-sm">{t("services.detail.config.description")}</p>
-
-      {readOnly ? (
-        <Alert>
-          <AlertTitle>{t("services.detail.configReadOnly")}</AlertTitle>
-        </Alert>
-      ) : null}
-
-      <div className="grid gap-4 sm:grid-cols-2">
-        <div className="space-y-1.5">
-          <Label htmlFor="service-name">{t("services.form.name")}</Label>
-          <Input
-            disabled={readOnly}
-            id="service-name"
-            onChange={(event) => {
-              setName(event.target.value);
-              setSaved(false);
-            }}
-            value={name}
-          />
+  if (readOnly) {
+    return (
+      <section className="space-y-3 rounded-xl border p-4">
+        <div className="space-y-1">
+          <h2 className="text-sm font-medium">{t("serviceDetail.config.title")}</h2>
+          <p className="text-muted-foreground text-sm">{t("serviceDetail.config.readOnly")}</p>
         </div>
+        <dl className="grid gap-3 text-sm sm:grid-cols-2">
+          <Describe label={t("serviceDetail.config.container.containerName")}>
+            {String(config.containerName ?? "—")}
+          </Describe>
+          <Describe label={t("serviceDetail.config.container.image")}>
+            {String(config.image ?? "—")}
+          </Describe>
+        </dl>
+        <p className="text-muted-foreground text-xs">{t("serviceDetail.config.readOnlyHint")}</p>
+      </section>
+    );
+  }
 
-        {fields.map((field) => {
-          const id = `service-${field.key}`;
-          const value = values[field.key] ?? "";
-          const error = fieldErrors[field.key];
-          const multiline = field.multiline === true;
-
-          return (
-            <div
-              className={multiline ? "space-y-1.5 sm:col-span-2" : "space-y-1.5"}
-              key={field.key}
-            >
-              <Label htmlFor={id}>{t(field.labelKey)}</Label>
-              {field.type === "restartKind" ? (
-                <select
-                  aria-invalid={error !== undefined}
-                  className="border-input focus-visible:border-ring focus-visible:ring-ring/50 dark:bg-input/30 h-8 w-full rounded-lg border bg-transparent px-2.5 text-sm outline-none focus-visible:ring-3 disabled:cursor-not-allowed disabled:opacity-50"
-                  disabled={readOnly}
-                  id={id}
-                  onChange={(event) => setField(field.key, event.target.value)}
-                  value={value}
-                >
-                  <option value="">{t("services.form.restartKind.none")}</option>
-                  {RESTART_KINDS.map((kind) => (
-                    <option key={kind} value={kind}>
-                      {t(`services.form.restartKind.${kind}`)}
-                    </option>
-                  ))}
-                </select>
-              ) : multiline ? (
-                <Textarea
-                  aria-invalid={error !== undefined}
-                  disabled={readOnly}
-                  id={id}
-                  onChange={(event) => setField(field.key, event.target.value)}
-                  rows={4}
-                  value={value}
-                />
-              ) : (
-                <Input
-                  aria-invalid={error !== undefined}
-                  disabled={readOnly}
-                  id={id}
-                  onChange={(event) => setField(field.key, event.target.value)}
-                  value={value}
-                />
-              )}
-              {field.hintKey !== undefined ? (
-                <p className="text-muted-foreground text-xs">{t(field.hintKey)}</p>
-              ) : null}
-              {error !== undefined ? (
-                <p className="text-destructive text-xs" role="alert">
-                  {t(error)}
-                </p>
-              ) : null}
-            </div>
-          );
-        })}
+  return (
+    <section className="space-y-4 rounded-xl border p-4">
+      <div className="space-y-1">
+        <h2 className="text-sm font-medium">{t("serviceDetail.config.title")}</h2>
+        <p className="text-muted-foreground text-sm">{t("serviceDetail.config.description")}</p>
       </div>
 
-      {validationError !== null ? (
-        <p className="text-destructive text-sm" role="alert">
-          {t(validationError)}
-        </p>
-      ) : null}
+      <div className="space-y-1">
+        <Label htmlFor="service-config-name">{t("serviceDetail.config.name")}</Label>
+        <Input
+          id="service-config-name"
+          onChange={(event) => {
+            setSaved(false);
+            setName(event.target.value);
+          }}
+          value={name}
+        />
+        <p className="text-muted-foreground text-xs">{t("serviceDetail.config.nameHint")}</p>
+      </div>
 
-      {errorKey !== null ? (
-        <p className="text-destructive text-sm" role="alert">
-          {t(errorKey)}
-        </p>
-      ) : null}
+      <div className="grid gap-4 sm:grid-cols-2">
+        {service.type === "compose" && renderComposeFields(config, setField, t)}
+        {service.type === "git" && (
+          <>
+            <TextField
+              id="service-config-git-repo"
+              label={t("serviceDetail.config.git.repoPath")}
+              onChange={(value) => setField("repoPath", value)}
+              value={stringValue(config.repoPath)}
+            />
+            <TextField
+              id="service-config-git-branch"
+              label={t("serviceDetail.config.git.branch")}
+              onChange={(value) => setNullable("branch", value)}
+              value={stringValue(config.branch)}
+            />
+            <TextField
+              id="service-config-git-remote"
+              label={t("serviceDetail.config.git.remote")}
+              onChange={(value) => setNullable("remote", value)}
+              value={stringValue(config.remote)}
+            />
+            <TextField
+              hint={t("serviceDetail.config.git.buildCommandHint")}
+              id="service-config-git-build"
+              label={t("serviceDetail.config.git.buildCommand")}
+              onChange={(value) => setNullable("buildCommand", value)}
+              value={stringValue(config.buildCommand)}
+            />
+            <div className="space-y-1">
+              <Label htmlFor="service-config-git-restart-kind">
+                {t("serviceDetail.config.git.restartKind")}
+              </Label>
+              <select
+                className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3"
+                id="service-config-git-restart-kind"
+                onChange={(event) => setRestartKind(event.target.value as GitConfig["restartKind"])}
+                value={stringValue(config.restartKind)}
+              >
+                <option value="">{t("serviceDetail.config.git.restartKindNone")}</option>
+                <option value="systemd">{t("serviceDetail.config.git.restartKindSystemd")}</option>
+                <option value="compose">{t("serviceDetail.config.git.restartKindCompose")}</option>
+                <option value="custom">{t("serviceDetail.config.git.restartKindCustom")}</option>
+              </select>
+            </div>
+            {config.restartKind === "systemd" && (
+              <TextField
+                id="service-config-git-unit"
+                label={t("serviceDetail.config.git.systemdUnit")}
+                onChange={setSystemdUnit}
+                value={stringValue(config.systemdUnit)}
+              />
+            )}
+            {config.restartKind === "compose" && (
+              <>
+                <TextField
+                  id="service-config-git-compose-project"
+                  label={t("serviceDetail.config.git.composeProject")}
+                  onChange={setComposeProject}
+                  value={stringValue(config.composeProject)}
+                />
+                <TextField
+                  id="service-config-git-compose-workdir"
+                  label={t("serviceDetail.config.compose.workdir")}
+                  onChange={setComposeWorkdir}
+                  value={composeWorkdir}
+                />
+                <div className="space-y-1 sm:col-span-2">
+                  <Label htmlFor="service-config-git-compose-files">
+                    {t("serviceDetail.config.compose.configFiles")}
+                  </Label>
+                  <Textarea
+                    id="service-config-git-compose-files"
+                    onChange={(event) => setComposeFiles(event.target.value)}
+                    rows={3}
+                    value={composeFilesText}
+                  />
+                  <p className="text-muted-foreground text-xs">
+                    {t("serviceDetail.config.compose.configFilesHint")}
+                  </p>
+                </div>
+              </>
+            )}
+            <div className="space-y-1 sm:col-span-2">
+              <Label htmlFor="service-config-git-restart">
+                {t("serviceDetail.config.git.restartCommand")}
+              </Label>
+              <Input
+                id="service-config-git-restart"
+                onChange={(event) => setNullable("restartCommand", event.target.value)}
+                value={stringValue(config.restartCommand)}
+              />
+              <p className="text-muted-foreground text-xs">
+                {t("serviceDetail.config.git.restartCommandHint")}
+              </p>
+            </div>
+          </>
+        )}
+        {service.type === "systemd" && (
+          <>
+            <TextField
+              id="service-config-systemd-unit"
+              label={t("serviceDetail.config.systemd.unit")}
+              onChange={(value) => setField("unit", value)}
+              value={stringValue(config.unit)}
+            />
+            <TextField
+              id="service-config-systemd-repo"
+              label={t("serviceDetail.config.systemd.repoPath")}
+              onChange={(value) => setNullable("repoPath", value)}
+              value={stringValue(config.repoPath)}
+            />
+            <div className="sm:col-span-2">
+              <TextField
+                id="service-config-systemd-update"
+                label={t("serviceDetail.config.systemd.updateCommand")}
+                onChange={(value) => setNullable("updateCommand", value)}
+                value={stringValue(config.updateCommand)}
+              />
+            </div>
+          </>
+        )}
+      </div>
 
-      {saved ? (
-        <p className="text-sm text-emerald-600 dark:text-emerald-400" role="status">
-          {t("services.form.saved")}
-        </p>
-      ) : null}
+      <section className="space-y-2">
+        <h3 className="text-sm font-medium">{t("serviceDetail.config.diffTitle")}</h3>
+        <p className="text-muted-foreground text-xs">{t("serviceDetail.config.generatedHint")}</p>
+        {diff.length === 0 ? (
+          <p className="text-muted-foreground text-sm">{t("serviceDetail.config.diffNone")}</p>
+        ) : (
+          <div className="overflow-x-auto rounded-lg border">
+            <table className="w-full text-sm">
+              <caption className="sr-only">{t("serviceDetail.config.diffTitle")}</caption>
+              <thead>
+                <tr className="bg-muted/50 text-left">
+                  <th className="p-2 font-medium">{t("serviceDetail.config.columns.field")}</th>
+                  <th className="p-2 font-medium">{t("serviceDetail.config.columns.before")}</th>
+                  <th className="p-2 font-medium">{t("serviceDetail.config.columns.after")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {diff.map((row) => (
+                  <tr className="border-t" key={row.field}>
+                    <th className="p-2 text-left font-mono text-xs font-normal">{row.field}</th>
+                    <td className="max-w-64 overflow-x-auto p-2 font-mono text-xs">{row.before}</td>
+                    <td className="max-w-64 overflow-x-auto p-2 font-mono text-xs">{row.after}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
-      {!readOnly ? (
-        <div className="flex justify-end">
-          <Button disabled={saving} onClick={() => void save()} type="button">
-            {saving ? t("services.form.saving") : t("services.form.save")}
-          </Button>
-        </div>
-      ) : null}
+      {errorKey !== null && (
+        <Alert aria-live="polite" variant="destructive">
+          <AlertDescription>{t(errorKey)}</AlertDescription>
+        </Alert>
+      )}
+      {saved && (
+        <p aria-live="polite" className="text-sm">
+          {t("serviceDetail.config.saved")}
+        </p>
+      )}
+
+      <Button disabled={saving || diff.length === 0} onClick={save} type="button">
+        {saving ? t("serviceDetail.config.saving") : t("serviceDetail.config.save")}
+      </Button>
+    </section>
+  );
+}
+
+function renderComposeFields(
+  config: Record<string, unknown>,
+  setField: (key: string, value: unknown) => void,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+) {
+  return (
+    <>
+      <TextField
+        id="service-config-compose-project"
+        label={t("serviceDetail.config.compose.projectName")}
+        onChange={(value) => setField("projectName", value)}
+        value={stringValue(config.projectName)}
+      />
+      <TextField
+        id="service-config-compose-workdir"
+        label={t("serviceDetail.config.compose.workdir")}
+        onChange={(value) => setField("workdir", value)}
+        value={stringValue(config.workdir)}
+      />
+      <div className="space-y-1">
+        <Label htmlFor="service-config-compose-files">
+          {t("serviceDetail.config.compose.configFiles")}
+        </Label>
+        <Textarea
+          id="service-config-compose-files"
+          onChange={(event) =>
+            setField(
+              "configFiles",
+              event.target.value
+                .split(/\r?\n/)
+                .map((value) => value.trim())
+                .filter((value) => value.length > 0),
+            )
+          }
+          rows={3}
+          value={arrayValue(config.configFiles).join("\n")}
+        />
+        <p className="text-muted-foreground text-xs">
+          {t("serviceDetail.config.compose.configFilesHint")}
+        </p>
+      </div>
+      <div className="space-y-1">
+        <Label htmlFor="service-config-compose-build">
+          {t("serviceDetail.config.compose.buildServices")}
+        </Label>
+        <Input
+          id="service-config-compose-build"
+          onChange={(event) =>
+            setField(
+              "buildServices",
+              event.target.value
+                .split(",")
+                .map((value) => value.trim())
+                .filter((value) => value.length > 0),
+            )
+          }
+          value={arrayValue(config.buildServices).join(", ")}
+        />
+        <p className="text-muted-foreground text-xs">
+          {t("serviceDetail.config.compose.buildServicesHint")}
+        </p>
+      </div>
+    </>
+  );
+}
+
+function TextField({
+  id,
+  label,
+  value,
+  hint,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  hint?: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="space-y-1">
+      <Label htmlFor={id}>{label}</Label>
+      <Input id={id} onChange={(event) => onChange(event.target.value)} value={value} />
+      {hint !== undefined && <p className="text-muted-foreground text-xs">{hint}</p>}
     </div>
   );
+}
+
+function Describe({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div>
+      <dt className="text-muted-foreground text-xs">{label}</dt>
+      <dd className="font-mono text-xs">{children}</dd>
+    </div>
+  );
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function arrayValue(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string")
+    : [];
+}
+
+function linesValue(value: string): string[] {
+  return value
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+async function errorKeyFor(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: { code?: string } };
+    return body.error?.code === undefined ? fallback : `errors.${body.error.code}`;
+  } catch {
+    return fallback;
+  }
 }

@@ -1,0 +1,6 @@
+  nginx.service loaded active running A high performance web server and a reverse proxy server
+  demo-api.service loaded active running Demo API
+  postgresql@16-main.service loaded active running PostgreSQL Cluster 16-main
+  cron.service loaded active exited Periodic Command Scheduler
+
+5 loaded units listed.

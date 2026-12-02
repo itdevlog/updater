@@ -1,128 +1,77 @@
-import type { NextResponse } from "next/server";
+import { apiHandler } from "@/lib/api/handler";
+import { jsonOk } from "@/lib/api/response";
+import { mutationRateLimiter } from "@/lib/auth/rate-limit";
+import { deleteServer, getServer, updateServer } from "@/lib/db/repositories/servers";
+import { UpdaterError } from "@/lib/errors";
+import { resolveKeyPath } from "@/lib/ssh/keys";
+import { getServerRouteContext, rethrowConstraint } from "@/lib/servers/api";
+import { toServerDto } from "@/lib/servers/serialize";
+import { serverIdSchema, serverPatchSchema } from "@/lib/validation/server";
 
-import {
-  jsonError,
-  jsonOk,
-  jsonValidationError,
-  readJsonBody,
-  toErrorResponse,
-} from "@/lib/api/response";
-import { assertSameOrigin } from "@/lib/auth/origin";
-import { getDb } from "@/lib/db";
-import {
-  deleteServer,
-  getServer,
-  listServers,
-  setServerFingerprint,
-  updateServer,
-} from "@/lib/db/repositories/servers";
-import { serverPatchSchema } from "@/lib/validation/server";
+function requireServerRow(db: ReturnType<typeof getServerRouteContext>["db"], id: string) {
+  const server = getServer(db, id);
 
-export const runtime = "nodejs";
-
-export interface ServerRouteContext {
-  params: Promise<{ id: string }>;
-}
-
-async function serverId(context: ServerRouteContext): Promise<string> {
-  const params = await context.params;
-  return params.id;
-}
-
-function notFound(): NextResponse {
-  return jsonError("NOT_FOUND", "Server not found", 404);
-}
-
-export async function GET(_request: Request, context: ServerRouteContext): Promise<NextResponse> {
-  try {
-    const server = getServer(getDb(), await serverId(context));
-    if (server === undefined) {
-      return notFound();
-    }
-
-    return jsonOk({ server });
-  } catch (error) {
-    return toErrorResponse(error);
+  if (server === undefined) {
+    throw new UpdaterError("NOT_FOUND", `Server ${id} not found`);
   }
+
+  return server;
 }
 
-export async function PATCH(request: Request, context: ServerRouteContext): Promise<NextResponse> {
-  try {
-    assertSameOrigin(request);
+export const GET = apiHandler({ params: serverIdSchema }, async ({ params }) => {
+  const { db } = getServerRouteContext();
 
-    const id = await serverId(context);
-    const db = getDb();
-    const current = getServer(db, id);
-    if (current === undefined) {
-      return notFound();
+  return jsonOk({ server: toServerDto(requireServerRow(db, params.id)) });
+});
+
+export const PATCH = apiHandler(
+  {
+    params: serverIdSchema,
+    body: serverPatchSchema,
+    rateLimit: mutationRateLimiter,
+  },
+  async ({ params, body }) => {
+    const { db, keysDir } = getServerRouteContext();
+    const existing = requireServerRow(db, params.id);
+
+    if (body.keyFile !== undefined) {
+      resolveKeyPath(keysDir, body.keyFile);
     }
 
-    const body = await readJsonBody(request);
-    if (body === undefined) {
-      return jsonError("VALIDATION_ERROR", "Request body must be valid JSON", 400);
+    const identityChanged =
+      (body.host !== undefined && body.host !== existing.host) ||
+      (body.port !== undefined && body.port !== existing.port);
+
+    try {
+      const server = updateServer(db, params.id, {
+        ...body,
+        ...(identityChanged
+          ? {
+              hostKeyFingerprint: null,
+              // A stale mismatch/offline message described the old identity.
+              status: "unknown",
+              lastSeenAt: null,
+              lastError: null,
+            }
+          : {}),
+      });
+
+      return jsonOk({ server: toServerDto(server) });
+    } catch (error) {
+      return rethrowConstraint(error);
+    }
+  },
+);
+
+export const DELETE = apiHandler(
+  { params: serverIdSchema, rateLimit: mutationRateLimiter },
+  async ({ params }) => {
+    const { db } = getServerRouteContext();
+
+    if (!deleteServer(db, params.id)) {
+      throw new UpdaterError("NOT_FOUND", `Server ${params.id} not found`);
     }
 
-    const parsed = serverPatchSchema.safeParse(body);
-    if (!parsed.success) {
-      return jsonValidationError(parsed.error);
-    }
-
-    const patch = parsed.data;
-    const nextHost = patch.host ?? current.host;
-    const nextPort = patch.port ?? current.port;
-    const nextUsername = patch.username ?? current.username;
-
-    const conflict = listServers(db).find(
-      (server) =>
-        server.id !== id &&
-        server.host === nextHost &&
-        server.port === nextPort &&
-        server.username === nextUsername,
-    );
-    if (conflict !== undefined) {
-      return jsonError(
-        "VALIDATION_ERROR",
-        "A server with the same host, port and username already exists",
-        409,
-      );
-    }
-
-    const connectionChanged = nextHost !== current.host || nextPort !== current.port;
-    const updated = updateServer(db, id, patch);
-    if (updated === undefined) {
-      return notFound();
-    }
-
-    if (connectionChanged) {
-      // The host key belongs to the previous host/port pair. Keep the new
-      // connection unusable until the administrator confirms a fresh probe.
-      const server = setServerFingerprint(db, id, null) ?? updated;
-      return jsonOk({ server, requiresFingerprint: true });
-    }
-
-    return jsonOk({ server: updated, requiresFingerprint: false });
-  } catch (error) {
-    return toErrorResponse(error);
-  }
-}
-
-export async function DELETE(request: Request, context: ServerRouteContext): Promise<NextResponse> {
-  try {
-    assertSameOrigin(request);
-
-    const id = await serverId(context);
-    const db = getDb();
-    if (getServer(db, id) === undefined) {
-      return notFound();
-    }
-
-    const deleted = deleteServer(db, id);
-    if (!deleted) {
-      return notFound();
-    }
-
-    return jsonOk({ deleted: true });
-  } catch (error) {
-    return toErrorResponse(error);
-  }
-}
+    return jsonOk({ ok: true });
+  },
+);

@@ -1,58 +1,52 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { isAptLockError, parseAptSimulation } from "@/lib/apt/parsers";
+import { parseAptSimulation as canonicalParseAptSimulation } from "@/lib/discovery/parsers/apt";
 
-import { parseAptSimulation } from "@/lib/apt/parsers";
-import { UpdaterError } from "@/lib/errors";
+function fixture(name: string): string {
+  return readFileSync(new URL(`../../fixtures/${name}`, import.meta.url), "utf8");
+}
 
-describe("parseAptSimulation", () => {
-  it("parses the brief example and marks a security source", () => {
+describe("apt parsers", () => {
+  it("re-exports the canonical apt simulation parser without duplicating it", () => {
+    expect(parseAptSimulation).toBe(canonicalParseAptSimulation);
+  });
+
+  it("parses the brief row and flags a security source", () => {
     expect(
       parseAptSimulation("Inst curl [8.5.0] (8.6.0 Debian:12.5/stable-security [amd64])"),
     ).toEqual([
-      { package: "curl", currentVersion: "8.5.0", newVersion: "8.6.0", isSecurity: true },
-    ]);
-  });
-
-  it("parses trailing annotations after the closing parenthesis", () => {
-    expect(parseAptSimulation("Inst curl [8.5.0] (8.6.0 Debian:12.5/stable [amd64]) []")).toEqual([
-      { package: "curl", currentVersion: "8.5.0", newVersion: "8.6.0", isSecurity: false },
-    ]);
-
-    expect(
-      parseAptSimulation("Inst perl [5.36.0-7] (5.37.0 Debian:12/stable [amd64]) [perl:amd64 ]"),
-    ).toEqual([
-      { package: "perl", currentVersion: "5.36.0-7", newVersion: "5.37.0", isSecurity: false },
-    ]);
-  });
-
-  it("detects security sources by the -security suffix", () => {
-    expect(
-      parseAptSimulation(
-        "Inst libc6 [2.39-0ubuntu8.3] (2.39-0ubuntu8.5 Ubuntu:24.04/noble-security [amd64])",
-      ),
-    ).toEqual([
       {
-        package: "libc6",
-        currentVersion: "2.39-0ubuntu8.3",
-        newVersion: "2.39-0ubuntu8.5",
+        package: "curl",
+        currentVersion: "8.5.0",
+        newVersion: "8.6.0",
         isSecurity: true,
       },
     ]);
   });
 
-  it("supports new packages without a current version", () => {
-    expect(parseAptSimulation("Inst newpkg (1.0 Debian:12.5/stable [amd64])")).toEqual([
-      { package: "newpkg", currentVersion: null, newVersion: "1.0", isSecurity: false },
-    ]);
+  it("parses a real simulation fixture, including security updates", () => {
+    const packages = parseAptSimulation(fixture("apt/simulation.txt"));
+
+    expect(packages).toHaveLength(3);
+    expect(packages[1]).toEqual({
+      package: "libssl3",
+      currentVersion: "3.0.13-0ubuntu3.4",
+      newVersion: "3.0.13-0ubuntu3.5",
+      isSecurity: true,
+    });
+    expect(packages[0]?.isSecurity).toBe(false);
+    expect(packages[2]?.isSecurity).toBe(false);
   });
 
-  it("ignores non-Inst lines", () => {
+  it("detects apt/dpkg front-end lock failures", () => {
     expect(
-      parseAptSimulation("Conf curl (8.6.0 Debian:12.5/stable [amd64])\nRemv old [1.0]\n"),
-    ).toEqual([]);
-    expect(parseAptSimulation("")).toEqual([]);
-  });
-
-  it("throws instead of silently skipping an unparseable Inst line", () => {
-    expect(() => parseAptSimulation("Inst broken")).toThrow(UpdaterError);
+      isAptLockError(
+        "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 42 (apt-get)",
+      ),
+    ).toBe(true);
+    expect(isAptLockError("E: Unable to acquire the dpkg frontend lock")).toBe(true);
+    expect(isAptLockError("E: Failed to fetch http://example.test")).toBe(false);
+    expect(isAptLockError("")).toBe(false);
   });
 });

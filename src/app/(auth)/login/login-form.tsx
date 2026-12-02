@@ -2,29 +2,24 @@
 
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
-
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useI18n } from "@/lib/i18n/client";
 
-const ERROR_WRONG_PASSWORD = "login.errors.wrongPassword";
-const ERROR_RATE_LIMITED = "login.errors.rateLimited";
-const ERROR_GENERIC = "login.errors.generic";
-const ERROR_NETWORK = "login.errors.network";
-
-export interface LoginFormProps {
+interface LoginFormProps {
   nextPath: string;
 }
 
 export function LoginForm({ nextPath }: LoginFormProps) {
-  const { t } = useI18n();
   const router = useRouter();
+  const { t } = useI18n();
   const [password, setPassword] = useState("");
   const [errorKey, setErrorKey] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setErrorKey(null);
     setPending(true);
@@ -37,34 +32,36 @@ export function LoginForm({ nextPath }: LoginFormProps) {
       });
 
       if (response.ok) {
-        router.replace(nextPath);
+        const destination = safeDestination(nextPath);
+        router.replace(destination);
         router.refresh();
         return;
       }
 
-      if (response.status === 401) {
-        setErrorKey(ERROR_WRONG_PASSWORD);
-      } else if (response.status === 429) {
-        setErrorKey(ERROR_RATE_LIMITED);
+      if (response.status === 429) {
+        setErrorKey("login.error.rateLimited");
+      } else if (response.status === 401) {
+        setErrorKey("login.error.invalidPassword");
       } else {
-        setErrorKey(ERROR_GENERIC);
+        setErrorKey("login.error.generic");
       }
     } catch {
-      setErrorKey(ERROR_NETWORK);
+      setErrorKey("login.error.network");
     } finally {
       setPending(false);
     }
   }
 
   return (
-    <form className="space-y-4" onSubmit={handleSubmit}>
+    <form className="space-y-4" onSubmit={handleSubmit} noValidate>
       <div className="space-y-2">
-        <Label htmlFor="password">{t("login.password")}</Label>
+        <Label htmlFor="password">{t("login.passwordLabel")}</Label>
         <Input
           aria-describedby={errorKey === null ? undefined : "login-error"}
           aria-invalid={errorKey !== null}
           autoComplete="current-password"
           autoFocus
+          className="h-10"
           disabled={pending}
           id="password"
           name="password"
@@ -75,15 +72,19 @@ export function LoginForm({ nextPath }: LoginFormProps) {
         />
       </div>
 
-      {errorKey !== null ? (
-        <p className="text-destructive text-sm" id="login-error" role="alert">
-          {t(errorKey)}
-        </p>
-      ) : null}
+      {errorKey !== null && (
+        <Alert id="login-error" variant="destructive">
+          <AlertDescription>{t(errorKey)}</AlertDescription>
+        </Alert>
+      )}
 
-      <Button className="w-full" disabled={pending} type="submit">
-        {pending ? t("login.pending") : t("login.submit")}
+      <Button className="h-10 w-full" disabled={pending || password.length === 0} type="submit">
+        {pending ? t("login.submitting") : t("login.submit")}
       </Button>
     </form>
   );
+}
+
+function safeDestination(value: string): string {
+  return value.startsWith("/") && !value.startsWith("//") && !value.includes("\\") ? value : "/";
 }

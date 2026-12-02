@@ -1,8 +1,8 @@
 import { z } from "zod";
 
-function isValidTimeZone(value: string): boolean {
+export function isValidTimezone(timezone: string): boolean {
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value });
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
     return true;
   } catch {
     return false;
@@ -10,19 +10,16 @@ function isValidTimeZone(value: string): boolean {
 }
 
 export const settingsSchema = z.object({
-  checkIntervalHours: z.number().int().min(1),
-  globalConcurrency: z.number().int().min(1),
-  scanRoots: z.array(z.string().min(1)).min(1),
-  scanMaxDepth: z.number().int().min(1),
-  jobLogRetentionDays: z.number().int().min(1),
-  jobRetentionDays: z.number().int().min(1),
-  checkRetentionDays: z.number().int().min(1),
-  logMaxBytes: z.number().int().min(1),
+  checkIntervalHours: z.number().int().positive(),
+  globalConcurrency: z.number().int().positive(),
+  scanRoots: z.array(z.string().min(1)),
+  scanMaxDepth: z.number().int().positive(),
+  jobLogRetentionDays: z.number().int().positive(),
+  jobRetentionDays: z.number().int().positive(),
+  checkRetentionDays: z.number().int().positive(),
+  logMaxBytes: z.number().int().positive(),
   locale: z.enum(["ru", "en"]),
-  timezone: z
-    .string()
-    .min(1)
-    .refine(isValidTimeZone, { message: "timezone must be a valid IANA timezone" }),
+  timezone: z.string().min(1).refine(isValidTimezone, "must be a valid IANA timezone"),
 });
 
 export type Settings = z.infer<typeof settingsSchema>;
@@ -35,7 +32,7 @@ export const DEFAULT_SETTINGS: Settings = {
   jobLogRetentionDays: 30,
   jobRetentionDays: 90,
   checkRetentionDays: 90,
-  logMaxBytes: 10 * 1024 * 1024,
+  logMaxBytes: 10485760,
   locale: "ru",
   timezone: "UTC",
 };

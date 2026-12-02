@@ -1,0 +1,2 @@
+{"ID":"a1b2c3d4e5f6","Names":"redis","Image":"redis:7.2","State":"running","Labels":""}
+{"Image":"orphan:1","State":"running","Labels":""}

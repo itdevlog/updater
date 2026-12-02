@@ -1,164 +1,121 @@
 import fs from "node:fs";
 import path from "node:path";
-
 import { UpdaterError } from "@/lib/errors";
-
 import type { KeyFile } from "./types";
 
-function keyNotFound(message: string, cause?: unknown): UpdaterError {
-  return new UpdaterError("KEY_NOT_FOUND", `KEY_NOT_FOUND: ${message}`, { cause });
-}
-
-function keyPermissions(message: string): UpdaterError {
-  return new UpdaterError("KEY_PERMISSIONS", `KEY_PERMISSIONS: ${message}`);
-}
-
-function isErrno(error: unknown, code: string): boolean {
-  return error instanceof Error && (error as NodeJS.ErrnoException).code === code;
-}
-
-function isInside(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return (
-    relative !== "" &&
-    relative !== ".." &&
-    !relative.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relative)
-  );
-}
-
-function realKeysDir(keysDir: string): string {
-  let resolved: string;
-  try {
-    resolved = fs.realpathSync(keysDir);
-  } catch (error) {
-    throw keyNotFound(`keys directory "${keysDir}" is not accessible`, error);
-  }
-
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(resolved);
-  } catch (error) {
-    throw keyNotFound(`keys directory "${keysDir}" is not accessible`, error);
-  }
-  if (!stat.isDirectory()) {
-    throw keyNotFound(`keys directory "${keysDir}" is not a directory`);
-  }
-
-  return resolved;
-}
+const UNSAFE_MODE_MASK = 0o077;
+const OWNER_READ_MODE = 0o400;
 
 /**
- * Resolves a key filename from the database to a path inside `keysDir`.
- *
- * The name must be a bare filename (no separators), must resolve through
- * symlinks to a regular file inside the real `KEYS_DIR`, and must not grant
- * any group/other permissions. Owner read access is required.
+ * Resolves a key name to a real path inside `keysDir`. Traversal, symlink
+ * escapes, missing paths and non-regular files are rejected with
+ * `KEY_NOT_FOUND`; group/other permissions or a missing owner read bit are
+ * rejected with `KEY_PERMISSIONS`.
  */
 export function resolveKeyPath(keysDir: string, keyFile: string): string {
-  if (
-    typeof keyFile !== "string" ||
-    keyFile.length === 0 ||
-    keyFile.includes("\0") ||
-    keyFile === "." ||
-    keyFile === ".." ||
-    path.basename(keyFile) !== keyFile
-  ) {
-    throw keyNotFound(`invalid key file name "${keyFile}"`);
+  if (keyFile.length === 0 || keyFile.includes("\0")) {
+    throw keyNotFound(keyFile);
   }
 
-  const dir = realKeysDir(keysDir);
-  const candidate = path.resolve(dir, keyFile);
+  const root = resolveRoot(keysDir);
+  const candidate = realpathOrNotFound(path.resolve(root, keyFile), keyFile);
 
-  let realFile: string;
-  try {
-    realFile = fs.realpathSync(candidate);
-  } catch (error) {
-    throw keyNotFound(`key file "${keyFile}" does not exist`, error);
+  if (candidate === root || !candidate.startsWith(`${root}${path.sep}`)) {
+    throw keyNotFound(keyFile);
   }
 
-  if (!isInside(dir, realFile)) {
-    throw keyNotFound(`key file "${keyFile}" resolves outside the keys directory`);
+  const stats = statOrNotFound(candidate, keyFile);
+
+  if (!stats.isFile()) {
+    throw keyNotFound(keyFile);
   }
 
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(realFile);
-  } catch (error) {
-    throw keyNotFound(`key file "${keyFile}" is not accessible`, error);
-  }
-  if (!stat.isFile()) {
-    throw keyNotFound(`key file "${keyFile}" is not a regular file`);
-  }
+  const mode = stats.mode & 0o777;
 
-  const permissions = stat.mode & 0o777;
-  if ((permissions & 0o077) !== 0) {
-    throw keyPermissions(
-      `key file "${keyFile}" must not be accessible by group or others (mode ${permissions.toString(8)})`,
+  if ((mode & UNSAFE_MODE_MASK) !== 0 || (mode & OWNER_READ_MODE) === 0) {
+    throw new UpdaterError(
+      "KEY_PERMISSIONS",
+      `SSH key "${keyFile}" must be readable by the owner only (mode 0600)`,
     );
   }
-  if ((permissions & 0o400) === 0) {
-    throw keyPermissions(`key file "${keyFile}" must be readable by its owner`);
-  }
 
-  return realFile;
+  return candidate;
 }
 
-/**
- * Lists usable regular files in `KEYS_DIR` sorted by name. A missing directory
- * yields an empty list so the keys API can render before the mount exists.
- */
+/** Lists regular files that really live inside `keysDir`, sorted by name. */
 export function listKeyFiles(keysDir: string): KeyFile[] {
-  let dir: string;
-  try {
-    dir = fs.realpathSync(keysDir);
-  } catch (error) {
-    if (isErrno(error, "ENOENT") || isErrno(error, "ENOTDIR")) {
-      return [];
-    }
-    throw keyNotFound(`keys directory "${keysDir}" is not accessible`, error);
-  }
-
+  const root = resolveRoot(keysDir);
   let entries: fs.Dirent[];
+
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch (error) {
-    if (isErrno(error, "ENOENT") || isErrno(error, "ENOTDIR")) {
-      return [];
-    }
-    throw keyNotFound(`keys directory "${keysDir}" is not readable`, error);
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    throw new UpdaterError("KEY_NOT_FOUND", `SSH keys directory "${keysDir}" could not be read`);
   }
 
-  const files: KeyFile[] = [];
+  const names: string[] = [];
+
   for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
+    const candidate = path.join(root, entry.name);
+    let realPath: string;
 
-    let realFile: string;
     try {
-      realFile = fs.realpathSync(fullPath);
+      realPath = fs.realpathSync(candidate);
     } catch {
       continue;
     }
-    if (!isInside(dir, realFile)) {
+
+    if (!realPath.startsWith(`${root}${path.sep}`)) {
       continue;
     }
 
-    let stat: fs.Stats;
     try {
-      stat = fs.statSync(realFile);
+      if (!fs.statSync(realPath).isFile()) {
+        continue;
+      }
     } catch {
       continue;
     }
-    if (!stat.isFile()) {
-      continue;
-    }
 
-    files.push({
-      name: entry.name,
-      size: stat.size,
-      modifiedAt: stat.mtimeMs,
-    });
+    names.push(entry.name);
   }
 
-  return files.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return names.sort().map((name) => ({ name }));
+}
+
+function resolveRoot(keysDir: string): string {
+  try {
+    const root = fs.realpathSync(keysDir);
+
+    if (!fs.statSync(root).isDirectory()) {
+      throw new Error("not a directory");
+    }
+
+    return root;
+  } catch {
+    throw new UpdaterError("KEY_NOT_FOUND", `SSH keys directory "${keysDir}" is not available`);
+  }
+}
+
+function realpathOrNotFound(candidate: string, keyFile: string): string {
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    throw keyNotFound(keyFile);
+  }
+}
+
+function statOrNotFound(candidate: string, keyFile: string): fs.Stats {
+  try {
+    return fs.statSync(candidate);
+  } catch {
+    throw keyNotFound(keyFile);
+  }
+}
+
+function keyNotFound(keyFile: string): UpdaterError {
+  return new UpdaterError(
+    "KEY_NOT_FOUND",
+    `SSH key "${keyFile}" was not found in the keys directory`,
+  );
 }

@@ -1,0 +1,28 @@
+{
+  "Ref": "ghcr.io/example/api@sha256:platformdigest",
+  "Descriptor": {
+    "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+    "digest": "sha256:platformdigest",
+    "size": 1300,
+    "platform": {
+      "architecture": "amd64",
+      "os": "linux"
+    }
+  },
+  "SchemaV2Manifest": {
+    "schemaVersion": 2,
+    "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+    "config": {
+      "mediaType": "application/vnd.docker.container.image.v1+json",
+      "size": 5000,
+      "digest": "sha256:configdigest"
+    },
+    "layers": [
+      {
+        "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+        "size": 30000000,
+        "digest": "sha256:layerdigest"
+      }
+    ]
+  }
+}

@@ -1,15 +1,71 @@
 import pino from "pino";
 
-import { LOG_LEVELS, type LogLevel } from "@/lib/config/env";
-
 export type Logger = pino.Logger;
 
-export function createLogger(level: string = "info"): Logger {
-  const resolved = (LOG_LEVELS as readonly string[]).includes(level) ? (level as LogLevel) : "info";
+const REDACT_PATHS = [
+  "cookie",
+  "set-cookie",
+  "authorization",
+  "password",
+  "adminPassword",
+  "sessionSecret",
+  "secret",
+  "token",
+  "env",
+  "body",
+  "requestBody",
+  "req.headers.authorization",
+  "req.headers.cookie",
+  "request.headers.authorization",
+  "request.headers.cookie",
+  "headers.authorization",
+  "headers.cookie",
+  'headers["set-cookie"]',
+  "privateKey",
+  "privateKeyPem",
+  "key",
+  "keyPem",
+  "passphrase",
+  "sshOutput",
+  "stdout",
+  "stderr",
+];
 
-  return pino({
-    level: resolved,
-    base: undefined,
-    timestamp: pino.stdTimeFunctions.isoTime,
-  });
+/**
+ * Creates the application logger. Only structured metadata is accepted by our
+ * call sites; known credentials and SSH output are redacted defensively.
+ */
+export function createLogger(level: string, destination?: pino.DestinationStream): Logger {
+  return pino(
+    {
+      level,
+      base: undefined,
+      redact: {
+        paths: REDACT_PATHS,
+        censor: "[REDACTED]",
+      },
+    },
+    destination,
+  );
+}
+
+let applicationLogger: Logger | undefined;
+let fallbackLogger: Logger | undefined;
+
+/** Installs the process logger created from validated `env.logLevel`. */
+export function setLogger(logger: Logger): void {
+  applicationLogger = logger;
+}
+
+/**
+ * Returns the process logger. Before runtime initialization (for example in a
+ * unit test) it is silent so background catches still have a safe sink.
+ */
+export function getLogger(): Logger {
+  return (applicationLogger ??= fallbackLogger ?? (fallbackLogger = createLogger("silent")));
+}
+
+/** Test-only seam; production configures the logger once during startup. */
+export function resetLoggerForTests(): void {
+  applicationLogger = undefined;
 }

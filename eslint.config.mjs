@@ -1,10 +1,10 @@
 import { defineConfig, globalIgnores } from "eslint/config";
 import nextVitals from "eslint-config-next/core-web-vitals";
-import nextTs from "eslint-config-next/typescript";
+import nextTypescript from "eslint-config-next/typescript";
 
-const eslintConfig = defineConfig([
+export default defineConfig([
   ...nextVitals,
-  ...nextTs,
+  ...nextTypescript,
   globalIgnores([
     ".next/**",
     "out/**",
@@ -13,9 +13,5 @@ const eslintConfig = defineConfig([
     "coverage/**",
     "playwright-report/**",
     "test-results/**",
-    ".e2e/**",
-    "drizzle/**",
   ]),
 ]);
-
-export default eslintConfig;

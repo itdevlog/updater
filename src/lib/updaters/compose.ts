@@ -1,98 +1,324 @@
 import { assertSafeAbsolutePath, shellQuote } from "@/lib/domain/command";
-import type { Service } from "@/lib/domain/service";
+import type { CommandPlan, PlannedCommand } from "@/lib/domain/command-plan";
 import type { ComposeConfig } from "@/lib/domain/service-config";
+import type { ServiceOfType } from "@/lib/domain/service";
 import type { CheckResult, ServiceStatus } from "@/lib/domain/types";
 import { parseComposeConfig } from "@/lib/discovery/parsers/compose";
-import { parseGitStatus } from "@/lib/discovery/parsers/git";
-import { errorCodeOf, UpdaterError } from "@/lib/errors";
+import type { ComposeConfigInfo } from "@/lib/discovery/types";
+import { parseGitRevList, parseGitStatus } from "@/lib/discovery/parsers/git";
+import type { ErrorCode } from "@/lib/errors";
 import type { ExecContext, ExecResult, LogSink } from "@/lib/ssh/types";
+import { inspectImages } from "./docker";
+import { executePlan, gitPullFailureCode } from "./execution";
+import { updaterCommand, updaterExecOptions, type ApplyResult } from "./types";
 
-import {
-  applyFailure,
-  commandFailure,
-  isDiverged,
-  previewOf,
-  runApplyPlan,
-  type ApplyStep,
-} from "./apply-step";
-import { inspectImages, runUpdaterCommand } from "./docker";
-import type { ApplyResult, CommandPreview } from "./types";
-
-export type ComposeService = Extract<Service, { type: "compose" }>;
-
-interface BuildCheck {
-  service: string;
-  status: "ok" | "update_available" | "unknown";
-  repo: boolean;
-  behind: number | null;
-  ahead: number | null;
+interface ComposeBuildServiceCheck {
+  name: string;
+  status: ServiceStatus;
+  branch: string | null;
   dirty: boolean | null;
-  error?: string;
+  behind: number | null;
+  errorCode?: "COMMAND_FAILED";
+  errorMessage?: string;
 }
 
-interface ComposeCommandConfig {
-  /** `null` means Compose derives the project name from `--project-directory`. */
-  projectName: string | null;
-  configFiles: string[];
-  workdir: string;
-}
-
-/** Narrows a generic service to the compose variant or fails loudly. */
-export function assertComposeService(service: Service): ComposeService {
-  if (service.type !== "compose") {
-    throw new UpdaterError("CONFIG_INVALID", `expected a compose service, got "${service.type}"`);
-  }
-  return service;
-}
-
-function errorText(error: unknown): string {
-  if (error instanceof UpdaterError) {
-    return `${error.code}: ${error.message}`;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-function firstLine(text: string): string {
-  return text.split(/\r?\n/, 1)[0]?.trim() ?? "";
-}
-
-function failureDetail(result: ExecResult): string {
-  const detail = firstLine(result.stderr) || firstLine(result.stdout);
-  return detail === "" ? "" : `: ${detail}`;
+interface WorkdirGitState {
+  status: ServiceStatus;
+  branch: string | null;
+  dirty: boolean | null;
+  behind: number | null;
+  errorCode?: "COMMAND_FAILED";
+  errorMessage?: string;
 }
 
 /**
- * Builds `docker compose [-p <project>] -f <file>... --project-directory
- * <workdir>`. A null project name is omitted rather than invented. Every
- * server-derived value is validated and shell-quoted.
+ * Checks a Compose project: effective images from `docker compose config` and,
+ * for build services, the git-behind state of the project workdir.
  */
-function composeBaseCommand(config: ComposeCommandConfig): string {
-  const projectName = config.projectName === null ? null : config.projectName.trim();
-  if (projectName !== null && (projectName === "" || projectName.includes("\0"))) {
-    throw new UpdaterError("CONFIG_INVALID", "compose project name must be a non-empty value");
-  }
-  if (config.configFiles.length === 0) {
-    throw new UpdaterError("CONFIG_INVALID", "compose configFiles must contain at least one path");
+export async function checkCompose(
+  ctx: ExecContext,
+  service: ServiceOfType<"compose">,
+): Promise<CheckResult> {
+  const command = updaterCommand(`${composeBase(service.config)} config --format json`);
+
+  let result;
+  try {
+    result = await ctx.executor.exec(command, updaterExecOptions(ctx));
+  } catch (error) {
+    return composeError(`Compose config failed: ${errorMessage(error)}`);
   }
 
-  const workdir = assertSafeAbsolutePath(config.workdir, "compose workdir");
-  const parts = ["docker", "compose"];
-  if (projectName !== null) {
-    parts.push("-p", shellQuote(projectName));
+  if (result.code !== 0) {
+    return composeError(
+      `Compose config failed with exit code ${result.code}${
+        result.stderr.trim().length > 0 ? `: ${result.stderr.trim()}` : ""
+      }`,
+    );
   }
-  for (const file of config.configFiles) {
-    parts.push("-f", shellQuote(assertSafeAbsolutePath(file, "compose configFiles")));
-  }
-  parts.push("--project-directory", shellQuote(workdir));
 
-  return parts.join(" ");
+  if (result.truncated === true) {
+    return composeError("Compose config output was truncated");
+  }
+
+  const config = parseComposeConfigDocument(result.stdout);
+  if (config === null) {
+    return composeError("Compose config returned malformed or service-less JSON");
+  }
+
+  const imageResult = await inspectImages(ctx, config.images);
+  // Only stored build services are owned by the immutable plan. Effective
+  // config may reveal extra build sections, but checking them would create an
+  // update that `previewCompose` will never pull or build.
+  const buildNames = plannedBuildServices(service);
+  const buildServices =
+    buildNames.length > 0 ? await checkBuildServices(ctx, service.config.workdir, buildNames) : [];
+
+  const status = aggregateStatus([
+    imageResult.status,
+    ...buildServices.map((build) => build.status),
+  ]);
+
+  return {
+    status,
+    currentVersion: null,
+    availableVersion: null,
+    updateAvailable: status === "update_available",
+    details: {
+      arch: imageResult.arch,
+      images: imageResult.images,
+      buildServices,
+    },
+  };
 }
 
-function composeConfigCommand(config: ComposeCommandConfig): string {
-  return `${composeBaseCommand(config)} config --format json`;
+/**
+ * Builds the immutable Compose command plan. Preview delegates here through
+ * `previewFromPlan`, so a preview always describes exactly the stored plan.
+ */
+export function previewCompose(service: ServiceOfType<"compose">): CommandPlan {
+  const base = composeBase(service.config);
+  const gitBase = `git -C ${shellQuote(service.config.workdir)}`;
+  const hasBuildServices = plannedBuildServices(service).length > 0;
+  const steps: PlannedCommand[] = [];
+
+  if (hasBuildServices) {
+    steps.push({
+      phase: "preflight",
+      command: `${gitBase} status --porcelain=v1 --branch`,
+      mutating: false,
+      stopOnFailure: true,
+      labelKey: "updates.git.checkDirty",
+    });
+    steps.push({
+      phase: "mutate",
+      command: `${gitBase} pull --ff-only`,
+      mutating: true,
+      stopOnFailure: true,
+      labelKey: "updates.git.pull",
+    });
+  }
+
+  steps.push({
+    phase: "mutate",
+    command: `${base} pull`,
+    mutating: true,
+    stopOnFailure: true,
+    labelKey: "updates.compose.pull",
+  });
+
+  if (hasBuildServices) {
+    steps.push({
+      phase: "mutate",
+      command: `${base} build`,
+      mutating: true,
+      stopOnFailure: true,
+      labelKey: "updates.compose.build",
+    });
+  }
+
+  steps.push({
+    phase: "mutate",
+    command: `${base} up -d`,
+    mutating: true,
+    stopOnFailure: true,
+    labelKey: "updates.compose.up",
+  });
+  steps.push({
+    phase: "postcheck",
+    command: `${base} ps --format json`,
+    mutating: false,
+    stopOnFailure: false,
+    labelKey: "updates.compose.status",
+  });
+
+  return { version: 1, steps };
 }
 
-function configError(message: string): CheckResult {
+/**
+ * Executes exactly the supplied immutable plan. The preflight dirty check in
+ * the Task 11 plan prints porcelain output, so its result is inspected instead
+ * of being re-derived into a different command.
+ */
+export async function applyCompose(
+  ctx: ExecContext,
+  service: ServiceOfType<"compose">,
+  log: LogSink,
+  plan: CommandPlan,
+): Promise<ApplyResult> {
+  composeBase(service.config);
+
+  return executePlan(ctx, log, plan, composeFailureCode, inspectComposeStep);
+}
+
+function composeFailureCode(step: PlannedCommand, result: ExecResult | null): ErrorCode {
+  switch (step.labelKey) {
+    case "updates.git.pull":
+      return gitPullFailureCode(result);
+    case "updates.compose.pull":
+      return "COMPOSE_PULL_FAILED";
+    case "updates.compose.build":
+      return "BUILD_FAILED";
+    case "updates.compose.up":
+      return "COMPOSE_UP_FAILED";
+    default:
+      return "COMMAND_FAILED";
+  }
+}
+
+function inspectComposeStep(step: PlannedCommand, result: ExecResult): ErrorCode | null {
+  if (step.labelKey !== "updates.git.checkDirty") {
+    return null;
+  }
+
+  return parseGitStatus(result.stdout).dirty ? "GIT_DIRTY" : null;
+}
+
+/**
+ * The exact build-service set owned by the immutable plan. Check and plan both
+ * derive from this single function so a check can never be driven by a build
+ * service the plan will not update.
+ */
+function plannedBuildServices(service: ServiceOfType<"compose">): string[] {
+  return unique(service.config.buildServices);
+}
+
+function composeBase(config: ComposeConfig): string {
+  assertSafeAbsolutePath(config.workdir, "compose workdir");
+  const args = ["docker", "compose", "-p", shellQuote(config.projectName)];
+
+  for (const configFile of config.configFiles) {
+    assertSafeAbsolutePath(configFile, "compose config file");
+    args.push("-f", shellQuote(configFile));
+  }
+
+  args.push("--project-directory", shellQuote(config.workdir));
+  return args.join(" ");
+}
+
+async function checkBuildServices(
+  ctx: ExecContext,
+  workdir: string,
+  names: string[],
+): Promise<ComposeBuildServiceCheck[]> {
+  const git = await inspectWorkdirGit(ctx, workdir);
+
+  return names.map((name) => ({
+    name,
+    status: git.status,
+    branch: git.branch,
+    dirty: git.dirty,
+    behind: git.behind,
+    ...(git.errorCode === undefined ? {} : { errorCode: git.errorCode }),
+    ...(git.errorMessage === undefined ? {} : { errorMessage: git.errorMessage }),
+  }));
+}
+
+async function inspectWorkdirGit(ctx: ExecContext, workdir: string): Promise<WorkdirGitState> {
+  const base = `git -C ${shellQuote(workdir)}`;
+  const fetch = await runCommand(ctx, `${base} fetch --prune`);
+  const statusResult = await runCommand(ctx, `${base} status --porcelain=v1 --branch`);
+
+  if (statusResult === null || statusResult.code !== 0 || statusResult.truncated === true) {
+    return {
+      status: "unknown",
+      branch: null,
+      dirty: null,
+      behind: null,
+      errorCode: "COMMAND_FAILED",
+      errorMessage: "Git status for the Compose workdir could not be read",
+    };
+  }
+
+  const status = parseGitStatus(statusResult.stdout);
+  if (status.branch === null) {
+    return {
+      status: "unknown",
+      branch: null,
+      dirty: status.dirty,
+      behind: null,
+      errorCode: "COMMAND_FAILED",
+      errorMessage: "Compose workdir is detached or has no upstream branch",
+    };
+  }
+
+  const revList = await runCommand(ctx, `${base} rev-list --left-right --count HEAD...@{u}`);
+  if (revList === null || revList.code !== 0 || revList.truncated === true) {
+    return {
+      status: "unknown",
+      branch: status.branch,
+      dirty: status.dirty,
+      behind: null,
+      errorCode: "COMMAND_FAILED",
+      errorMessage: "Compose workdir has no readable upstream branch",
+    };
+  }
+
+  const { behind } = parseGitRevList(revList.stdout);
+  const fetchFailed = fetch === null || fetch.code !== 0 || fetch.truncated === true;
+
+  return {
+    status: fetchFailed ? "unknown" : behind > 0 ? "update_available" : "ok",
+    branch: status.branch,
+    dirty: status.dirty,
+    behind,
+    ...(fetchFailed
+      ? {
+          errorCode: "COMMAND_FAILED" as const,
+          errorMessage: "Git fetch for the Compose workdir failed",
+        }
+      : {}),
+  };
+}
+
+async function runCommand(ctx: ExecContext, command: string) {
+  try {
+    return await ctx.executor.exec(updaterCommand(command), updaterExecOptions(ctx));
+  } catch {
+    return null;
+  }
+}
+
+function parseComposeConfigDocument(text: string): ComposeConfigInfo | null {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (!isRecord(parsed) || !isRecord(parsed.services)) {
+    return null;
+  }
+
+  return parseComposeConfig(trimmed);
+}
+
+function composeError(message: string): CheckResult {
   return {
     status: "error",
     currentVersion: null,
@@ -104,329 +330,28 @@ function configError(message: string): CheckResult {
   };
 }
 
-function isNotARepository(result: ExecResult): boolean {
-  return /not a git repository/i.test(`${result.stderr}\n${result.stdout}`);
-}
-
-/**
- * Probes whether `workdir` is inside a git work tree at apply time. Preview is
- * synchronous and cannot probe, so its git steps are best-effort: when the
- * workdir is not a git repository the git pull step is skipped at runtime and
- * the plan proceeds straight to pull/build/up. Any other failure (for example
- * git not installed) keeps the git steps so a real error still surfaces.
- */
-async function isGitRepository(ctx: ExecContext, workdir: string): Promise<boolean> {
-  const result = await runUpdaterCommand(
-    ctx,
-    `git -C ${shellQuote(workdir)} rev-parse --is-inside-work-tree`,
-  );
-  if (result.code === 0) {
-    return result.stdout.trim() === "true";
+function aggregateStatus(statuses: ServiceStatus[]): ServiceStatus {
+  if (statuses.includes("error")) {
+    return "error";
   }
-  if (isNotARepository(result)) {
-    return false;
-  }
-  return true;
-}
-
-function buildCheck(service: string, values: Omit<BuildCheck, "service">): BuildCheck {
-  return { service, ...values };
-}
-
-async function checkBuildServices(ctx: ExecContext, config: ComposeConfig): Promise<BuildCheck[]> {
-  const names = config.buildServices;
-  if (names.length === 0) {
-    return [];
-  }
-
-  const workdir = assertSafeAbsolutePath(config.workdir, "compose workdir");
-  const git = (args: string) => `git -C ${shellQuote(workdir)} ${args}`;
-
-  try {
-    const fetched = await runUpdaterCommand(ctx, git("fetch --prune"));
-    if (fetched.code !== 0) {
-      if (isNotARepository(fetched)) {
-        return names.map((name) =>
-          buildCheck(name, {
-            status: "ok",
-            repo: false,
-            behind: null,
-            ahead: null,
-            dirty: null,
-          }),
-        );
-      }
-      const error = `git fetch failed with exit code ${fetched.code}${failureDetail(fetched)}`;
-      return names.map((name) =>
-        buildCheck(name, {
-          status: "unknown",
-          repo: true,
-          behind: null,
-          ahead: null,
-          dirty: null,
-          error,
-        }),
-      );
-    }
-
-    const statusResult = await runUpdaterCommand(ctx, git("status --porcelain=v1 --branch"));
-    if (statusResult.code !== 0) {
-      if (isNotARepository(statusResult)) {
-        return names.map((name) =>
-          buildCheck(name, {
-            status: "ok",
-            repo: false,
-            behind: null,
-            ahead: null,
-            dirty: null,
-          }),
-        );
-      }
-      const error = `git status failed with exit code ${statusResult.code}${failureDetail(statusResult)}`;
-      return names.map((name) =>
-        buildCheck(name, {
-          status: "unknown",
-          repo: true,
-          behind: null,
-          ahead: null,
-          dirty: null,
-          error,
-        }),
-      );
-    }
-
-    const status = parseGitStatus(statusResult.stdout);
-    if (status.upstream === null) {
-      return names.map((name) =>
-        buildCheck(name, {
-          status: "unknown",
-          repo: true,
-          behind: null,
-          ahead: status.ahead,
-          dirty: status.dirty,
-          error: "git branch has no upstream",
-        }),
-      );
-    }
-
-    const checkStatus: BuildCheck["status"] = status.behind > 0 ? "update_available" : "ok";
-    return names.map((name) =>
-      buildCheck(name, {
-        status: checkStatus,
-        repo: true,
-        behind: status.behind,
-        ahead: status.ahead,
-        dirty: status.dirty,
-      }),
-    );
-  } catch (error) {
-    if (ctx.signal.aborted) {
-      throw error;
-    }
-    const message = errorText(error);
-    return names.map((name) =>
-      buildCheck(name, {
-        status: "unknown",
-        repo: true,
-        behind: null,
-        ahead: null,
-        dirty: null,
-        error: message,
-      }),
-    );
-  }
-}
-
-function aggregateStatus(
-  imageStatus: "ok" | "update_available" | "unknown",
-  builds: BuildCheck[],
-): ServiceStatus {
-  if (
-    imageStatus === "update_available" ||
-    builds.some((build) => build.status === "update_available")
-  ) {
+  if (statuses.includes("update_available")) {
     return "update_available";
   }
-  if (imageStatus === "unknown" || builds.some((build) => build.status === "unknown")) {
+  if (statuses.includes("unknown")) {
     return "unknown";
   }
+
   return "ok";
 }
 
-/**
- * Checks a Compose project: reads its effective config, compares every image
- * digest against the registry for the server architecture, and checks
- * git-behind for build services. Registry failures produce `unknown`, never a
- * false "no updates".
- */
-export async function checkCompose(
-  ctx: ExecContext,
-  service: ComposeService,
-): Promise<CheckResult> {
-  const config = service.config;
-  const command = composeConfigCommand(config);
-
-  let result: ExecResult;
-  try {
-    result = await runUpdaterCommand(ctx, command);
-  } catch (error) {
-    if (ctx.signal.aborted) {
-      throw error;
-    }
-    return configError(errorText(error));
-  }
-
-  if (result.code !== 0) {
-    return configError(
-      `docker compose config failed with exit code ${result.code}${failureDetail(result)}`,
-    );
-  }
-
-  let images: string[];
-  try {
-    const parsed = parseComposeConfig(result.stdout);
-    images = [
-      ...new Set(
-        parsed.services.map((entry) => entry.image?.trim() ?? "").filter((image) => image !== ""),
-      ),
-    ];
-  } catch (error) {
-    return configError(errorText(error));
-  }
-
-  const imageResult = await inspectImages(ctx, images);
-  const buildResults = await checkBuildServices(ctx, config);
-  const status = aggregateStatus(imageResult.status, buildResults);
-
-  return {
-    status,
-    currentVersion: null,
-    availableVersion: null,
-    updateAvailable: status === "update_available",
-    details: {
-      arch: imageResult.arch,
-      images: imageResult.images,
-      buildServices: buildResults,
-    },
-  };
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
 }
 
-/**
- * Returns the exact, quoted commands an update would run. Git steps are only
- * included when the project has build services, matching apply semantics.
- */
-function composeApplySteps(service: ComposeService): ApplyStep[] {
-  const config = service.config;
-  const base = composeBaseCommand(config);
-  const workdir = assertSafeAbsolutePath(config.workdir, "compose workdir");
-  const steps: ApplyStep[] = [];
-
-  if (config.buildServices.length > 0) {
-    steps.push({
-      role: "check-dirty",
-      label: "Check working tree",
-      command: `git -C ${shellQuote(workdir)} status --porcelain=v1`,
-    });
-    steps.push({
-      role: "git-pull",
-      label: "Pull source",
-      command: `git -C ${shellQuote(workdir)} pull --ff-only`,
-    });
-  }
-
-  steps.push({ role: "pull-images", label: "Pull images", command: `${base} pull` });
-  if (config.buildServices.length > 0) {
-    steps.push({ role: "build", label: "Build services", command: `${base} build` });
-  }
-  steps.push({ role: "up", label: "Recreate containers", command: `${base} up -d` });
-  steps.push({
-    role: "status",
-    label: "Show container status",
-    command: `${base} ps --format json`,
-  });
-
-  return steps;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Returns the exact, quoted commands an update would run. */
-export function previewCompose(service: ComposeService): CommandPreview[] {
-  return previewOf(composeApplySteps(service));
-}
-
-/**
- * Applies a Compose update. Source, image and build failures stop the sequence
- * before containers are recreated; the final `ps` probe is informational.
- */
-export async function applyCompose(
-  ctx: ExecContext,
-  service: ComposeService,
-  log: LogSink,
-): Promise<ApplyResult> {
-  assertComposeService(service);
-  const allSteps = composeApplySteps(service);
-
-  let steps: ApplyStep[] = allSteps;
-  if (service.config.buildServices.length > 0) {
-    const workdir = assertSafeAbsolutePath(service.config.workdir, "compose workdir");
-    let repo = true;
-    try {
-      repo = await isGitRepository(ctx, workdir);
-    } catch (error) {
-      if (ctx.signal.aborted) {
-        throw error;
-      }
-      // Keep the git steps on transport failure so the error still surfaces.
-      repo = true;
-    }
-    if (!repo) {
-      log.info("Working directory is not a git repository; skipping git pull");
-      steps = allSteps.filter(
-        (step) => step.role !== "check-dirty" && step.role !== "git-pull",
-      );
-    }
-  }
-
-  try {
-    return await runApplyPlan(ctx, log, steps, (step, result) => {
-      switch (step.role) {
-        case "check-dirty":
-          return applyFailure("COMMAND_FAILED", commandFailure("git status", result), {
-            command: step.command,
-          });
-        case "git-pull":
-          return isDiverged(result)
-            ? applyFailure("GIT_DIVERGED", commandFailure("git pull", result), {
-                command: step.command,
-              })
-            : applyFailure("GIT_PULL_FAILED", commandFailure("git pull", result), {
-                command: step.command,
-              });
-        case "pull-images":
-          return applyFailure(
-            "COMPOSE_PULL_FAILED",
-            commandFailure("docker compose pull", result),
-            {
-              command: step.command,
-            },
-          );
-        case "build":
-          return applyFailure("BUILD_FAILED", commandFailure("docker compose build", result), {
-            command: step.command,
-          });
-        case "up":
-          return applyFailure("COMPOSE_UP_FAILED", commandFailure("docker compose up", result), {
-            command: step.command,
-          });
-        default:
-          return applyFailure("COMMAND_FAILED", commandFailure("compose command", result), {
-            command: step.command,
-          });
-      }
-    });
-  } catch (error) {
-    if (ctx.signal.aborted) {
-      throw error;
-    }
-    return applyFailure(errorCodeOf(error), errorText(error), {});
-  }
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

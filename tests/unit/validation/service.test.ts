@@ -1,120 +1,184 @@
 import { describe, expect, it } from "vitest";
-
-import { parseServiceConfig, serviceConfigSchema } from "@/lib/domain/service-config";
 import {
-  bulkActionSchema,
-  serviceNameSchema,
+  BULK_MAX_IDS,
+  bulkServiceSchema,
+  serviceApplySchema,
+  serviceConfigSchema,
   servicePatchSchema,
   serviceStateSchema,
+  unsavedServicePreviewSchema,
 } from "@/lib/validation/service";
 
-describe("service config validation", () => {
-  it("rejects a git repository path that is not absolute", () => {
+const HASH = "a".repeat(64);
+
+const GIT = {
+  repoPath: "/srv/repo",
+  branch: "main",
+  remote: "origin",
+  buildCommand: "npm run build",
+  restartCommand: "sudo -n systemctl restart 'api.service'",
+  restartKind: "systemd",
+  systemdUnit: "api.service",
+  composeProject: null,
+};
+
+const COMPOSE = {
+  projectName: "web",
+  configFiles: ["/srv/web/compose.yml"],
+  workdir: "/srv/web",
+  buildServices: ["api"],
+};
+
+function ids(count: number): string[] {
+  return Array.from({ length: count }, (_, index) => `service-${index}`);
+}
+
+describe("serviceConfigSchema", () => {
+  it("rejects a relative git repository path", () => {
     expect(serviceConfigSchema("git").safeParse({ repoPath: "relative" }).success).toBe(false);
-    expect(serviceConfigSchema("git").safeParse({ repoPath: "/srv/app" }).success).toBe(true);
+    expect(serviceConfigSchema("git").safeParse(GIT).success).toBe(true);
   });
 
-  it("rejects compose paths that are relative or traverse upwards", () => {
-    const valid = {
-      projectName: "shop",
-      configFiles: ["/srv/shop/compose.yaml"],
-      workdir: "/srv/shop",
-      buildServices: [],
-    };
-
-    expect(serviceConfigSchema("compose").safeParse(valid).success).toBe(true);
+  it("validates every service type independently", () => {
+    expect(serviceConfigSchema("compose").safeParse(COMPOSE).success).toBe(true);
     expect(
-      serviceConfigSchema("compose").safeParse({ ...valid, configFiles: ["compose.yaml"] }).success,
+      serviceConfigSchema("compose").safeParse({ ...COMPOSE, workdir: "relative" }).success,
     ).toBe(false);
-    expect(
-      serviceConfigSchema("compose").safeParse({
-        ...valid,
-        configFiles: ["/srv/../etc/compose.yaml"],
-      }).success,
-    ).toBe(false);
-    expect(serviceConfigSchema("compose").safeParse({ ...valid, workdir: "shop" }).success).toBe(
+    expect(serviceConfigSchema("compose").safeParse({ ...COMPOSE, configFiles: [] }).success).toBe(
       false,
     );
-  });
 
-  it("rejects empty identifiers for systemd and containers", () => {
-    expect(serviceConfigSchema("systemd").safeParse({ unit: "" }).success).toBe(false);
     expect(
-      serviceConfigSchema("container").safeParse({ containerName: "web", image: "" }).success,
+      serviceConfigSchema("systemd").safeParse({
+        unit: "api.service",
+        repoPath: null,
+        updateCommand: null,
+      }).success,
+    ).toBe(true);
+    expect(
+      serviceConfigSchema("systemd").safeParse({ unit: "", repoPath: null, updateCommand: null })
+        .success,
+    ).toBe(false);
+
+    expect(
+      serviceConfigSchema("container").safeParse({ containerName: "web", image: "nginx:latest" })
+        .success,
+    ).toBe(true);
+    expect(
+      serviceConfigSchema("container").safeParse({ containerName: "", image: "nginx:latest" })
+        .success,
     ).toBe(false);
   });
 
-  it("applies existing defaults when a config is parsed", () => {
-    expect(parseServiceConfig("git", { repoPath: "/srv/app" })).toMatchObject({
-      repoPath: "/srv/app",
-      branch: null,
-      restartKind: null,
-    });
+  it("rejects unknown fields in a stored type config", () => {
+    expect(serviceConfigSchema("git").safeParse({ ...GIT, extra: true }).success).toBe(false);
   });
 });
 
-describe("service name and patch schemas", () => {
-  it("trims and limits service names", () => {
-    expect(serviceNameSchema.safeParse("  api  ").success).toBe(true);
-    expect(serviceNameSchema.safeParse("").success).toBe(false);
-    expect(serviceNameSchema.safeParse("   ").success).toBe(false);
-    expect(serviceNameSchema.safeParse("x".repeat(100)).success).toBe(true);
-    expect(serviceNameSchema.safeParse("x".repeat(101)).success).toBe(false);
-  });
-
-  it("accepts a name, a config or both but nothing else", () => {
+describe("servicePatchSchema", () => {
+  it("accepts a name, a generic config object, or both", () => {
     expect(servicePatchSchema.safeParse({ name: "renamed" }).success).toBe(true);
-    expect(servicePatchSchema.safeParse({ config: { repoPath: "/srv/app" } }).success).toBe(true);
-    expect(servicePatchSchema.safeParse({ name: "renamed", config: {} }).success).toBe(true);
+    expect(servicePatchSchema.safeParse({ config: GIT }).success).toBe(true);
+    expect(servicePatchSchema.safeParse({ name: "renamed", config: COMPOSE }).success).toBe(true);
+  });
+
+  it("requires at least one editable field", () => {
     expect(servicePatchSchema.safeParse({}).success).toBe(false);
-    expect(servicePatchSchema.safeParse({ name: "renamed", state: "enabled" }).success).toBe(false);
   });
 
-  it("does not validate config shape without the service type", () => {
-    // The route validates through serviceConfigSchema(type); the body only
-    // guarantees that whatever config is sent is preserved for validation.
-    expect(servicePatchSchema.safeParse({ config: { repoPath: "relative" } }).success).toBe(true);
-  });
-});
-
-describe("service state schema", () => {
-  it("allows only administrator-owned states", () => {
-    for (const state of ["enabled", "disabled", "ignored"] as const) {
-      expect(serviceStateSchema.safeParse({ state }).success, state).toBe(true);
-    }
-
-    for (const state of ["discovered", "missing", "unknown"]) {
-      expect(serviceStateSchema.safeParse({ state }).success, state).toBe(false);
-    }
+  it("rejects empty names, control characters, unknown fields and non-object configs", () => {
+    expect(servicePatchSchema.safeParse({ name: "   " }).success).toBe(false);
+    expect(servicePatchSchema.safeParse({ name: "bad\nname" }).success).toBe(false);
+    expect(servicePatchSchema.safeParse({ name: "x", extra: true }).success).toBe(false);
+    expect(servicePatchSchema.safeParse({ config: "not-an-object" }).success).toBe(false);
+    expect(servicePatchSchema.safeParse({ config: [] }).success).toBe(false);
   });
 });
 
-describe("bulk action schema", () => {
-  it("accepts check and apply for up to 100 ids", () => {
-    expect(bulkActionSchema.safeParse({ action: "check", ids: ["a", "b"] }).success).toBe(true);
+describe("serviceStateSchema", () => {
+  it("accepts user-managed states and rejects discovery-only missing", () => {
+    for (const state of ["discovered", "enabled", "disabled", "ignored"]) {
+      expect(serviceStateSchema.safeParse({ state }).success).toBe(true);
+    }
+    expect(serviceStateSchema.safeParse({ state: "missing" }).success).toBe(false);
+    expect(serviceStateSchema.safeParse({ state: "bogus" }).success).toBe(false);
+    expect(serviceStateSchema.safeParse({ state: "enabled", extra: true }).success).toBe(false);
+  });
+});
+
+describe("existing preview and apply schemas", () => {
+  it("still accept the documented unsaved preview and apply payloads", () => {
+    expect(unsavedServicePreviewSchema.safeParse({ serviceId: "svc-1", config: GIT }).success).toBe(
+      true,
+    );
     expect(
-      bulkActionSchema.safeParse({
+      serviceApplySchema.safeParse({ serviceUpdatedAt: 1_000, commandPlanHash: HASH }).success,
+    ).toBe(true);
+    expect(
+      serviceApplySchema.safeParse({ serviceUpdatedAt: -1, commandPlanHash: HASH }).success,
+    ).toBe(false);
+  });
+});
+
+describe("bulkServiceSchema", () => {
+  it("accepts check batches up to the 100-id limit", () => {
+    expect(BULK_MAX_IDS).toBe(100);
+    expect(bulkServiceSchema.safeParse({ action: "check", ids: ids(100) }).success).toBe(true);
+    expect(bulkServiceSchema.safeParse({ action: "check", ids: ids(101) }).success).toBe(false);
+    expect(bulkServiceSchema.safeParse({ action: "check", ids: [] }).success).toBe(false);
+  });
+
+  it("requires unique request and confirmation ids", () => {
+    expect(bulkServiceSchema.safeParse({ action: "check", ids: ["a", "a"] }).success).toBe(false);
+    expect(
+      bulkServiceSchema.safeParse({
         action: "apply",
-        ids: Array.from({ length: 100 }, (_, index) => `service-${index}`),
+        ids: ["a"],
+        confirmations: [
+          { id: "a", serviceUpdatedAt: 1, commandPlanHash: HASH },
+          { id: "a", serviceUpdatedAt: 1, commandPlanHash: HASH },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      bulkServiceSchema.safeParse({
+        action: "apply",
+        ids: ["a"],
+        confirmations: [{ id: "other", serviceUpdatedAt: 1, commandPlanHash: HASH }],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("accepts apply requests with or without confirmations for per-item handling", () => {
+    expect(bulkServiceSchema.safeParse({ action: "apply", ids: ["a"] }).success).toBe(true);
+    expect(
+      bulkServiceSchema.safeParse({
+        action: "apply",
+        ids: ["a"],
+        confirmations: [{ id: "a", serviceUpdatedAt: 1, commandPlanHash: HASH }],
       }).success,
     ).toBe(true);
   });
 
-  it("rejects empty ids, more than 100 ids and unknown actions", () => {
-    expect(bulkActionSchema.safeParse({ action: "check", ids: [] }).success).toBe(false);
+  it("rejects bad hashes, negative versions and unknown fields", () => {
+    const confirmation = { id: "a", serviceUpdatedAt: 1, commandPlanHash: HASH };
     expect(
-      bulkActionSchema.safeParse({
-        action: "check",
-        ids: Array.from({ length: 101 }, (_, index) => `service-${index}`),
+      bulkServiceSchema.safeParse({
+        action: "apply",
+        ids: ["a"],
+        confirmations: [{ ...confirmation, commandPlanHash: "not-a-hash" }],
       }).success,
     ).toBe(false);
-    expect(bulkActionSchema.safeParse({ action: "scan", ids: ["a"] }).success).toBe(false);
-    expect(bulkActionSchema.safeParse({ action: "check", ids: [""] }).success).toBe(false);
-  });
-
-  it("rejects unknown body fields", () => {
-    expect(bulkActionSchema.safeParse({ action: "check", ids: ["a"], force: true }).success).toBe(
+    expect(
+      bulkServiceSchema.safeParse({
+        action: "apply",
+        ids: ["a"],
+        confirmations: [{ ...confirmation, serviceUpdatedAt: -1 }],
+      }).success,
+    ).toBe(false);
+    expect(bulkServiceSchema.safeParse({ action: "check", ids: ["a"], extra: true }).success).toBe(
       false,
     );
+    expect(bulkServiceSchema.safeParse({ action: "delete", ids: ["a"] }).success).toBe(false);
   });
 });
