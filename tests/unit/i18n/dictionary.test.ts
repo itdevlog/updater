@@ -43,6 +43,7 @@ describe("translation dictionaries", () => {
     expect(NAVIGATION.map((item) => item.href)).toEqual([
       "/",
       "/servers",
+      "/keys",
       "/services",
       "/jobs",
       "/settings",
@@ -50,6 +51,7 @@ describe("translation dictionaries", () => {
     expect(NAVIGATION.map((item) => item.key)).toEqual([
       "nav.overview",
       "nav.servers",
+      "nav.keys",
       "nav.services",
       "nav.jobs",
       "nav.settings",

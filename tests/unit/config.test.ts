@@ -67,6 +67,22 @@ describe("loadEnv", () => {
     expect(() => loadEnv({ ...VALID, SESSION_SECRET: "short" })).toThrow(/SESSION_SECRET/);
   });
 
+  it("falls back to SESSION_SECRET for key encryption when KEY_ENCRYPTION_SECRET is absent or empty", () => {
+    expect(loadEnv(VALID).keyEncryptionSecret).toBe(VALID.SESSION_SECRET);
+    expect(loadEnv({ ...VALID, KEY_ENCRYPTION_SECRET: "" }).keyEncryptionSecret).toBe(
+      VALID.SESSION_SECRET,
+    );
+  });
+
+  it("accepts a dedicated KEY_ENCRYPTION_SECRET of at least 32 characters", () => {
+    const secret = "k".repeat(32);
+
+    expect(loadEnv({ ...VALID, KEY_ENCRYPTION_SECRET: secret }).keyEncryptionSecret).toBe(secret);
+    expect(() => loadEnv({ ...VALID, KEY_ENCRYPTION_SECRET: "short" })).toThrow(
+      /KEY_ENCRYPTION_SECRET/,
+    );
+  });
+
   it("requires absolute, normalized paths", () => {
     expect(() => loadEnv({ ...VALID, DATABASE_PATH: "data/updater.db" })).toThrow(/DATABASE_PATH/);
     expect(() => loadEnv({ ...VALID, KEYS_DIR: "/app/../keys" })).toThrow(/KEYS_DIR/);

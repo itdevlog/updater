@@ -13,6 +13,7 @@ services:
       # `:?` fails closed when the variable is unset or empty.
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required and must not be empty}
       SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required and must not be empty}
+      KEY_ENCRYPTION_SECRET: ${KEY_ENCRYPTION_SECRET:-}
       DATABASE_PATH: /app/data/updater.db
       KEYS_DIR: /app/keys
       MIGRATIONS_DIR: /app/drizzle
@@ -22,7 +23,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       - ./data:/app/data
-      - ./keys:/app/keys:ro
+      - ./keys:/app/keys
     security_opt:
       - no-new-privileges:true
     healthcheck:

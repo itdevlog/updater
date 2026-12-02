@@ -142,6 +142,67 @@ describe("apiHandler", () => {
     expect(validBodyInvalidQuery.status).toBe(400);
   });
 
+  it("rejects a request body above the configured byte limit before parsing", async () => {
+    const handler = vi.fn(async () => jsonOk({ ok: true }));
+    const guarded = apiHandler(
+      { body: z.object({ value: z.string() }), maxBodyBytes: 64 },
+      handler,
+    );
+    const response = await guarded(
+      authenticatedRequest("http://updater.local/api/test", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "http://updater.local" },
+        body: JSON.stringify({ value: "a".repeat(128) }),
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    expect((await response.json()) as { error: { code: string } }).toMatchObject({
+      error: { code: "VALIDATION_ERROR" },
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("enforces maxBodyBytes at the exact UTF-8 byte boundary", async () => {
+    const body = JSON.stringify({ value: "a".repeat(32) });
+    const limit = Buffer.byteLength(body);
+    const handler = vi.fn(async () => jsonOk({ ok: true }));
+
+    const accepted = apiHandler(
+      { body: z.object({ value: z.string() }), maxBodyBytes: limit },
+      handler,
+    );
+    const acceptedResponse = await accepted(
+      authenticatedRequest("http://updater.local/api/test", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "http://updater.local" },
+        body,
+      }),
+    );
+
+    expect(acceptedResponse.status).toBe(200);
+    expect(handler).toHaveBeenCalledOnce();
+
+    const rejectedHandler = vi.fn(async () => jsonOk({ ok: true }));
+    const rejected = apiHandler(
+      { body: z.object({ value: z.string() }), maxBodyBytes: limit - 1 },
+      rejectedHandler,
+    );
+    const rejectedResponse = await rejected(
+      authenticatedRequest("http://updater.local/api/test", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "http://updater.local" },
+        body,
+      }),
+    );
+
+    expect(rejectedResponse.status).toBe(400);
+    expect(await rejectedResponse.json()).toMatchObject({
+      error: { code: "VALIDATION_ERROR", message: "Request body is too large" },
+    });
+    expect(rejectedHandler).not.toHaveBeenCalled();
+  });
+
   it("enforces a supplied rate limiter", async () => {
     let now = 1_000;
     const limiter = new LoginRateLimiter(1, 60_000, () => now);

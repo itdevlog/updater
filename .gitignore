@@ -11,7 +11,7 @@ next-env.d.ts
 !.env.example
 
 data/
-keys/
+/keys/
 *.db
 *.db-wal
 *.db-shm

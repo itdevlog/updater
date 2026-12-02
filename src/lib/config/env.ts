@@ -8,6 +8,8 @@ export type LogLevel = (typeof LOG_LEVELS)[number];
 export interface AppEnv {
   adminPassword: string;
   sessionSecret: string;
+  /** AES-256-GCM key material for SSH passphrases; falls back to sessionSecret. */
+  keyEncryptionSecret: string;
   databasePath: string;
   keysDir: string;
   timezone: string;
@@ -28,6 +30,7 @@ export function loadEnv(source: EnvSource = process.env): AppEnv {
   return {
     adminPassword,
     sessionSecret,
+    keyEncryptionSecret: keyEncryptionSecret(source) ?? sessionSecret,
     databasePath: assertSafeAbsolutePath(
       source.DATABASE_PATH ?? "/app/data/updater.db",
       "DATABASE_PATH",
@@ -53,6 +56,24 @@ function required(source: EnvSource, name: string, minimumLength: number): strin
   }
   if (value.length < minimumLength) {
     throw configError(`${name} must be at least ${minimumLength} characters`);
+  }
+
+  return value;
+}
+
+/**
+ * Optional dedicated secret for SSH passphrase encryption. An empty value is
+ * treated as absent so the documented `SESSION_SECRET` fallback still applies
+ * when Compose forwards an empty `.env` entry.
+ */
+function keyEncryptionSecret(source: EnvSource): string | undefined {
+  const value = source.KEY_ENCRYPTION_SECRET;
+
+  if (value === undefined || value.length === 0) {
+    return undefined;
+  }
+  if (value.length < 32) {
+    throw configError("KEY_ENCRYPTION_SECRET must be at least 32 characters");
   }
 
   return value;

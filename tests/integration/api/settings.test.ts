@@ -151,6 +151,7 @@ describe("settings API", () => {
       logMaxBytes: 2_048,
       locale: "en",
       timezone: "Europe/Moscow",
+      scanNetworks: [{ cidr: "192.168.1.0/24", port: 22 }],
     };
 
     const response = await patchSettingsRoute(patchRequest(all));
@@ -159,6 +160,58 @@ describe("settings API", () => {
     expect(await response.json()).toEqual(all);
     expect(getSettings(db)).toEqual(all);
     expect(await (await getSettingsRoute(request("/api/settings"))).json()).toEqual(all);
+  });
+
+  it("normalizes and persists scan networks from form text", async () => {
+    const response = await patchSettingsRoute(
+      patchRequest({ scanNetworks: "192.168.1.42/24\n\n10.10.0.0/24 2222\n169.254.0.0/24" }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      scanNetworks: [
+        { cidr: "192.168.1.0/24", port: 22 },
+        { cidr: "10.10.0.0/24", port: 2222 },
+        { cidr: "169.254.0.0/24", port: 22 },
+      ],
+    });
+    expect(getSettings(db).scanNetworks).toEqual([
+      { cidr: "192.168.1.0/24", port: 22 },
+      { cidr: "10.10.0.0/24", port: 2222 },
+      { cidr: "169.254.0.0/24", port: 22 },
+    ]);
+
+    const read = await getSettingsRoute(request("/api/settings"));
+    expect(await read.json()).toMatchObject({
+      scanNetworks: [
+        { cidr: "192.168.1.0/24", port: 22 },
+        { cidr: "10.10.0.0/24", port: 2222 },
+        { cidr: "169.254.0.0/24", port: 22 },
+      ],
+    });
+  });
+
+  it.each([
+    ["a public range", [{ cidr: "8.8.8.0/24", port: 22 }]],
+    ["a network wider than /24", [{ cidr: "192.168.0.0/23", port: 22 }]],
+    ["an invalid port", [{ cidr: "192.168.0.0/24", port: 0 }]],
+    [
+      "duplicate normalized pairs",
+      [
+        { cidr: "192.168.1.1/24", port: 22 },
+        { cidr: "192.168.1.2/24", port: 22 },
+      ],
+    ],
+    [
+      "more than eight networks",
+      Array.from({ length: 9 }, (_, index) => ({ cidr: `192.168.${index}.0/24`, port: 22 })),
+    ],
+  ])("rejects invalid scan networks atomically: %s", async (_label, scanNetworks) => {
+    const response = await patchSettingsRoute(patchRequest({ globalConcurrency: 9, scanNetworks }));
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+    expect(getSettings(db)).toEqual(DEFAULT_SETTINGS);
   });
 
   it("sets the locale cookie on PATCH and wins over a stale cookie immediately", async () => {

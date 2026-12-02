@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,7 +14,17 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import type { ScanNetwork } from "@/lib/domain/settings";
 import { useI18n } from "@/lib/i18n/client";
+import {
+  MANUAL_TAB,
+  NETWORK_TAB,
+  scanTargetLabel,
+  selectScannedHost,
+  serverFormShowsScanTab,
+  type ServerFormTab,
+} from "@/lib/servers/scan-ui";
 import type { KeyFileDto, ServerDto } from "@/lib/servers/types";
 import { serverAfterPatchConfirm } from "@/lib/servers/ui-state";
 import { FingerprintDialog } from "./FingerprintDialog";
@@ -22,12 +33,20 @@ export interface ServerFormDialogProps {
   open: boolean;
   server: ServerDto | null;
   keys: KeyFileDto[];
+  scanNetworks: ScanNetwork[];
   onOpenChange: (open: boolean) => void;
   onSaved: (server: ServerDto) => void;
   onServerChange: (server: ServerDto) => void;
 }
 
 type PendingState = "idle" | "probe" | "save";
+
+interface ScanResultState {
+  port: number;
+  hosts: string[];
+  scanned: number;
+  durationMs: number;
+}
 
 interface ApiErrorBody {
   error?: { code?: string };
@@ -37,6 +56,7 @@ export function ServerFormDialog({
   open,
   server,
   keys,
+  scanNetworks,
   onOpenChange,
   onSaved,
   onServerChange,
@@ -57,10 +77,18 @@ export function ServerFormDialog({
   );
   const [verified, setVerified] = useState(false);
   const [mismatch, setMismatch] = useState(false);
+  const [tab, setTab] = useState<ServerFormTab>(MANUAL_TAB);
+  const [scanTargetValue, setScanTargetValue] = useState(
+    scanNetworks[0] === undefined ? "" : scanTargetLabel(scanNetworks[0]),
+  );
+  const [scanning, setScanning] = useState(false);
+  const [scanErrorKey, setScanErrorKey] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<ScanResultState | null>(null);
 
   const port = Number(portText);
   const identityChanged = server !== null && (host.trim() !== server.host || port !== server.port);
   const keyOptions = uniqueKeyNames(keys, server?.keyFile);
+  const showsScanTab = serverFormShowsScanTab(server);
 
   function validate(): boolean {
     if (name.trim().length === 0 || host.trim().length === 0 || username.trim().length === 0) {
@@ -278,6 +306,264 @@ export function ServerFormDialog({
     setErrorKey(code === undefined ? "servers.form.error" : `errors.${code}`);
   }
 
+  async function runScan() {
+    const target = scanNetworks.find((network) => scanTargetLabel(network) === scanTargetValue);
+
+    if (target === undefined || scanning) {
+      return;
+    }
+
+    setScanning(true);
+    setScanErrorKey(null);
+    setScanResult(null);
+
+    try {
+      const response = await fetch("/api/network/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(target),
+      });
+
+      if (!response.ok) {
+        const code = await readErrorCode(response);
+        setScanErrorKey(code === undefined ? "servers.scan.error" : `errors.${code}`);
+        return;
+      }
+
+      const data = (await response.json()) as ScanResultState;
+      setScanResult({
+        port: data.port,
+        hosts: Array.isArray(data.hosts) ? data.hosts : [],
+        scanned: data.scanned,
+        durationMs: data.durationMs,
+      });
+    } catch {
+      setScanErrorKey("servers.scan.error");
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  function chooseScannedHost(host: string, candidatePort: number) {
+    const selected = selectScannedHost({ name }, { host, port: candidatePort });
+
+    setName(selected.name);
+    setHost(selected.host);
+    setPortText(String(selected.port));
+    setTab(selected.tab);
+    setErrorKey(null);
+    setScanErrorKey(null);
+    setFingerprint(null);
+    setVerified(false);
+    setMismatch(false);
+    setFingerprintOpen(false);
+  }
+
+  const manualFields = (
+    <div className="space-y-3">
+      <div className="space-y-2">
+        <Label htmlFor="server-name">{t("servers.form.name")}</Label>
+        <Input
+          autoFocus
+          disabled={pending !== "idle"}
+          id="server-name"
+          maxLength={100}
+          onChange={(event) => setName(event.target.value)}
+          required
+          value={name}
+        />
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-[1fr_7rem]">
+        <div className="space-y-2">
+          <Label htmlFor="server-host">{t("servers.form.host")}</Label>
+          <Input
+            autoComplete="off"
+            disabled={pending !== "idle"}
+            id="server-host"
+            onChange={(event) => setHost(event.target.value)}
+            required
+            spellCheck={false}
+            value={host}
+          />
+        </div>
+        <div className="space-y-2">
+          <Label htmlFor="server-port">{t("servers.form.port")}</Label>
+          <Input
+            disabled={pending !== "idle"}
+            id="server-port"
+            inputMode="numeric"
+            max={65_535}
+            min={1}
+            onChange={(event) => setPortText(event.target.value)}
+            required
+            type="number"
+            value={portText}
+          />
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <Label htmlFor="server-username">{t("servers.form.username")}</Label>
+        <Input
+          autoComplete="username"
+          disabled={pending !== "idle"}
+          id="server-username"
+          onChange={(event) => setUsername(event.target.value)}
+          required
+          spellCheck={false}
+          value={username}
+        />
+      </div>
+
+      <div className="space-y-2">
+        <Label htmlFor="server-key">{t("servers.form.keyFile")}</Label>
+        <select
+          className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3 disabled:opacity-50"
+          disabled={pending !== "idle" || keyOptions.length === 0}
+          id="server-key"
+          onChange={(event) => setKeyFile(event.target.value)}
+          required
+          value={keyFile}
+        >
+          {keyOptions.length === 0 && (
+            <option value="">{t("servers.form.keyFilePlaceholder")}</option>
+          )}
+          {keyOptions.map((key) => (
+            <option key={key} value={key}>
+              {key}
+            </option>
+          ))}
+        </select>
+        {keyOptions.length === 0 && (
+          <p className="text-muted-foreground text-xs">
+            {t("servers.form.noKeys")}{" "}
+            <Link className="text-foreground underline underline-offset-4" href="/keys">
+              {t("servers.form.manageKeys")}
+            </Link>
+          </p>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <Label htmlFor="server-tags">{t("servers.form.tags")}</Label>
+        <Input
+          disabled={pending !== "idle"}
+          id="server-tags"
+          onChange={(event) => setTagsText(event.target.value)}
+          placeholder={t("servers.form.tagsHint")}
+          value={tagsText}
+        />
+      </div>
+
+      {server !== null && identityChanged && (
+        <Alert>
+          <AlertDescription>{t("servers.form.identityHint")}</AlertDescription>
+        </Alert>
+      )}
+
+      {server !== null && !identityChanged && (
+        <p className="text-muted-foreground text-xs">{t("servers.form.rotateHint")}</p>
+      )}
+
+      {errorKey !== null && (
+        <Alert variant="destructive">
+          <AlertDescription>{t(errorKey)}</AlertDescription>
+        </Alert>
+      )}
+    </div>
+  );
+
+  const scanPanel = (
+    <div className="space-y-3">
+      {scanNetworks.length === 0 ? (
+        <p className="text-muted-foreground text-sm">
+          {t("servers.scan.empty")}{" "}
+          <Link className="text-foreground underline underline-offset-4" href="/settings">
+            {t("servers.scan.configure")}
+          </Link>
+        </p>
+      ) : (
+        <>
+          <div className="space-y-2">
+            <Label htmlFor="server-scan-network">{t("servers.scan.selectLabel")}</Label>
+            <select
+              className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3 disabled:opacity-50"
+              disabled={scanning}
+              id="server-scan-network"
+              onChange={(event) => {
+                setScanTargetValue(event.target.value);
+                setScanErrorKey(null);
+                setScanResult(null);
+              }}
+              value={scanTargetValue}
+            >
+              {scanNetworks.map((network) => {
+                const label = scanTargetLabel(network);
+
+                return (
+                  <option key={label} value={label}>
+                    {label}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          <Button
+            disabled={scanning || scanTargetValue.length === 0}
+            onClick={runScan}
+            type="button"
+          >
+            {scanning ? t("servers.scan.scanning") : t("servers.scan.start")}
+          </Button>
+
+          {scanErrorKey !== null && (
+            <Alert variant="destructive">
+              <AlertDescription>{t(scanErrorKey)}</AlertDescription>
+            </Alert>
+          )}
+
+          {scanResult !== null && (
+            <div className="space-y-2">
+              {scanResult.hosts.length === 0 ? (
+                <p className="text-muted-foreground text-sm">{t("servers.scan.emptyResult")}</p>
+              ) : (
+                <>
+                  <p className="text-sm font-medium">{t("servers.scan.results")}</p>
+                  <ul className="space-y-1">
+                    {scanResult.hosts.map((candidateHost) => (
+                      <li
+                        className="flex items-center justify-between gap-2 rounded-lg border px-2 py-1"
+                        key={candidateHost}
+                      >
+                        <span className="font-mono text-xs">
+                          {candidateHost}:{scanResult.port}
+                        </span>
+                        <Button
+                          aria-label={t("servers.scan.selectHost", {
+                            host: candidateHost,
+                            port: scanResult.port,
+                          })}
+                          onClick={() => chooseScannedHost(candidateHost, scanResult.port)}
+                          size="sm"
+                          type="button"
+                          variant="outline"
+                        >
+                          {t("servers.scan.select")}
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
@@ -289,113 +575,21 @@ export function ServerFormDialog({
             <DialogDescription>{t("servers.dialog.description")}</DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-3">
-            <div className="space-y-2">
-              <Label htmlFor="server-name">{t("servers.form.name")}</Label>
-              <Input
-                autoFocus
-                disabled={pending !== "idle"}
-                id="server-name"
-                maxLength={100}
-                onChange={(event) => setName(event.target.value)}
-                required
-                value={name}
-              />
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-[1fr_7rem]">
-              <div className="space-y-2">
-                <Label htmlFor="server-host">{t("servers.form.host")}</Label>
-                <Input
-                  autoComplete="off"
-                  disabled={pending !== "idle"}
-                  id="server-host"
-                  onChange={(event) => setHost(event.target.value)}
-                  required
-                  spellCheck={false}
-                  value={host}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="server-port">{t("servers.form.port")}</Label>
-                <Input
-                  disabled={pending !== "idle"}
-                  id="server-port"
-                  inputMode="numeric"
-                  max={65_535}
-                  min={1}
-                  onChange={(event) => setPortText(event.target.value)}
-                  required
-                  type="number"
-                  value={portText}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="server-username">{t("servers.form.username")}</Label>
-              <Input
-                autoComplete="username"
-                disabled={pending !== "idle"}
-                id="server-username"
-                onChange={(event) => setUsername(event.target.value)}
-                required
-                spellCheck={false}
-                value={username}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="server-key">{t("servers.form.keyFile")}</Label>
-              <select
-                className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-8 w-full rounded-lg border px-2.5 text-sm outline-none focus-visible:ring-3 disabled:opacity-50"
-                disabled={pending !== "idle" || keyOptions.length === 0}
-                id="server-key"
-                onChange={(event) => setKeyFile(event.target.value)}
-                required
-                value={keyFile}
-              >
-                {keyOptions.length === 0 && (
-                  <option value="">{t("servers.form.keyFilePlaceholder")}</option>
-                )}
-                {keyOptions.map((key) => (
-                  <option key={key} value={key}>
-                    {key}
-                  </option>
-                ))}
-              </select>
-              {keyOptions.length === 0 && (
-                <p className="text-muted-foreground text-xs">{t("servers.form.noKeys")}</p>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="server-tags">{t("servers.form.tags")}</Label>
-              <Input
-                disabled={pending !== "idle"}
-                id="server-tags"
-                onChange={(event) => setTagsText(event.target.value)}
-                placeholder={t("servers.form.tagsHint")}
-                value={tagsText}
-              />
-            </div>
-
-            {server !== null && identityChanged && (
-              <Alert>
-                <AlertDescription>{t("servers.form.identityHint")}</AlertDescription>
-              </Alert>
-            )}
-
-            {server !== null && !identityChanged && (
-              <p className="text-muted-foreground text-xs">{t("servers.form.rotateHint")}</p>
-            )}
-
-            {errorKey !== null && (
-              <Alert variant="destructive">
-                <AlertDescription>{t(errorKey)}</AlertDescription>
-              </Alert>
-            )}
-          </div>
+          {showsScanTab ? (
+            <Tabs
+              onValueChange={(value) => setTab(value === NETWORK_TAB ? NETWORK_TAB : MANUAL_TAB)}
+              value={tab}
+            >
+              <TabsList aria-label={t("servers.scan.tabs")}>
+                <TabsTrigger value={MANUAL_TAB}>{t("servers.scan.tab.manual")}</TabsTrigger>
+                <TabsTrigger value={NETWORK_TAB}>{t("servers.scan.tab.network")}</TabsTrigger>
+              </TabsList>
+              <TabsContent value={MANUAL_TAB}>{manualFields}</TabsContent>
+              <TabsContent value={NETWORK_TAB}>{scanPanel}</TabsContent>
+            </Tabs>
+          ) : (
+            manualFields
+          )}
 
           <DialogFooter className="gap-2">
             <Button
@@ -416,13 +610,15 @@ export function ServerFormDialog({
                 {pending === "save" ? t("servers.form.saving") : t("servers.form.save")}
               </Button>
             )}
-            <Button
-              disabled={pending !== "idle" || keyOptions.length === 0}
-              onClick={probe}
-              type="button"
-            >
-              {pending === "probe" ? t("servers.form.probing") : t("servers.form.probe")}
-            </Button>
+            {(server !== null || tab === MANUAL_TAB) && (
+              <Button
+                disabled={pending !== "idle" || keyOptions.length === 0}
+                onClick={probe}
+                type="button"
+              >
+                {pending === "probe" ? t("servers.form.probing") : t("servers.form.probe")}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

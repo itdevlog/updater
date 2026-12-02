@@ -10,8 +10,10 @@ import type { ExecResult, LogSink } from "@/lib/ssh/types";
 import { startMockSshServer, type MockCommandResult } from "../../helpers/ssh-server";
 
 const USERNAME = "root";
+const ENCRYPTED_PASSPHRASE = "test-passphrase";
 let keysDir: string;
 let connectionInput: { host: string; username: string; keyFile: string };
+let encryptedKeyFile: string;
 
 beforeAll(() => {
   keysDir = fs.mkdtempSync(path.join(os.tmpdir(), "updater-ssh-keys-"));
@@ -33,6 +35,17 @@ beforeAll(() => {
   const keyPath = path.join(keysDir, "id_ed25519");
   fs.writeFileSync(keyPath, privateKey, { mode: 0o600 });
   fs.chmodSync(keyPath, 0o600);
+
+  encryptedKeyFile = "id_ed25519_encrypted";
+  const encryptedPath = path.join(keysDir, encryptedKeyFile);
+  const encrypted = utils.generateKeyPairSync("ed25519", {
+    passphrase: ENCRYPTED_PASSPHRASE,
+    cipher: "aes256-ctr",
+    rounds: 16,
+  }).private;
+  fs.writeFileSync(encryptedPath, encrypted, { mode: 0o600 });
+  fs.chmodSync(encryptedPath, 0o600);
+
   connectionInput = { host: "127.0.0.1", username: USERNAME, keyFile: "id_ed25519" };
 });
 
@@ -518,6 +531,90 @@ describe("SSH client", () => {
     } finally {
       await server.close();
       fs.rmSync(keyPath, { force: true });
+    }
+  });
+
+  it("connects with a stored passphrase for an encrypted key", async () => {
+    const server = await startMockSshServer({
+      handler: handlerFor(() => ({ stdout: "", code: 0 })),
+    });
+
+    try {
+      const connection = await connectServer(
+        {
+          ...connectionInput,
+          keyFile: encryptedKeyFile,
+          port: server.port,
+          hostKeyFingerprint: server.fingerprint,
+        },
+        {
+          keysDir,
+          keyPassphrase: (keyFile) =>
+            keyFile === encryptedKeyFile ? ENCRYPTED_PASSPHRASE : undefined,
+        },
+      );
+
+      try {
+        expect(connection.executor.isRoot).toBe(true);
+        expect(server.authAttempts).toBeGreaterThan(0);
+        expect(server.commands.some((command) => command.includes("id -u"))).toBe(true);
+      } finally {
+        connection.executor.close();
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects a wrong passphrase before authentication", async () => {
+    const server = await startMockSshServer({
+      handler: () => ({ stdout: "must not run", code: 0 }),
+    });
+
+    try {
+      await expectRejectsCode(
+        connectServer(
+          {
+            ...connectionInput,
+            keyFile: encryptedKeyFile,
+            port: server.port,
+            hostKeyFingerprint: server.fingerprint,
+          },
+          { keysDir, keyPassphrase: () => "wrong-passphrase" },
+        ),
+        "KEY_DECRYPT_FAILED",
+      );
+
+      expect(server.authAttempts).toBe(0);
+      expect(server.commands).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("still refuses a host key mismatch before authentication when a passphrase exists", async () => {
+    const server = await startMockSshServer({
+      handler: () => ({ stdout: "must not run", code: 0 }),
+    });
+
+    try {
+      await expectRejectsCode(
+        connectServer(
+          {
+            ...connectionInput,
+            keyFile: encryptedKeyFile,
+            port: server.port,
+            hostKeyFingerprint: "SHA256:wrong",
+          },
+          { keysDir, keyPassphrase: () => ENCRYPTED_PASSPHRASE },
+        ),
+        "HOST_KEY_MISMATCH",
+      );
+
+      expect(server.authAttempts).toBe(0);
+      expect(server.commands).toEqual([]);
+    } finally {
+      await server.close();
     }
   });
 

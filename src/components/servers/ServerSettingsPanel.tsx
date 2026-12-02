@@ -151,6 +151,7 @@ export function ServerSettingsPanel({ server, keys, hostKey }: ServerSettingsPan
           }}
           onServerChange={setSavedServer}
           open={formOpen}
+          scanNetworks={[]}
           server={visibleServer}
         />
       )}

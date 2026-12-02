@@ -25,6 +25,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useI18n } from "@/lib/i18n/client";
+import type { ScanNetwork } from "@/lib/domain/settings";
 import type { KeyFileDto, ServerDto } from "@/lib/servers/types";
 import { upsertServer } from "@/lib/servers/ui-state";
 import { ServerFormDialog } from "./ServerFormDialog";
@@ -32,6 +33,7 @@ import { ServerFormDialog } from "./ServerFormDialog";
 export interface ServerTableProps {
   initialServers: ServerDto[];
   keys: KeyFileDto[];
+  scanNetworks: ScanNetwork[];
 }
 
 interface ServersResponse {
@@ -42,7 +44,7 @@ interface ApiErrorBody {
   error?: { code?: string };
 }
 
-export function ServerTable({ initialServers, keys }: ServerTableProps) {
+export function ServerTable({ initialServers, keys, scanNetworks }: ServerTableProps) {
   const { t } = useI18n();
   const [servers, setServers] = useState(initialServers);
   const [search, setSearch] = useState("");
@@ -313,6 +315,7 @@ export function ServerTable({ initialServers, keys }: ServerTableProps) {
           onSaved={onSaved}
           onServerChange={onServerChange}
           open={formOpen}
+          scanNetworks={scanNetworks}
           server={editing}
         />
       )}
