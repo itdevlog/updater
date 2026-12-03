@@ -36,6 +36,8 @@ export interface MockSshServerOptions {
   files?: Record<string, string | Buffer>;
   /** Fixed port for cross-process E2E use; tests default to an ephemeral port. */
   port?: number;
+  /** Accept password authentication for this exact username/password pair. */
+  passwordAuth?: { username: string; password: string };
 }
 
 export interface MockSshServer {
@@ -215,10 +217,25 @@ export async function startMockSshServer(
         connection.on("authentication", (context) => {
           authAttempts += 1;
 
+          if (context.method === "password") {
+            const expected = options.passwordAuth;
+
+            if (
+              expected !== undefined &&
+              context.username === expected.username &&
+              context.password === expected.password
+            ) {
+              context.accept();
+            } else {
+              context.reject(["password", "publickey"]);
+            }
+            return;
+          }
+
           if (context.method === "publickey") {
             context.accept();
           } else {
-            context.reject(["publickey"]);
+            context.reject(["publickey", "password"]);
           }
         });
 

@@ -1,6 +1,6 @@
 import { expect } from "@playwright/test";
 import { E2E_BASE_URL, SEEDED } from "./runtime";
-import { apiPost, login, mockState, resetMock, rotateMockHostKey, test } from "./support";
+import { apiGet, apiPost, login, mockState, resetMock, rotateMockHostKey, test } from "./support";
 
 test("servers list shows the seeded twenty-server fleet and client-side search", async ({
   page,
@@ -97,6 +97,52 @@ test("probe, confirm, scan and enable a discovered service", async ({ page }) =>
 
   await page.getByRole("button", { name: "Включить" }).click();
   await expect(page.getByText("Включён", { exact: true }).first()).toBeVisible();
+});
+
+test("adds a server with password authentication without echoing the password", async ({
+  page,
+}) => {
+  await resetMock("stable");
+  await login(page);
+  await page.goto("/servers");
+
+  await page.getByRole("button", { name: "Добавить сервер" }).click();
+  await page.getByLabel("Имя").fill("E2E Password Host");
+  await page.getByLabel("Хост").fill("127.0.0.1");
+  await page.getByLabel("Порт").fill("2301");
+  await page.getByLabel("SSH-пользователь").fill("e2e-pw");
+  await page.getByLabel("Аутентификация").selectOption("password");
+
+  const passwordInput = page.getByLabel("SSH-пароль");
+  await expect(passwordInput).toHaveAttribute("type", "password");
+  await passwordInput.fill("e2e-password");
+
+  const beforeProbe = await mockState("stable");
+  await page.getByRole("button", { name: "Проверить host key" }).click();
+  await expect(page.getByText("Подтверждение SSH host key")).toBeVisible();
+  const afterProbe = await mockState("stable");
+  expect(afterProbe.authAttempts).toBe(beforeProbe.authAttempts);
+
+  await page.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Подтвердить и сохранить" }).click();
+  await expect(page.getByRole("link", { name: "E2E Password Host", exact: true })).toBeVisible();
+
+  const href = await page
+    .getByRole("link", { name: "E2E Password Host", exact: true })
+    .getAttribute("href");
+  const serverId = String(href).split("/").pop() as string;
+  const response = await apiGet(page, `/api/servers/${serverId}`);
+  const bodyText = await response.text();
+  expect(response.status()).toBe(200);
+  expect(bodyText).toContain('"authMethod":"password"');
+  expect(bodyText).toContain('"hasPassword":true');
+  expect(bodyText).not.toContain("passwordEncrypted");
+  expect(bodyText).not.toContain("e2e-password");
+
+  await page.goto(`/servers/${serverId}?tab=settings`);
+  await expect(page.getByText("Пароль", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Хранится в зашифрованном виде")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("e2e-password");
 });
 
 test("host key mismatch blocks jobs and rotation requires a new confirmation", async ({ page }) => {

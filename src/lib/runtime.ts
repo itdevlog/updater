@@ -8,6 +8,7 @@ import { scanServer } from "@/lib/discovery";
 import { strategyFor } from "@/lib/updaters";
 import { connectServer } from "@/lib/ssh/connection";
 import { createKeyPassphraseResolver } from "@/lib/ssh/key-passphrase";
+import { resolveServerPassword } from "@/lib/ssh/server-password";
 import type { RemoteExecutor } from "@/lib/ssh/types";
 import type { JobDeps } from "./jobs/execute";
 import type { JobLogBus } from "./jobs/bus";
@@ -178,12 +179,15 @@ export function createDefaultDeps(db: Database, env: AppEnv): JobDeps {
   return {
     db,
     connect: async (server, signal): Promise<RemoteExecutor> => {
+      const password = resolveServerPassword(server, env.keyEncryptionSecret);
       const connection = await connectServer(
         {
           host: server.host,
           port: server.port,
           username: server.username,
+          authMethod: server.authMethod === "password" ? "password" : "key",
           keyFile: server.keyFile,
+          ...(password === undefined ? {} : { password }),
           hostKeyFingerprint: server.hostKeyFingerprint ?? "",
         },
         { keysDir: env.keysDir, keyPassphrase },

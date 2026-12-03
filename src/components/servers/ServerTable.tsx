@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/table";
 import { useI18n } from "@/lib/i18n/client";
 import type { ScanNetwork } from "@/lib/domain/settings";
+import { authMethodLabelKey } from "@/lib/servers/auth-form";
 import type { KeyFileDto, ServerDto } from "@/lib/servers/types";
 import { upsertServer } from "@/lib/servers/ui-state";
 import { ServerFormDialog } from "./ServerFormDialog";
@@ -242,7 +243,12 @@ export function ServerTable({ initialServers, keys, scanNetworks }: ServerTableP
                 <TableCell>
                   <span className="font-mono text-xs">{formatHost(server.host, server.port)}</span>
                 </TableCell>
-                <TableCell>{server.username}</TableCell>
+                <TableCell>
+                  <span className="flex items-center gap-2">
+                    {server.username}
+                    <Badge variant="outline">{t(authMethodLabelKey(server.authMethod))}</Badge>
+                  </span>
+                </TableCell>
                 <TableCell>
                   <span className="flex flex-wrap gap-1">
                     {server.tags.map((tag) => (

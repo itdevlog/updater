@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   fingerprintSchema,
+  serverCreateSchema,
   serverInputSchema,
   serverPatchSchema,
   serverProbeSchema,
@@ -179,6 +180,122 @@ describe("serverPatchSchema", () => {
     expectFailure(serverPatchSchema, { host: "bad host" });
     expectFailure(serverPatchSchema, { port: 0 });
     expectFailure(serverPatchSchema, { keyFile: "/etc/passwd" });
+  });
+});
+
+describe("server password authentication validation", () => {
+  const FINGERPRINT = `SHA256:${"a".repeat(43)}`;
+  const CREATE = {
+    name: "password-server",
+    host: "192.0.2.20",
+    port: 22,
+    username: "deploy",
+    tags: [],
+    hostKeyFingerprint: FINGERPRINT,
+  };
+
+  it("accepts a password-auth create without a key file", () => {
+    const parsed = serverCreateSchema.safeParse({
+      ...CREATE,
+      authMethod: "password",
+      password: "  p@ss word: 你好  ",
+    });
+
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data).toMatchObject({
+        authMethod: "password",
+        password: "  p@ss word: 你好  ",
+      });
+      expect(parsed.data.keyFile).toBeUndefined();
+    }
+  });
+
+  it("defaults an omitted auth method to key and still requires a key file", () => {
+    const parsed = serverCreateSchema.safeParse({ ...CREATE, keyFile: "id_ed25519" });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.authMethod).toBe("key");
+    }
+
+    expect(serverCreateSchema.safeParse(CREATE).success).toBe(false);
+  });
+
+  it("requires a non-empty password on create and forbids a key file in password mode", () => {
+    for (const password of ["", undefined]) {
+      expect(
+        serverCreateSchema.safeParse({ ...CREATE, authMethod: "password", password }).success,
+      ).toBe(false);
+    }
+
+    expect(
+      serverCreateSchema.safeParse({
+        ...CREATE,
+        authMethod: "password",
+        password: "secret",
+        keyFile: "id_ed25519",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects a password on key auth and passwords outside the byte/NUL limits", () => {
+    expect(
+      serverCreateSchema.safeParse({
+        ...CREATE,
+        authMethod: "key",
+        keyFile: "id_ed25519",
+        password: "secret",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      serverCreateSchema.safeParse({
+        ...CREATE,
+        authMethod: "password",
+        password: "a".repeat(1024),
+      }).success,
+    ).toBe(true);
+    expect(
+      serverCreateSchema.safeParse({
+        ...CREATE,
+        authMethod: "password",
+        password: "a".repeat(1025),
+      }).success,
+    ).toBe(false);
+    expect(
+      serverCreateSchema.safeParse({
+        ...CREATE,
+        authMethod: "password",
+        password: "nul\0inside",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("allows a blank password on PATCH to keep the stored password", () => {
+    for (const patch of [
+      { authMethod: "password" },
+      { authMethod: "password", password: "" },
+      { password: "" },
+    ]) {
+      expect(serverPatchSchema.safeParse(patch).success).toBe(true);
+    }
+  });
+
+  it("rejects conflicting key/password fields on PATCH", () => {
+    expect(
+      serverPatchSchema.safeParse({
+        authMethod: "password",
+        password: "next",
+        keyFile: "id_ed25519",
+      }).success,
+    ).toBe(false);
+    expect(
+      serverPatchSchema.safeParse({
+        authMethod: "key",
+        keyFile: "id_ed25519",
+        password: "not-allowed",
+      }).success,
+    ).toBe(false);
   });
 });
 

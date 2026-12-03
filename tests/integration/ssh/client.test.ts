@@ -38,11 +38,26 @@ beforeAll(() => {
 
   encryptedKeyFile = "id_ed25519_encrypted";
   const encryptedPath = path.join(keysDir, encryptedKeyFile);
-  const encrypted = utils.generateKeyPairSync("ed25519", {
-    passphrase: ENCRYPTED_PASSPHRASE,
-    cipher: "aes256-ctr",
-    rounds: 16,
-  }).private;
+  let encrypted = "";
+
+  // Rare crypto generation failures under parallel test load should retry
+  // instead of turning every passphrase test into a malformed-key failure.
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidate = utils.generateKeyPairSync("ed25519", {
+      passphrase: ENCRYPTED_PASSPHRASE,
+      cipher: "aes256-ctr",
+      rounds: 16,
+    }).private;
+
+    if (!(utils.parseKey(candidate, ENCRYPTED_PASSPHRASE) instanceof Error)) {
+      encrypted = candidate;
+      break;
+    }
+  }
+  if (encrypted.length === 0) {
+    throw new Error("Failed to generate an encrypted client key");
+  }
+
   fs.writeFileSync(encryptedPath, encrypted, { mode: 0o600 });
   fs.chmodSync(encryptedPath, 0o600);
 
@@ -610,6 +625,125 @@ describe("SSH client", () => {
         ),
         "HOST_KEY_MISMATCH",
       );
+
+      expect(server.authAttempts).toBe(0);
+      expect(server.commands).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("authenticates with a password without reading a key file", async () => {
+    const password = "  correct horse battery staple  ";
+    const server = await startMockSshServer({
+      handler: handlerFor(() => ({ stdout: "", code: 0 })),
+      passwordAuth: { username: USERNAME, password },
+    });
+
+    try {
+      const connection = await connectServer(
+        {
+          host: "127.0.0.1",
+          port: server.port,
+          username: USERNAME,
+          authMethod: "password",
+          password,
+          hostKeyFingerprint: server.fingerprint,
+        },
+        { keysDir: path.join(keysDir, "missing-directory") },
+      );
+
+      try {
+        expect(connection.executor.isRoot).toBe(true);
+        expect(server.passwordAttempts).toBeGreaterThan(0);
+        expect(server.commands.some((command) => command.includes("id -u"))).toBe(true);
+      } finally {
+        connection.executor.close();
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects a wrong password without a command and without echoing the secret", async () => {
+    const password = "correct-password";
+    const server = await startMockSshServer({
+      handler: () => ({ stdout: "must not run", code: 0 }),
+      passwordAuth: { username: USERNAME, password },
+    });
+
+    try {
+      const rejected = connectServer(
+        {
+          host: "127.0.0.1",
+          port: server.port,
+          username: USERNAME,
+          authMethod: "password",
+          password: "wrong-password",
+          hostKeyFingerprint: server.fingerprint,
+        },
+        { keysDir },
+      );
+
+      await expect(rejected).rejects.toMatchObject({ code: "SSH_AUTH_FAILED" });
+      await rejected.catch((error: unknown) => {
+        expect(String(error)).not.toContain("wrong-password");
+      });
+
+      expect(server.commands).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("checks the host key before password authentication", async () => {
+    const server = await startMockSshServer({
+      handler: () => ({ stdout: "must not run", code: 0 }),
+      passwordAuth: { username: USERNAME, password: "secret" },
+    });
+
+    try {
+      await expect(
+        connectServer(
+          {
+            host: "127.0.0.1",
+            port: server.port,
+            username: USERNAME,
+            authMethod: "password",
+            password: "secret",
+            hostKeyFingerprint: "SHA256:wrong",
+          },
+          { keysDir },
+        ),
+      ).rejects.toMatchObject({ code: "HOST_KEY_MISMATCH" });
+
+      expect(server.authAttempts).toBe(0);
+      expect(server.passwordAttempts).toBe(0);
+      expect(server.commands).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects missing password material before authentication", async () => {
+    const server = await startMockSshServer({
+      handler: () => ({ stdout: "must not run", code: 0 }),
+      passwordAuth: { username: USERNAME, password: "secret" },
+    });
+
+    try {
+      await expect(
+        connectServer(
+          {
+            host: "127.0.0.1",
+            port: server.port,
+            username: USERNAME,
+            authMethod: "password",
+            hostKeyFingerprint: server.fingerprint,
+          },
+          { keysDir },
+        ),
+      ).rejects.toMatchObject({ code: "SSH_PASSWORD_INVALID" });
 
       expect(server.authAttempts).toBe(0);
       expect(server.commands).toEqual([]);

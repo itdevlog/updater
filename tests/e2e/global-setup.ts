@@ -58,6 +58,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     stable = await startMockSshServer({
       port: MOCK_STABLE_PORT,
       handler: defaultMockHandler,
+      passwordAuth: { username: "e2e-pw", password: "e2e-password" },
       files: {
         "/etc/os-release": OS_RELEASE,
         "/srv/live-app/package.json": JSON.stringify({

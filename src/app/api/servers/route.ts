@@ -1,9 +1,11 @@
+import { nanoid } from "nanoid";
 import { apiHandler } from "@/lib/api/handler";
 import { jsonOk } from "@/lib/api/response";
 import { mutationRateLimiter } from "@/lib/auth/rate-limit";
 import { createServer, listServers } from "@/lib/db/repositories/servers";
 import { withKeyLock } from "@/lib/ssh/key-lock";
 import { resolveKeyPath } from "@/lib/ssh/keys";
+import { encryptPassword } from "@/lib/ssh/password-crypto";
 import {
   getServerRouteContext,
   rethrowConstraint,
@@ -21,22 +23,72 @@ export const GET = apiHandler({}, async () => {
 export const POST = apiHandler(
   { body: serverCreateSchema, rateLimit: mutationRateLimiter },
   async ({ body }) => {
-    const { db, keysDir, keyPassphrase } = getServerRouteContext();
-    const { hostKeyFingerprint, ...input } = body;
+    const { db, keysDir, keyPassphrase, keyEncryptionSecret } = getServerRouteContext();
+    const { hostKeyFingerprint, name, host, port, username, authMethod, tags } = body;
 
-    const server = await withKeyLock(input.keyFile, async () => {
-      resolveKeyPath(keysDir, input.keyFile);
+    if (authMethod === "password") {
+      const password = body.password as string;
+      const id = nanoid();
+      const fingerprint = await verifyServerConnection(
+        {
+          host,
+          port,
+          username,
+          authMethod: "password",
+          password,
+          hostKeyFingerprint,
+        },
+        keysDir,
+        keyPassphrase,
+      );
+      try {
+        const server = createServer(db, {
+          id,
+          name,
+          host,
+          port,
+          username,
+          authMethod: "password",
+          keyFile: null,
+          passwordEncrypted: encryptPassword(id, password, keyEncryptionSecret),
+          hostKeyFingerprint: fingerprint,
+          tags,
+        });
+
+        return jsonOk({ server: toServerDto(server) });
+      } catch (error) {
+        return rethrowConstraint(error);
+      }
+    }
+
+    const keyFile = body.keyFile as string;
+    const server = await withKeyLock(keyFile, async () => {
+      resolveKeyPath(keysDir, keyFile);
 
       const fingerprint = await verifyServerConnection(
-        { ...input, hostKeyFingerprint },
+        {
+          host,
+          port,
+          username,
+          authMethod: "key",
+          keyFile,
+          hostKeyFingerprint,
+        },
         keysDir,
         keyPassphrase,
       );
 
       try {
         return createServer(db, {
-          ...input,
+          name,
+          host,
+          port,
+          username,
+          authMethod: "key",
+          keyFile,
+          passwordEncrypted: null,
           hostKeyFingerprint: fingerprint,
+          tags,
         });
       } catch (error) {
         return rethrowConstraint(error);

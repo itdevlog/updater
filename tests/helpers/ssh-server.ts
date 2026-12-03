@@ -33,6 +33,8 @@ export interface MockSshServerOptions {
   hostKey?: string;
   /** Delay successful public-key acceptance to exercise in-flight races. */
   authDelayMs?: number;
+  /** Accept password authentication for this exact username/password pair. */
+  passwordAuth?: { username: string; password: string };
 }
 
 export interface MockSshServer {
@@ -40,6 +42,7 @@ export interface MockSshServer {
   readonly hostKey: Buffer;
   readonly fingerprint: string;
   readonly authAttempts: number;
+  readonly passwordAttempts: number;
   readonly commands: string[];
   readonly files: Record<string, Buffer>;
   readonly activeSftpSessions: number;
@@ -101,6 +104,7 @@ export async function startMockSshServer(
   const commands: string[] = [];
   const connections = new Set<Connection>();
   let authAttempts = 0;
+  let passwordAttempts = 0;
   let activeSftpSessions = 0;
   let host = createHostKey(options.hostKey);
   let port = 0;
@@ -218,6 +222,22 @@ export async function startMockSshServer(
         connection.on("authentication", (context) => {
           authAttempts += 1;
 
+          if (context.method === "password") {
+            passwordAttempts += 1;
+            const expected = options.passwordAuth;
+
+            if (
+              expected !== undefined &&
+              context.username === expected.username &&
+              context.password === expected.password
+            ) {
+              context.accept();
+            } else {
+              context.reject(["password", "publickey"]);
+            }
+            return;
+          }
+
           if (context.method === "publickey") {
             const accept = (): void => {
               try {
@@ -233,7 +253,7 @@ export async function startMockSshServer(
               accept();
             }
           } else {
-            context.reject(["publickey"]);
+            context.reject(["publickey", "password"]);
           }
         });
 
@@ -314,6 +334,9 @@ export async function startMockSshServer(
     },
     get authAttempts() {
       return authAttempts;
+    },
+    get passwordAttempts() {
+      return passwordAttempts;
     },
     get activeSftpSessions() {
       return activeSftpSessions;

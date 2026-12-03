@@ -22,6 +22,7 @@ import { JobStatusBadge } from "@/components/jobs/JobStatusBadge";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { useI18n } from "@/lib/i18n/client";
 import type { JobDto } from "@/lib/jobs/serialize";
+import { authMethodLabelKey } from "@/lib/servers/auth-form";
 import type { ServerDto } from "@/lib/servers/types";
 import type { HostKeyView } from "@/lib/views/server-detail-state";
 
@@ -125,6 +126,7 @@ export function ServerHeader({
               <KeyRound aria-hidden="true" />
               {t(`serverDetail.hostKey.${hostKey.state}`)}
             </Badge>
+            <Badge variant="outline">{t(authMethodLabelKey(server.authMethod))}</Badge>
           </div>
           <p className="text-muted-foreground font-mono text-sm">
             {server.username}@{server.host}:{server.port}

@@ -88,27 +88,89 @@ export const fingerprintSchema = z
   .trim()
   .regex(FINGERPRINT, "must be a full SHA256 host key fingerprint");
 
+const MAX_PASSWORD_BYTES = 1024;
+
+export const authMethodSchema = z.enum(["key", "password"]);
+
+/**
+ * Passwords are never trimmed: spaces and punctuation can be significant.
+ * Empty values are handled by the mode-specific refinements below so an empty
+ * password on PATCH can mean "keep the stored password".
+ */
+export const passwordSchema = z
+  .string()
+  .refine((value) => !value.includes("\0"), "must not contain NUL")
+  .refine(
+    (value) => new TextEncoder().encode(value).byteLength <= MAX_PASSWORD_BYTES,
+    `must be at most ${MAX_PASSWORD_BYTES} UTF-8 bytes`,
+  );
+
+const serverFields = {
+  name: nameSchema,
+  host: hostSchema,
+  port: portSchema.default(22),
+  username: usernameSchema,
+  authMethod: authMethodSchema.default("key"),
+  keyFile: keyFileSchema.optional(),
+  password: passwordSchema.optional(),
+  tags: tagsSchema.default([]),
+};
+
+function validateCreateAuth(
+  input: {
+    authMethod: "key" | "password";
+    keyFile?: string;
+    password?: string;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (input.authMethod === "key") {
+    if (input.keyFile === undefined || input.keyFile.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["keyFile"],
+        message: "a key file is required for key authentication",
+      });
+    }
+    if (input.password !== undefined && input.password.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["password"],
+        message: "a password must not be supplied for key authentication",
+      });
+    }
+    return;
+  }
+
+  if (input.password === undefined || input.password.length === 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["password"],
+      message: "a password is required for password authentication",
+    });
+  }
+  if (input.keyFile !== undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["keyFile"],
+      message: "a key file must not be supplied for password authentication",
+    });
+  }
+}
+
 /**
  * Editable server fields. `hostKeyFingerprint` is deliberately not part of this
  * schema: it only enters through the explicit probe/confirm contract.
  */
-export const serverInputSchema = z
-  .object({
-    name: nameSchema,
-    host: hostSchema,
-    port: portSchema.default(22),
-    username: usernameSchema,
-    keyFile: keyFileSchema,
-    tags: tagsSchema.default([]),
-  })
-  .strict();
+export const serverInputSchema = z.object(serverFields).strict().superRefine(validateCreateAuth);
 
 export const serverCreateSchema = z
   .object({
-    ...serverInputSchema.shape,
+    ...serverFields,
     hostKeyFingerprint: fingerprintSchema,
   })
-  .strict();
+  .strict()
+  .superRefine(validateCreateAuth);
 
 export const serverPatchSchema = z
   .object({
@@ -116,11 +178,38 @@ export const serverPatchSchema = z
     host: hostSchema.optional(),
     port: portSchema.optional(),
     username: usernameSchema.optional(),
+    authMethod: authMethodSchema.optional(),
     keyFile: keyFileSchema.optional(),
+    password: passwordSchema.optional(),
     tags: tagsSchema.optional(),
   })
   .strict()
-  .refine((patch) => Object.keys(patch).length > 0, "patch must contain at least one field");
+  .refine((patch) => Object.keys(patch).length > 0, "patch must contain at least one field")
+  .superRefine((patch, ctx) => {
+    const passwordSupplied = patch.password !== undefined && patch.password.length > 0;
+
+    if (patch.authMethod === "key" && passwordSupplied) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["password"],
+        message: "a password must not be supplied for key authentication",
+      });
+    }
+    if (patch.authMethod === "password" && patch.keyFile !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["keyFile"],
+        message: "a key file must not be supplied for password authentication",
+      });
+    }
+    if (patch.keyFile !== undefined && passwordSupplied) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["keyFile"],
+        message: "key and password credentials are mutually exclusive",
+      });
+    }
+  });
 
 export const serverProbeSchema = z
   .object({

@@ -3,16 +3,21 @@ import { nanoid } from "nanoid";
 import type { Database } from "@/lib/db/client";
 import { servers, type NewServerRow, type ServerRow } from "@/lib/db/schema";
 import { UpdaterError } from "@/lib/errors";
+import type { ServerAuthMethod } from "@/lib/ssh/types";
 import { deleteBatchItemsForServer } from "./jobs";
 
 export type ServerStatus = "online" | "offline" | "unknown";
 
 export interface NewServerInput {
+  /** Callers may allocate the id first so password encryption can bind AAD to it. */
+  id?: string;
   name: string;
   host: string;
   port?: number;
   username: string;
-  keyFile: string;
+  authMethod?: ServerAuthMethod;
+  keyFile?: string | null;
+  passwordEncrypted?: string | null;
   hostKeyFingerprint?: string | null;
   tags?: string[];
   osName?: string | null;
@@ -80,13 +85,14 @@ function requireServer(db: Database, id: string): ServerRow {
 }
 
 export function createServer(db: Database, input: NewServerInput): ServerRow {
-  const id = nanoid();
+  const id = input.id ?? nanoid();
   const now = Date.now();
-  const { tags, ...rest } = input;
+  const { tags, authMethod, ...rest } = input;
 
   const values = {
     ...(definedOnly(rest) as Partial<NewServerRow>),
     id,
+    authMethod: authMethod ?? "key",
     tags: JSON.stringify(tags ?? []),
     createdAt: now,
     updatedAt: now,

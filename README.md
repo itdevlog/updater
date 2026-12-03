@@ -25,6 +25,11 @@ confirmed command plan.
   the key file name and optional metadata. Encrypted passphrases are stored in
   SQLite with AES-256-GCM and are never returned by the API. Keys must be owned
   by the runtime user with mode `0600`.
+- Servers can authenticate with an SSH username/password instead of a key. The
+  password is encrypted at rest in SQLite with AES-256-GCM/HKDF, domain
+  separated from key passphrases and bound to the server id. Plaintext
+  passwords are never returned by the API, written to job payloads/logs, or
+  persisted; password authentication still runs only after host-key TOFU.
 - Trust on first use (TOFU): the first probe is host-key-only. A server is saved
   only after the administrator confirms the SHA256 fingerprint out of band. A
   changed host key blocks authentication and every remote command until a new
@@ -35,10 +40,11 @@ confirmed command plan.
 - Docker Engine and Docker Compose v2 for deployment.
 - Node.js 22 for development, tests and E2E.
 - Network SSH access from the Updater host to every managed server.
-- An SSH private key per credential. Upload keys through the **SSH keys**
-  (`/keys`) page or place unencrypted files directly in `KEYS_DIR`.
-  Passphrase-protected keys must be uploaded through the UI so the passphrase
-  can be stored encrypted.
+- Either an SSH private key per credential or an SSH password. Upload keys
+  through the **SSH keys** (`/keys`) page or place unencrypted files directly in
+  `KEYS_DIR`. Passphrase-protected keys must be uploaded through the UI so the
+  passphrase can be stored encrypted. Password authentication is configured
+  directly in the server form.
 
 ## Configuration
 
@@ -55,7 +61,7 @@ Optional application variables:
 | ----------------------- | ---------------------- | ------------------------------------------------------------- |
 | `DATABASE_PATH`         | `/app/data/updater.db` | SQLite database path.                                         |
 | `KEYS_DIR`              | `/app/keys`            | Directory containing SSH private keys.                        |
-| `KEY_ENCRYPTION_SECRET` | `SESSION_SECRET`       | Optional >= 32 char secret for stored SSH passphrases.        |
+| `KEY_ENCRYPTION_SECRET` | `SESSION_SECRET`       | Optional >= 32 char secret for stored SSH secrets.            |
 | `MIGRATIONS_DIR`        | `/app/drizzle`         | Drizzle migration folder shipped in the image.                |
 | `TZ`                    | `UTC`                  | Scheduler timezone (IANA name).                               |
 | `COOKIE_SECURE`         | `true`                 | Secure flag on the session cookie. Use `true` with HTTPS.     |
@@ -166,6 +172,38 @@ and group/world-readable keys are rejected. After adding a server, compare the
 proposed SHA256 fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
 run on the managed host, then confirm it in the UI.
 
+### SSH password authentication
+
+The server form offers **SSH key** and **Password** authentication. A new
+password server requires a non-empty password (up to 1024 UTF-8 bytes; spaces
+and punctuation are preserved). On edit, leaving the password field blank keeps
+the stored password; switching to key authentication requires a key and clears
+the stored password, and switching to password requires a new password.
+
+The password is encrypted with AES-256-GCM before the server row is created.
+HKDF-SHA256 derives a key from `KEY_ENCRYPTION_SECRET` (or `SESSION_SECRET`)
+using a password-specific `info` value, so password ciphertext cannot be
+confused with key passphrases. A random 12-byte IV is used per value and the
+server id is authenticated as AAD. The plaintext exists only in memory at the
+connection boundary. The API exposes only `authMethod` and `hasPassword`.
+
+Create, credential-changing edits and confirmations authenticate with the new
+credential before persistence; failed authentication leaves the stored row
+unchanged. Host/port changes still follow the probe → PATCH → confirm flow and
+clear the confirmed fingerprint until a new key is confirmed. A host/port change
+combined with a key or password change is rejected: confirm the new identity
+first, then update credentials in a separate edit. Workers, scans, checks,
+applies and APT jobs resolve the server's auth method and decrypt the password
+immediately before opening the connection. Decryption therefore happens before
+the host-key handshake, but no SSH authentication or remote command is attempted
+until the stored host key has been verified.
+
+Changing `KEY_ENCRYPTION_SECRET` also makes stored passwords unreadable. The
+database backup contains encrypted passwords, so protect it together with the
+encryption secret. To rotate the secret for password servers, set the new
+password on each affected server while the old secret is still active, or
+re-enter all passwords after rotation.
+
 ### LAN server discovery
 
 Settings → Discovery → **Scan networks** accepts one `CIDR [PORT]` pair per
@@ -196,7 +234,7 @@ them in Settings.
 
 SQLite runs in WAL mode. Back up with SQLite's online backup command, not by
 copying a live database file. The database backup includes encrypted SSH
-passphrases, so protect it together with the encryption secret:
+passphrases and passwords, so protect it together with the encryption secret:
 
 ```bash
 mkdir -p backups

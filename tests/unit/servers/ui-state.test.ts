@@ -12,6 +12,8 @@ function server(overrides: Partial<ServerDto> = {}): ServerDto {
     port: 22,
     username: "root",
     keyFile: "id_ed25519",
+    authMethod: "key",
+    hasPassword: false,
     hostKeyFingerprint: CONFIRMED,
     tags: ["prod"],
     osName: null,

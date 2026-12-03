@@ -4,6 +4,7 @@ import { UpdaterError } from "@/lib/errors";
 import { SshExecutor } from "./client";
 import { fingerprintFromKey } from "./fingerprint";
 import { resolveKeyPath } from "./keys";
+import { validatePasswordValue } from "./password-crypto";
 import type { RemoteExecutor, ServerConnectionInput } from "./types";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 20_000;
@@ -37,7 +38,7 @@ export async function connectServer(
     throw abortedError();
   }
 
-  const credentials = readPrivateKey(deps.keysDir, server.keyFile, deps.keyPassphrase);
+  const credentials = connectionCredentials(server, deps);
   const timeoutMs = bounded(deps.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
   const client = new Client();
   const executor = new SshExecutor(client);
@@ -170,8 +171,12 @@ export async function connectServer(
       host: server.host,
       port: server.port,
       username: server.username,
-      privateKey: credentials.privateKey,
-      ...(credentials.passphrase === undefined ? {} : { passphrase: credentials.passphrase }),
+      ...(credentials.kind === "password"
+        ? { password: credentials.password }
+        : {
+            privateKey: credentials.privateKey,
+            ...(credentials.passphrase === undefined ? {} : { passphrase: credentials.passphrase }),
+          }),
       readyTimeout: timeoutMs,
       keepaliveInterval: KEEPALIVE_INTERVAL_MS,
       keepaliveCountMax: KEEPALIVE_COUNT_MAX,
@@ -298,6 +303,37 @@ export async function probeServer(
       },
     });
   });
+}
+
+type ConnectionCredentials =
+  { kind: "key"; privateKey: Buffer; passphrase?: string } | { kind: "password"; password: string };
+
+/**
+ * Resolves exactly one credential type. Password authentication never reads
+ * the keys directory; key authentication never receives a password.
+ */
+function connectionCredentials(
+  server: ServerConnectionInput,
+  deps: ConnectServerDeps,
+): ConnectionCredentials {
+  const authMethod = server.authMethod ?? "key";
+
+  if (authMethod === "password") {
+    if (server.password === undefined || validatePasswordValue(server.password) !== null) {
+      throw new UpdaterError("SSH_PASSWORD_INVALID", "SSH password is not available");
+    }
+
+    return { kind: "password", password: server.password };
+  }
+
+  if (server.keyFile === undefined || server.keyFile === null || server.keyFile.length === 0) {
+    throw new UpdaterError("KEY_NOT_FOUND", "No SSH key file is configured for this server");
+  }
+
+  return {
+    kind: "key",
+    ...readPrivateKey(deps.keysDir, server.keyFile, deps.keyPassphrase),
+  };
 }
 
 function readPrivateKey(
