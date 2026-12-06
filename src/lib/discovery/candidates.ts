@@ -8,6 +8,7 @@ import type {
   GitRepoInfo,
   SystemdUnitInfo,
 } from "@/lib/discovery/types";
+import { torrServerConfig, torrServerWorkingDirectory } from "./torrserver";
 
 const SYSTEM_PATH_ROOTS = ["/usr", "/lib", "/etc"];
 
@@ -25,6 +26,9 @@ export type GitCandidateSource = GitRepoInfo & {
 export type SystemdCandidateSource = SystemdUnitInfo & {
   workingDirectory: string | null;
   fragmentPath?: string | null;
+  /** Parsed `ExecStart` executable and service user from `systemctl show`. */
+  execStart?: string | null;
+  user?: string | null;
 };
 
 export interface CandidateSources {
@@ -54,20 +58,21 @@ export function buildCandidates(input: CandidateSources): ServiceCandidate[] {
   const standaloneSystemd: SystemdCandidateSource[] = [];
 
   for (const unit of input.systemd) {
-    const workingDirectory = normalizePath(unit.workingDirectory);
+    const workingDirectory = effectiveWorkingDirectory(unit);
     if (workingDirectory === null || isSystemPath(workingDirectory)) {
       continue;
     }
 
+    const withDirectory = { ...unit, workingDirectory };
     const repoPath = matchingRepoPath(workingDirectory, allRepoPaths);
     if (repoPath !== null) {
       const units = systemdByRepo.get(repoPath) ?? [];
-      units.push(unit);
+      units.push(withDirectory);
       systemdByRepo.set(repoPath, units);
       continue;
     }
 
-    standaloneSystemd.push(unit);
+    standaloneSystemd.push(withDirectory);
   }
 
   const git = buildGitCandidates(includedGit, systemdByRepo, input.isRoot === true);
@@ -227,7 +232,7 @@ function buildSystemdCandidates(
 
   for (const source of sources) {
     const unit = source.unit.trim();
-    const workingDirectory = normalizePath(source.workingDirectory);
+    const workingDirectory = effectiveWorkingDirectory(source);
     if (unit.length === 0 || workingDirectory === null) {
       continue;
     }
@@ -238,10 +243,16 @@ function buildSystemdCandidates(
         name: unit,
         identifier: unit,
         path: workingDirectory,
-        config: {
+        config: torrServerConfig({
+          unit,
+          execStart: source.execStart ?? null,
+          user: source.user ?? null,
+        }) ?? {
           unit,
           repoPath: null,
           updateCommand: null,
+          versionCommand: null,
+          latestVersionCommand: null,
         },
       });
     }
@@ -279,6 +290,12 @@ function buildContainerCandidates(
 
   return [...byIdentifier.values()].sort((left, right) =>
     compareStrings(left.identifier, right.identifier),
+  );
+}
+
+function effectiveWorkingDirectory(source: SystemdCandidateSource): string | null {
+  return (
+    normalizePath(source.workingDirectory) ?? torrServerWorkingDirectory(source.execStart ?? null)
   );
 }
 

@@ -109,6 +109,37 @@ describe("parseServiceConfig", () => {
     );
   });
 
+  it("accepts and trims optional standalone version commands", () => {
+    const parsed = parseServiceConfig("systemd", {
+      ...SYSTEMD,
+      versionCommand: "  /opt/app/app --version  ",
+      latestVersionCommand: "  cat /opt/app/latest  ",
+    });
+
+    expect(parsed).toMatchObject({
+      versionCommand: "/opt/app/app --version",
+      latestVersionCommand: "cat /opt/app/latest",
+    });
+    expect(
+      parseServiceConfig("systemd", {
+        ...SYSTEMD,
+        versionCommand: null,
+        latestVersionCommand: null,
+      }),
+    ).toMatchObject({ versionCommand: null, latestVersionCommand: null });
+  });
+
+  it("rejects unsafe standalone version commands", () => {
+    for (const value of ["", "   ", "echo\u0000bad", "line\nbreak", "x".repeat(2049)]) {
+      expect(() => parseServiceConfig("systemd", { ...SYSTEMD, versionCommand: value })).toThrow(
+        /CONFIG_INVALID/,
+      );
+      expect(() =>
+        parseServiceConfig("systemd", { ...SYSTEMD, latestVersionCommand: value }),
+      ).toThrow(/CONFIG_INVALID/);
+    }
+  });
+
   it("requires both container fields", () => {
     expect(() => parseServiceConfig("container", { ...CONTAINER, containerName: "" })).toThrow(
       /CONFIG_INVALID/,

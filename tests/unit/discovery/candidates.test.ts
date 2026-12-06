@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { shellQuote } from "@/lib/domain/command";
 import {
   buildCandidates,
   pickSystemdUnitForRepo,
@@ -7,6 +8,7 @@ import {
   type SystemdCandidateSource,
 } from "@/lib/discovery/candidates";
 import type { ContainerInfo } from "@/lib/discovery/types";
+import { parseServiceConfig } from "@/lib/domain/service-config";
 import type { ServiceCandidate } from "@/lib/domain/types";
 
 function composeAt(workdir: string, name = "demo"): ComposeCandidateSource {
@@ -37,6 +39,20 @@ function unitIn(workingDirectory: string, unit = "demo.service"): SystemdCandida
     sub: "running",
     description: "Demo",
     workingDirectory,
+  };
+}
+
+function torrserverUnit(
+  execStart: string,
+  user: string | null,
+  unit = "torrserver.service",
+  workingDirectory: string | null = "/opt/torrserver",
+): SystemdCandidateSource {
+  return {
+    ...unitIn("/opt/torrserver", unit),
+    workingDirectory,
+    execStart,
+    user,
   };
 }
 
@@ -269,6 +285,167 @@ describe("buildCandidates", () => {
       identifier: "/srv/app",
       config: { buildCommand: "npm ci && npm run build", systemdUnit: "custom.service" },
     });
+  });
+
+  it.each(["/opt/torrserver/TorrServer-linux-amd64", "/opt/torrserver/TorrServer-linux-amd64-gst"])(
+    "presets TorrServer for the official binary %s",
+    (binary) => {
+      const [candidate] = buildCandidates({
+        compose: [],
+        containers: [],
+        systemd: [torrserverUnit(binary, "torrserver")],
+        git: [],
+      });
+
+      expect(candidate).toMatchObject({
+        type: "systemd",
+        identifier: "torrserver.service",
+        path: "/opt/torrserver",
+        config: {
+          unit: "torrserver.service",
+          repoPath: null,
+          versionCommand: `${shellQuote(binary)} --version | awk '{print $2}'`,
+          latestVersionCommand:
+            'curl -fsSL --max-time 30 \'https://api.github.com/repos/YouROK/TorrServer/releases?per_page=100\' | grep -oE \'"tag_name":[[:space:]]*"MatriX\\.[^"]+"\' | head -n1 | sed -E \'s/.*"([^"]+)".*/\\1/\'',
+        },
+      });
+      expect(() => parseServiceConfig("systemd", candidate?.config)).not.toThrow();
+      const updateCommand = (candidate?.config as { updateCommand: string }).updateCommand;
+      expect(updateCommand).toMatch(/^bash -c '/);
+      expect(updateCommand).toContain("installTorrServerLinux.sh");
+      expect(updateCommand).toContain('bash "$tmp" --update --silent');
+      expect(updateCommand).not.toContain("--root");
+      expect(updateCommand).toContain("mktemp");
+      expect(updateCommand).toContain("trap");
+      expect(updateCommand).not.toContain("umask");
+      expect(updateCommand).toContain('rm -f "$tmp"');
+      expect(updateCommand).not.toContain("\\$tmp");
+      expect(updateCommand).toContain("EXIT HUP INT TERM");
+    },
+  );
+
+  it.each([
+    { label: "unset user", user: null, root: true },
+    { label: "explicit root", user: "root", root: true },
+    { label: "numeric root", user: "0", root: true },
+    { label: "service user", user: "torrserver", root: false },
+  ])("adds --root only for $label", ({ user, root }) => {
+    const [candidate] = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [torrserverUnit("/opt/torrserver/TorrServer-linux-amd64", user)],
+      git: [],
+    });
+
+    const updateCommand = (candidate?.config as { updateCommand: string }).updateCommand;
+    expect(updateCommand.includes("--update --silent --root")).toBe(root);
+  });
+
+  it("falls back to the official ExecStart directory when WorkingDirectory is empty", () => {
+    const [candidate] = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [
+        torrserverUnit(
+          "/opt/torrserver/TorrServer-linux-amd64",
+          "root",
+          "torrserver.service",
+          null,
+        ),
+      ],
+      git: [],
+    });
+
+    expect(candidate).toMatchObject({
+      type: "systemd",
+      identifier: "torrserver.service",
+      path: "/opt/torrserver",
+      config: {
+        unit: "torrserver.service",
+        versionCommand: expect.stringContaining("--version"),
+        latestVersionCommand: expect.stringContaining("api.github.com/repos/YouROK/TorrServer"),
+      },
+    });
+  });
+
+  it("skips unrelated units without a WorkingDirectory", () => {
+    const candidates = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [
+        {
+          unit: "orphan.service",
+          load: "loaded",
+          active: "active",
+          sub: "running",
+          description: "Orphan",
+          workingDirectory: null,
+          execStart: "/usr/local/bin/orphan",
+          user: "root",
+        },
+      ],
+      git: [],
+    });
+
+    expect(candidates).toEqual([]);
+  });
+
+  it("does not preset a unit merely named torrserver with another executable", () => {
+    const [candidate] = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [torrserverUnit("/usr/local/bin/torrserver", "root")],
+      git: [],
+    });
+
+    expect(candidate).toMatchObject({
+      type: "systemd",
+      config: {
+        updateCommand: null,
+        versionCommand: null,
+        latestVersionCommand: null,
+      },
+    });
+  });
+
+  it("quotes the discovered binary path in the version command", () => {
+    const binary = "/opt/torrserver/TorrServer-linux amd64";
+    const [candidate] = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [torrserverUnit(binary, "root")],
+      git: [],
+    });
+
+    expect((candidate?.config as { versionCommand: string }).versionCommand).toBe(
+      `${shellQuote(binary)} --version | awk '{print $2}'`,
+    );
+  });
+
+  it("does not guess commands for unrelated or unparseable units", () => {
+    const unrelated = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [
+        { ...unitIn("/opt/jobs", "batch.service"), execStart: "/opt/jobs/runner", user: "root" },
+        { ...unitIn("/opt/app", "app.service"), execStart: "/usr/local/bin/app", user: "app" },
+        { ...unitIn("/opt/torrserver", "torrserver.service"), execStart: null, user: "root" },
+      ],
+      git: [],
+    });
+
+    expect(unrelated).toHaveLength(3);
+    for (const candidate of unrelated) {
+      expect(candidate).toMatchObject({
+        type: "systemd",
+        config: {
+          repoPath: null,
+          updateCommand: null,
+          versionCommand: null,
+          latestVersionCommand: null,
+        },
+      });
+    }
   });
 });
 

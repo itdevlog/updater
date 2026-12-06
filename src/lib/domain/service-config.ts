@@ -19,6 +19,22 @@ function safeAbsolutePath(field: string) {
 const nonEmptyString = z.string().min(1);
 const nullableString = z.string().min(1).nullable();
 
+/**
+ * Admin-authored, read-only version commands. They run on the target host as
+ * shell commands, so they are bounded and reject control characters instead of
+ * being shell-quoted as data.
+ */
+const versionCommandString = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2048)
+  .refine((value) => !/[\u0000-\u001f\u007f]/.test(value), {
+    message: "must not contain control characters",
+  })
+  .nullable()
+  .optional();
+
 export const composeConfigSchema = z
   .object({
     projectName: nonEmptyString,
@@ -46,6 +62,8 @@ export const systemdConfigSchema = z
     unit: nonEmptyString,
     repoPath: safeAbsolutePath("repoPath").nullable(),
     updateCommand: nullableString,
+    versionCommand: versionCommandString,
+    latestVersionCommand: versionCommandString,
   })
   .strict();
 

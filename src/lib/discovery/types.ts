@@ -49,6 +49,10 @@ export interface SystemdUnitDetails {
   subState: string | null;
   execMainStartTimestamp: string | null;
   fragmentPath: string | null;
+  /** Absolute executable from `ExecStart`, or null when it cannot be parsed. */
+  execStart: string | null;
+  /** Configured service user; empty means the systemd default (root). */
+  user: string | null;
 }
 
 export interface GitStatusInfo {
