@@ -49,6 +49,92 @@ describe("systemd discovery", () => {
     expect(result.coverage.status).toBe("complete");
     expect(result.units.map((unit) => unit.unit)).toEqual(["api.service", "worker.service"]);
     expect(result.warnings).toEqual([]);
+    expect(context.commands[1]).toContain("ExecStart");
+    expect(context.commands[1]).toContain("User");
+  });
+
+  it("carries the parsed ExecStart and User into discovered units", async () => {
+    const context = fakeCtx({
+      commands: [
+        [
+          /systemctl list-units/,
+          { stdout: "torrserver.service loaded active running TorrServer\n" },
+        ],
+        [
+          /systemctl show 'torrserver.service'/,
+          {
+            stdout: [
+              "Id=torrserver.service",
+              "WorkingDirectory=/opt/torrserver",
+              "ActiveState=active",
+              "SubState=running",
+              "ExecMainStartTimestamp=Mon 2026-01-01 00:00:00 UTC",
+              "FragmentPath=/etc/systemd/system/torrserver.service",
+              "User=torrserver",
+              "ExecStart={ path=/opt/torrserver/TorrServer-linux-amd64 ; argv[]=/opt/torrserver/TorrServer-linux-amd64 ; ignore_errors=no }",
+              "",
+            ].join("\n"),
+          },
+        ],
+      ],
+    });
+
+    const result = await discoverSystemd(context);
+
+    expect(result.units[0]).toMatchObject({
+      unit: "torrserver.service",
+      workingDirectory: "/opt/torrserver",
+      execStart: "/opt/torrserver/TorrServer-linux-amd64",
+      user: "torrserver",
+    });
+  });
+
+  it("falls back to the official TorrServer ExecStart directory without WorkingDirectory", async () => {
+    const context = fakeCtx({
+      commands: [
+        [
+          /systemctl list-units/,
+          {
+            stdout: [
+              "torrserver.service loaded active running TorrServer",
+              "orphan.service loaded active running Orphan",
+            ].join("\n"),
+          },
+        ],
+        [
+          /systemctl show 'torrserver.service'/,
+          {
+            stdout: [
+              "Id=torrserver.service",
+              "ActiveState=active",
+              "SubState=running",
+              "User=root",
+              "ExecStart={ path=/opt/torrserver/TorrServer-linux-amd64 ; argv[]=/opt/torrserver/TorrServer-linux-amd64 ; ignore_errors=no }",
+            ].join("\n"),
+          },
+        ],
+        [
+          /systemctl show 'orphan.service'/,
+          {
+            stdout: [
+              "Id=orphan.service",
+              "ActiveState=active",
+              "SubState=running",
+              "ExecStart={ path=/usr/local/bin/orphan ; argv[]=/usr/local/bin/orphan ; ignore_errors=no }",
+            ].join("\n"),
+          },
+        ],
+      ],
+    });
+
+    const result = await discoverSystemd(context);
+
+    expect(result.units).toHaveLength(1);
+    expect(result.units[0]).toMatchObject({
+      unit: "torrserver.service",
+      workingDirectory: "/opt/torrserver",
+      execStart: "/opt/torrserver/TorrServer-linux-amd64",
+    });
   });
 
   it("does not mark an existing stopped unit missing after applying the scan result", async () => {

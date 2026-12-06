@@ -11,7 +11,7 @@ import { buildStructuredRestart } from "@/lib/domain/restart";
 import type { Service } from "@/lib/domain/service";
 import type { GitConfig } from "@/lib/domain/service-config";
 import { useI18n } from "@/lib/i18n/client";
-import { configDiffRows } from "@/lib/views/service-detail-state";
+import { configDiffRows, isStandaloneSystemdConfig } from "@/lib/views/service-detail-state";
 
 export interface ServiceConfigEditorProps {
   service: Service;
@@ -312,13 +312,38 @@ export function ServiceConfigEditor({ service, onSaved }: ServiceConfigEditorPro
               onChange={(value) => setNullable("repoPath", value)}
               value={stringValue(config.repoPath)}
             />
+            {isStandaloneSystemdConfig(config) && (
+              <>
+                <TextField
+                  hint={t("serviceDetail.config.systemd.versionCommandHint")}
+                  id="service-config-systemd-version"
+                  label={t("serviceDetail.config.systemd.versionCommand")}
+                  onChange={(value) => setNullable("versionCommand", value)}
+                  placeholder="/opt/app/app --version"
+                  value={stringValue(config.versionCommand)}
+                />
+                <TextField
+                  hint={t("serviceDetail.config.systemd.latestVersionCommandHint")}
+                  id="service-config-systemd-latest-version"
+                  label={t("serviceDetail.config.systemd.latestVersionCommand")}
+                  onChange={(value) => setNullable("latestVersionCommand", value)}
+                  placeholder="cat /opt/app/latest-version"
+                  value={stringValue(config.latestVersionCommand)}
+                />
+              </>
+            )}
             <div className="sm:col-span-2">
               <TextField
+                hint={t("serviceDetail.config.systemd.updateCommandHint")}
                 id="service-config-systemd-update"
                 label={t("serviceDetail.config.systemd.updateCommand")}
                 onChange={(value) => setNullable("updateCommand", value)}
+                placeholder="/opt/app/update.sh"
                 value={stringValue(config.updateCommand)}
               />
+              <p className="text-muted-foreground text-xs">
+                {t("serviceDetail.config.systemd.privilegeHint")}
+              </p>
             </div>
           </>
         )}
@@ -443,18 +468,25 @@ function TextField({
   label,
   value,
   hint,
+  placeholder,
   onChange,
 }: {
   id: string;
   label: string;
   value: string;
   hint?: string;
+  placeholder?: string;
   onChange: (value: string) => void;
 }) {
   return (
     <div className="space-y-1">
       <Label htmlFor={id}>{label}</Label>
-      <Input id={id} onChange={(event) => onChange(event.target.value)} value={value} />
+      <Input
+        id={id}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        value={value}
+      />
       {hint !== undefined && <p className="text-muted-foreground text-xs">{hint}</p>}
     </div>
   );

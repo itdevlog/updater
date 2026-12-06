@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { privilegedCommand } from "@/lib/domain/command";
 import { previewFromPlan } from "@/lib/domain/command-plan";
 import type { SystemdConfig } from "@/lib/domain/service-config";
+import { buildCandidates } from "@/lib/discovery/candidates";
+import { UpdaterError } from "@/lib/errors";
 import type { ServiceOfType } from "@/lib/domain/service";
 import { previewSystemd, strategyFor } from "@/lib/updaters";
 import { fakeCtx } from "../../helpers/fake-executor";
@@ -59,6 +61,16 @@ function systemdCtx(options: { show?: string; showCode?: number } = {}) {
   });
 }
 
+function versionCtx(options: { installed: string; latest: string }) {
+  return fakeCtx({
+    commands: [
+      [/systemctl show 'api\.service' --property=/, { stdout: SHOW_OUTPUT }],
+      [/\/opt\/api\/api --version/, { stdout: options.installed }],
+      [/\/opt\/api\/latest-version/, { stdout: options.latest }],
+    ],
+  });
+}
+
 describe("systemd check", () => {
   it("reads the unit state and reports ok for a monitoring-only active unit", async () => {
     const service = systemdService({ updateCommand: null });
@@ -101,6 +113,183 @@ describe("systemd check", () => {
     expect(result.status).toBe("unknown");
     expect(result.errorCode).toBe("COMMAND_FAILED");
     expect(result.details).toMatchObject({ activeState: null, subState: null });
+  });
+
+  it("reports ok when installed and latest version commands agree", async () => {
+    const service = systemdService({
+      updateCommand: "/opt/api/update.sh",
+      versionCommand: "/opt/api/api --version",
+      latestVersionCommand: "/opt/api/latest-version",
+    });
+    const ctx = versionCtx({ installed: "MatriX.148\n", latest: "MatriX.148\n" });
+
+    const result = await strategyFor(service).check(ctx, service);
+
+    expect(result).toMatchObject({
+      status: "ok",
+      currentVersion: "MatriX.148",
+      availableVersion: "MatriX.148",
+      updateAvailable: false,
+      details: {
+        activeState: "active",
+        installedVersion: "MatriX.148",
+        latestVersion: "MatriX.148",
+      },
+    });
+    expect(ctx.commands).toContain("LC_ALL=C /opt/api/api --version");
+    expect(ctx.commands).toContain("LC_ALL=C /opt/api/latest-version");
+    expect(ctx.commands.some((command) => command.includes("/opt/api/update.sh"))).toBe(false);
+  });
+
+  it("reports update_available when installed and latest versions differ", async () => {
+    const service = systemdService({
+      versionCommand: "/opt/api/api --version",
+      latestVersionCommand: "/opt/api/latest-version",
+    });
+    const ctx = versionCtx({ installed: "MatriX.148\n", latest: "MatriX.149\n" });
+
+    const result = await strategyFor(service).check(ctx, service);
+
+    expect(result).toMatchObject({
+      status: "update_available",
+      currentVersion: "MatriX.148",
+      availableVersion: "MatriX.149",
+      updateAvailable: true,
+      details: {
+        activeState: "active",
+        installedVersion: "MatriX.148",
+        latestVersion: "MatriX.149",
+      },
+    });
+  });
+
+  it.each([
+    { label: "non-zero exit", result: { code: 1, stdout: "" }, errorCode: "COMMAND_FAILED" },
+    { label: "empty output", result: { code: 0, stdout: " \n\t\n" }, errorCode: "COMMAND_FAILED" },
+    {
+      label: "truncated output",
+      result: { code: 0, stdout: "x", truncated: true },
+      errorCode: "COMMAND_FAILED",
+    },
+    {
+      label: "oversized output",
+      result: { code: 0, stdout: `${"x".repeat(201)}\n` },
+      errorCode: "COMMAND_FAILED",
+    },
+    {
+      label: "control characters",
+      result: { code: 0, stdout: "MatriX.148\u0007\n" },
+      errorCode: "COMMAND_FAILED",
+    },
+  ])("returns unknown when a version command has $label", async ({ result, errorCode }) => {
+    const service = systemdService({
+      versionCommand: "/opt/api/api --version",
+      latestVersionCommand: "/opt/api/latest-version",
+    });
+    const ctx = fakeCtx({
+      commands: [
+        [/systemctl show 'api\.service' --property=/, { stdout: SHOW_OUTPUT }],
+        [/\/opt\/api\/api --version/, result],
+      ],
+    });
+
+    const checked = await strategyFor(service).check(ctx, service);
+
+    expect(checked.status).toBe("unknown");
+    expect(checked.updateAvailable).toBe(false);
+    expect(checked.errorCode).toBe(errorCode);
+    expect(checked.errorMessage).toMatch(/installed version/i);
+  });
+
+  it("returns unknown when a version command throws or times out", async () => {
+    const service = systemdService({
+      versionCommand: "/opt/api/api --version",
+      latestVersionCommand: "/opt/api/latest-version",
+    });
+    const ctx = fakeCtx({
+      commands: [
+        [/systemctl show 'api\.service' --property=/, { stdout: SHOW_OUTPUT }],
+        [
+          /\/opt\/api\/api --version/,
+          () => {
+            throw new Error("command timed out");
+          },
+        ],
+      ],
+    });
+
+    const result = await strategyFor(service).check(ctx, service);
+
+    expect(result.status).toBe("unknown");
+    expect(result.updateAvailable).toBe(false);
+    expect(result.errorCode).toBe("COMMAND_FAILED");
+  });
+
+  it("maps an executor timeout to COMMAND_TIMEOUT", async () => {
+    const service = systemdService({
+      versionCommand: "/opt/api/api --version",
+      latestVersionCommand: "/opt/api/latest-version",
+    });
+    const ctx = fakeCtx({
+      commands: [
+        [/systemctl show 'api\.service' --property=/, { stdout: SHOW_OUTPUT }],
+        [
+          /\/opt\/api\/api --version/,
+          () => {
+            throw new UpdaterError("COMMAND_TIMEOUT", "timed out");
+          },
+        ],
+      ],
+    });
+
+    const result = await strategyFor(service).check(ctx, service);
+
+    expect(result).toMatchObject({
+      status: "unknown",
+      updateAvailable: false,
+      errorCode: "COMMAND_TIMEOUT",
+      errorMessage: "Installed version command failed to run",
+    });
+  });
+
+  it("returns unknown when only the latest version command fails", async () => {
+    const service = systemdService({
+      versionCommand: "/opt/api/api --version",
+      latestVersionCommand: "/opt/api/latest-version",
+    });
+    const ctx = fakeCtx({
+      commands: [
+        [/systemctl show 'api\.service' --property=/, { stdout: SHOW_OUTPUT }],
+        [/\/opt\/api\/api --version/, { stdout: "MatriX.148\n" }],
+        [/\/opt\/api\/latest-version/, { code: 1, stdout: "" }],
+      ],
+    });
+
+    const result = await strategyFor(service).check(ctx, service);
+
+    expect(result).toMatchObject({
+      status: "unknown",
+      currentVersion: "MatriX.148",
+      availableVersion: null,
+      updateAvailable: false,
+      errorCode: "COMMAND_FAILED",
+      errorMessage: "Latest version command failed with exit code 1",
+    });
+  });
+
+  it("requires both version commands and never guesses from one", async () => {
+    const service = systemdService({ versionCommand: "/opt/api/api --version" });
+    const ctx = systemdCtx();
+
+    const result = await strategyFor(service).check(ctx, service);
+
+    expect(result.status).toBe("unknown");
+    expect(result.updateAvailable).toBe(false);
+    expect(result.errorCode).toBe("CONFIG_INVALID");
+    expect(result.errorMessage).toMatch(/both/i);
+    expect(ctx.commands).toEqual([
+      "LC_ALL=C systemctl show 'api.service' --property=ActiveState,SubState,ExecMainStartTimestamp",
+    ]);
   });
 
   it("uses the linked git state when a repository is configured", async () => {
@@ -245,6 +434,46 @@ describe("systemd plan and apply", () => {
       strategyFor(service).apply(ctx, service, new FakeLogSink(), plan),
     ).rejects.toMatchObject({ code: "CONFIG_INVALID" });
     expect(ctx.commands).toEqual([]);
+  });
+
+  it("keeps exactly one restart for a TorrServer preset and applies its updateCommand", async () => {
+    const [candidate] = buildCandidates({
+      compose: [],
+      containers: [],
+      systemd: [
+        {
+          unit: "torrserver.service",
+          load: "loaded",
+          active: "active",
+          sub: "running",
+          description: "TorrServer",
+          workingDirectory: "/opt/torrserver",
+          execStart: "/opt/torrserver/TorrServer-linux-amd64",
+          user: "torrserver",
+        },
+      ],
+      git: [],
+    });
+    if (candidate?.type !== "systemd") {
+      throw new Error("Expected a systemd candidate");
+    }
+
+    const service = systemdService(candidate.config);
+    const plan = previewSystemd(service);
+    const restart = privilegedCommand("systemctl restart 'torrserver.service'");
+
+    expect(plan.steps[0]).toMatchObject({
+      phase: "mutate",
+      command: privilegedCommand(candidate.config.updateCommand as string),
+      mutating: true,
+    });
+    expect(plan.steps.filter((step) => step.command === restart)).toHaveLength(1);
+
+    const ctx = fakeCtx({});
+    const result = await strategyFor(service).apply(ctx, service, new FakeLogSink(), plan);
+
+    expect(result).toMatchObject({ success: true, remoteChange: "confirmed" });
+    expect(ctx.commands).toEqual(plan.steps.map((step) => step.command));
   });
 
   it("delegates a repository-linked unit to the git plan and restart", async () => {

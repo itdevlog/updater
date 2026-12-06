@@ -3,6 +3,7 @@ import { shellQuote } from "@/lib/domain/command";
 import { parseSystemctlShow, parseSystemctlUnits } from "@/lib/discovery/parsers/systemd";
 import type { ScanCoverage, SystemdUnitDetails, SystemdUnitInfo } from "@/lib/discovery/types";
 import type { ExecContext } from "@/lib/ssh/types";
+import { torrServerWorkingDirectory } from "./torrserver";
 import { discoveryCommand, discoveryExecOptions } from "./environment";
 
 const MAX_SHOW_BYTES = 256 * 1024;
@@ -14,11 +15,15 @@ const SHOW_PROPERTIES = [
   "SubState",
   "ExecMainStartTimestamp",
   "FragmentPath",
+  "ExecStart",
+  "User",
 ].join(",");
 
 export interface DiscoveredSystemdUnit extends SystemdUnitInfo {
   workingDirectory: string;
   fragmentPath: string | null;
+  execStart: string | null;
+  user: string | null;
 }
 
 export interface SystemdDiscovery {
@@ -115,7 +120,9 @@ export async function discoverSystemd(ctx: ExecContext): Promise<SystemdDiscover
       continue;
     }
 
-    const workingDirectory = normalizeWorkingDirectory(details.workingDirectory);
+    const workingDirectory =
+      normalizeWorkingDirectory(details.workingDirectory) ??
+      torrServerWorkingDirectory(details.execStart);
     if (workingDirectory === null || isSystemPath(workingDirectory)) {
       continue;
     }
@@ -124,6 +131,8 @@ export async function discoverSystemd(ctx: ExecContext): Promise<SystemdDiscover
       ...unit,
       workingDirectory,
       fragmentPath: details.fragmentPath,
+      execStart: details.execStart,
+      user: details.user,
     });
   }
 

@@ -61,6 +61,36 @@ describe("summarizeCheckDetails", () => {
     );
   });
 
+  it("localizes standalone version details", () => {
+    const summary = summarizeCheckDetails(
+      JSON.stringify({
+        installedVersion: "MatriX.148",
+        latestVersion: "MatriX.149",
+        versionCommandPresent: true,
+        latestVersionCommandPresent: true,
+      }),
+    );
+
+    expect(summary.entries).toEqual([
+      {
+        labelKey: "serviceDetail.checks.detail.installedVersion",
+        value: "MatriX.148",
+      },
+      {
+        labelKey: "serviceDetail.checks.detail.latestVersion",
+        value: "MatriX.149",
+      },
+      {
+        labelKey: "serviceDetail.checks.detail.versionCommandPresent",
+        value: "true",
+      },
+      {
+        labelKey: "serviceDetail.checks.detail.latestVersionCommandPresent",
+        value: "true",
+      },
+    ]);
+  });
+
   it("does not throw on malformed stored JSON", () => {
     expect(summarizeCheckDetails("{not json")).toEqual({
       entries: [],
@@ -84,6 +114,10 @@ describe("summarizeCheckDetails", () => {
       "serviceDetail.checks.detail.subState",
       "serviceDetail.checks.detail.execMainStartTimestamp",
       "serviceDetail.checks.detail.updateCommandPresent",
+      "serviceDetail.checks.detail.installedVersion",
+      "serviceDetail.checks.detail.latestVersion",
+      "serviceDetail.checks.detail.versionCommandPresent",
+      "serviceDetail.checks.detail.latestVersionCommandPresent",
       "serviceDetail.checks.detail.buildServices",
       "serviceDetail.checks.details.open",
       "serviceDetail.checks.details.commits",

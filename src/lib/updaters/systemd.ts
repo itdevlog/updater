@@ -11,6 +11,8 @@ import { applyGit, checkGit, previewGit } from "./git";
 import { updaterCommand, updaterExecOptions, type ApplyResult } from "./types";
 
 const SHOW_PROPERTIES = "ActiveState,SubState,ExecMainStartTimestamp";
+const VERSION_MAX_OUTPUT_BYTES = 16 * 1024;
+const VERSION_MAX_LENGTH = 200;
 
 /** Retained for API compatibility; plans now choose the branch remotely. */
 export interface SystemdPlanOptions {
@@ -72,6 +74,58 @@ export async function checkSystemd(
       details: { ...baseDetails, git: git.details },
       ...(git.errorCode === undefined ? {} : { errorCode: git.errorCode }),
       ...(git.errorMessage === undefined ? {} : { errorMessage: git.errorMessage }),
+    };
+  }
+
+  const versionCommand = nonEmpty(config.versionCommand);
+  const latestVersionCommand = nonEmpty(config.latestVersionCommand);
+
+  if (versionCommand !== null && latestVersionCommand !== null) {
+    const versionDetails = {
+      ...baseDetails,
+      versionCommandPresent: true,
+      latestVersionCommandPresent: true,
+    };
+    const installed = await readVersion(ctx, versionCommand, "Installed");
+    if (!installed.ok) {
+      return unknownVersion(versionDetails, installed, null);
+    }
+
+    const latest = await readVersion(ctx, latestVersionCommand, "Latest");
+    if (!latest.ok) {
+      return unknownVersion(versionDetails, null, latest, installed.value);
+    }
+
+    const different = installed.value !== latest.value;
+    return {
+      status: different ? "update_available" : "ok",
+      currentVersion: installed.value,
+      availableVersion: latest.value,
+      updateAvailable: different,
+      details: {
+        ...versionDetails,
+        installedVersion: installed.value,
+        latestVersion: latest.value,
+      },
+    };
+  }
+
+  if (versionCommand !== null || latestVersionCommand !== null) {
+    return {
+      status: "unknown",
+      currentVersion: null,
+      availableVersion: null,
+      updateAvailable: false,
+      details: {
+        ...baseDetails,
+        versionCommandPresent: versionCommand !== null,
+        latestVersionCommandPresent: latestVersionCommand !== null,
+        installedVersion: null,
+        latestVersion: null,
+      },
+      errorCode: "CONFIG_INVALID",
+      errorMessage:
+        "Both versionCommand and latestVersionCommand must be configured for version checks",
     };
   }
 
@@ -245,6 +299,110 @@ function combinedGitStatus(
   }
 
   return activeState === "active" ? "ok" : "unknown";
+}
+
+type VersionProbe = { ok: true; value: string } | VersionFailure;
+interface VersionFailure {
+  ok: false;
+  errorCode: ErrorCode;
+  errorMessage: string;
+}
+
+/**
+ * Version commands are read-only and explicitly configured by an administrator.
+ * They run under the same C locale and executor bounds as every other check,
+ * and never receive the update command.
+ */
+async function readVersion(
+  ctx: ExecContext,
+  command: string,
+  label: "Installed" | "Latest",
+): Promise<VersionProbe> {
+  let result: ExecResult;
+  try {
+    result = await ctx.executor.exec(
+      updaterCommand(command),
+      updaterExecOptions(ctx, VERSION_MAX_OUTPUT_BYTES),
+    );
+  } catch (error) {
+    const timeout = error instanceof UpdaterError && error.code === "COMMAND_TIMEOUT";
+    return {
+      ok: false,
+      errorCode: timeout ? "COMMAND_TIMEOUT" : "COMMAND_FAILED",
+      errorMessage: `${label} version command failed to run`,
+    };
+  }
+
+  if (result.truncated === true) {
+    return {
+      ok: false,
+      errorCode: "COMMAND_FAILED",
+      errorMessage: `${label} version command output was truncated`,
+    };
+  }
+  if (result.code !== 0) {
+    return {
+      ok: false,
+      errorCode: "COMMAND_FAILED",
+      errorMessage: `${label} version command failed with exit code ${result.code}`,
+    };
+  }
+
+  const line = firstNonEmptyLine(result.stdout);
+  if (line === null) {
+    return {
+      ok: false,
+      errorCode: "COMMAND_FAILED",
+      errorMessage: `${label} version command returned no output`,
+    };
+  }
+  if (line.length > VERSION_MAX_LENGTH || /[\u0000-\u001f\u007f]/.test(line)) {
+    return {
+      ok: false,
+      errorCode: "COMMAND_FAILED",
+      errorMessage: `${label} version command returned an invalid version`,
+    };
+  }
+
+  return { ok: true, value: line };
+}
+
+function unknownVersion(
+  details: Record<string, unknown>,
+  installedFailure: VersionFailure | null,
+  latestFailure: VersionFailure | null,
+  installedValue: string | null = null,
+): CheckResult {
+  const failure = installedFailure ?? latestFailure;
+
+  return {
+    status: "unknown",
+    currentVersion: installedValue,
+    availableVersion: null,
+    updateAvailable: false,
+    details: { ...details, installedVersion: installedValue, latestVersion: null },
+    errorCode: failure?.errorCode ?? "COMMAND_FAILED",
+    errorMessage: failure?.errorMessage ?? "Version check failed",
+  };
+}
+
+function firstNonEmptyLine(output: string): string | null {
+  for (const line of output.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+
+  return null;
+}
+
+function nonEmpty(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 async function runCommand(ctx: ExecContext, command: string): Promise<ExecResult | null> {

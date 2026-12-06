@@ -215,7 +215,36 @@ describe("parseSystemctlShow", () => {
       subState: "running",
       execMainStartTimestamp: "Wed 2026-01-14 10:00:00 UTC",
       fragmentPath: "/etc/systemd/system/demo-api.service",
+      execStart: "/srv/demo/bin/demo-api",
+      user: "demo",
     });
+  });
+
+  it("parses ExecStart paths and User, treating absent values as null", () => {
+    expect(
+      parseSystemctlShow(
+        [
+          "ExecStart={ path=/opt/torrserver/TorrServer-linux-amd64 ; argv[]=/opt/torrserver/TorrServer-linux-amd64 --port 8090 ; ignore_errors=no }",
+          "User=root",
+        ].join("\n"),
+      ),
+    ).toMatchObject({
+      execStart: "/opt/torrserver/TorrServer-linux-amd64",
+      user: "root",
+    });
+
+    expect(parseSystemctlShow("Id=api.service\nUser=\nExecStart=\n")).toMatchObject({
+      execStart: null,
+      user: null,
+    });
+  });
+
+  it("falls back to a plain ExecStart executable token", () => {
+    expect(parseSystemctlShow("ExecStart=/opt/app/bin --flag\n").execStart).toBe("/opt/app/bin");
+    expect(parseSystemctlShow('ExecStart="/opt/app/my bin" --flag\n').execStart).toBe(
+      "/opt/app/my bin",
+    );
+    expect(parseSystemctlShow("ExecStart={ argv[]=/opt/app/bin --flag }\n").execStart).toBeNull();
   });
 
   it("returns null fields for empty input and empty property values", () => {
@@ -226,6 +255,8 @@ describe("parseSystemctlShow", () => {
       subState: null,
       execMainStartTimestamp: null,
       fragmentPath: null,
+      execStart: null,
+      user: null,
     });
     expect(parseSystemctlShow("WorkingDirectory=\nActiveState=active\n").workingDirectory).toBe(
       null,

@@ -30,6 +30,14 @@ export interface ConfigDiffRow {
   after: string;
 }
 
+/** Standalone systemd units have no linked repository and expose version commands. */
+export function isStandaloneSystemdConfig(config: Record<string, unknown>): boolean {
+  const repoPath = config.repoPath;
+  return repoPath === undefined || repoPath === null || repoPath === ""
+    ? true
+    : typeof repoPath === "string" && repoPath.trim().length === 0;
+}
+
 export interface BulkSelectionSummary {
   count: number;
   limit: number;

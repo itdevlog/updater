@@ -57,7 +57,39 @@ export function parseSystemctlShow(text: string): SystemdUnitDetails {
     subState: valueOrNull(values.get("SubState")),
     execMainStartTimestamp: valueOrNull(values.get("ExecMainStartTimestamp")),
     fragmentPath: valueOrNull(values.get("FragmentPath")),
+    execStart: parseExecStart(valueOrNull(values.get("ExecStart"))),
+    user: valueOrNull(values.get("User")),
   };
+}
+
+/**
+ * `systemctl show` renders ExecStart as
+ * `{ path=/opt/app/bin ; argv[]=/opt/app/bin --flag ; ... }`. Only the
+ * executable path is needed, and an unparseable value stays null so discovery
+ * never guesses a command from arguments.
+ */
+function parseExecStart(value: string | null): string | null {
+  if (value === null) {
+    return null;
+  }
+
+  const pathMatch = /(?:^|[\s{;])path=([^;}\n]+)/.exec(value);
+  if (pathMatch?.[1] !== undefined) {
+    return valueOrNull(pathMatch[1].trim());
+  }
+
+  const trimmed = value.trim();
+  const quoted = /^(["'])(.*?)\1(?:\s|$)/.exec(trimmed);
+  if (quoted?.[2] !== undefined) {
+    return valueOrNull(quoted[2]);
+  }
+
+  const token = trimmed.split(/\s+/)[0];
+  if (token === undefined || token.startsWith("{") || token.startsWith("[")) {
+    return null;
+  }
+
+  return valueOrNull(token.replace(/^['"]|['"]$/g, ""));
 }
 
 function valueOrNull(value: string | undefined): string | null {

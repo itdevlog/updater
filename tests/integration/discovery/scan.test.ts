@@ -887,4 +887,87 @@ describe("scanServer", () => {
       config: { unit: "batch.service", repoPath: null, updateCommand: null },
     });
   });
+
+  it("presets the official TorrServer unit without a WorkingDirectory", async () => {
+    const executor = new FakeExecutor([
+      {
+        match: /systemctl list-units --type=service/,
+        result: {
+          stdout: [
+            "torrserver.service loaded active running TorrServer",
+            "batch.service loaded active running Batch jobs",
+            "orphan.service loaded active running No workdir",
+          ].join("\n"),
+        },
+      },
+      {
+        match: /systemctl show 'torrserver.service'/,
+        result: {
+          stdout: [
+            "Id=torrserver.service",
+            "ActiveState=active",
+            "SubState=running",
+            "User=root",
+            "ExecStart={ path=/opt/torrserver/TorrServer-linux-amd64-gst ; argv[]=/opt/torrserver/TorrServer-linux-amd64-gst ; ignore_errors=no }",
+          ].join("\n"),
+        },
+      },
+      {
+        match: /systemctl show 'batch.service'/,
+        result: {
+          stdout: [
+            "Id=batch.service",
+            "WorkingDirectory=/opt/jobs",
+            "ActiveState=active",
+            "SubState=running",
+          ].join("\n"),
+        },
+      },
+      {
+        match: /systemctl show 'orphan.service'/,
+        result: {
+          stdout: [
+            "Id=orphan.service",
+            "ActiveState=active",
+            "SubState=running",
+            "ExecStart={ path=/usr/local/bin/orphan ; argv[]=/usr/local/bin/orphan ; ignore_errors=no }",
+          ].join("\n"),
+        },
+      },
+    ]);
+
+    const result = await scanServer(context(executor), {
+      scanRoots: ["/srv"],
+      scanMaxDepth: 4,
+    });
+    const torrserver = result.candidates.find(
+      (candidate) => candidate.identifier === "torrserver.service",
+    );
+    const batch = result.candidates.find((candidate) => candidate.identifier === "batch.service");
+    const orphan = result.candidates.find((candidate) => candidate.identifier === "orphan.service");
+
+    expect(torrserver).toMatchObject({
+      type: "systemd",
+      path: "/opt/torrserver",
+      config: {
+        unit: "torrserver.service",
+        repoPath: null,
+        versionCommand: "'/opt/torrserver/TorrServer-linux-amd64-gst' --version | awk '{print $2}'",
+        latestVersionCommand: expect.stringContaining("api.github.com/repos/YouROK/TorrServer"),
+      },
+    });
+    expect((torrserver?.config as { updateCommand: string }).updateCommand).toContain(
+      "--update --silent --root",
+    );
+    expect(batch).toMatchObject({
+      type: "systemd",
+      path: "/opt/jobs",
+      config: {
+        updateCommand: null,
+        versionCommand: null,
+        latestVersionCommand: null,
+      },
+    });
+    expect(orphan).toBeUndefined();
+  });
 });

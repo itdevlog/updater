@@ -204,6 +204,63 @@ encryption secret. To rotate the secret for password servers, set the new
 password on each affected server while the old secret is still active, or
 re-enter all passwords after rotation.
 
+### systemd and TorrServer updates
+
+Standalone systemd services can report real update availability through two
+optional, admin-authored fields in the service config editor:
+
+- **Installed version command** prints the version currently running, for
+  example `/opt/app/app --version`.
+- **Latest version command** prints the latest available version, for example
+  `curl -fsSL https://example.invalid/releases/latest`.
+
+Both fields are required for an update check. Each command runs on the target
+host through the normal executor under `LC_ALL=C`, with a bounded timeout and
+output size; the update command is never run during a check. The first
+non-empty trimmed output line is compared; an output line longer than 200
+characters or containing control characters is rejected as invalid. Equal
+values produce `ok`, different values produce `update_available`, and command
+failures, empty output, truncation or a single configured command produce
+`unknown` rather than a false `ok`. Version commands are read-only and run as
+the SSH account; add an explicit `sudo -n` only when they need root. A
+repository-linked systemd service keeps using the Git check.
+
+Discovery automatically recognizes the official TorrServer installer layout
+only when `ExecStart` is a safe executable under
+`/opt/torrserver/TorrServer-*` (including `-gst` builds). The unit name alone is
+not enough, so a service merely named `torrserver` with another executable is
+left untouched. The official unit may have no `WorkingDirectory`; discovery
+then uses the executable's `/opt/torrserver` directory. It reads `ExecStart`
+and `User` from `systemctl show` and prefills only that service's config:
+
+- installed version: the discovered executable with `--version`, taking the
+  second field (`MatriX.NNN`)
+- latest version: `curl` against
+  `https://api.github.com/repos/YouROK/TorrServer/releases?per_page=100`,
+  taking the first `MatriX.*` release tag
+- update: download
+  `https://raw.githubusercontent.com/YouROK/TorrServer/master/installTorrServerLinux.sh`
+  to a private temporary file and run `bash "$tmp" --update --silent`,
+  followed by `--root` only when the unit runs as root (unset `User` means
+  root). The temporary file is removed with a trap.
+
+The whole TorrServer update is wrapped in one `bash -c`, so the existing
+root/`sudo -n` privilege wrapper elevates the entire compound command rather
+than only its first step. Applying still uses the normal immutable plan:
+`updateCommand` runs once, then exactly one `systemctl restart`, and the
+post-apply recheck reads the version commands again. No preset is created for
+other units, and the service is never enabled automatically.
+
+Limitations: the preset is skipped when `ExecStart` is missing, cannot be
+parsed safely, or is outside `/opt/torrserver/TorrServer-*`; no command is
+guessed. A non-root service user only omits `--root`; no `--user` flag or
+custom ownership is generated, so review the installer behavior for that user.
+TorrServer update availability is only meaningful when its `--version` output
+is parseable as `MatriX.NNN`. The installer is fetched from the upstream
+`master` branch without a pinned checksum, so review the generated command if
+that is not acceptable in your environment. TorrServer's Docker Hub images are
+unrelated to this standalone systemd check.
+
 ### LAN server discovery
 
 Settings → Discovery → **Scan networks** accepts one `CIDR [PORT]` pair per

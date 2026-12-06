@@ -5,3 +5,5 @@ ActiveState=active
 SubState=running
 ExecMainStartTimestamp=Wed 2026-01-14 10:00:00 UTC
 FragmentPath=/etc/systemd/system/demo-api.service
+User=demo
+ExecStart={ path=/srv/demo/bin/demo-api ; argv[]=/srv/demo/bin/demo-api --port 3000 ; ignore_errors=no }

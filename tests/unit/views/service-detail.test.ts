@@ -17,6 +17,7 @@ import {
   deriveApplyRisks,
   getServiceDetail,
   groupPreviewByPhase,
+  isStandaloneSystemdConfig,
   parseServiceDetailTab,
   serviceApplyEligibility,
   serviceDetailTabHref,
@@ -369,6 +370,13 @@ describe("config diff and bulk selection", () => {
       { field: "buildCommand", before: JSON.stringify(null), after: JSON.stringify("make") },
       { field: "unit", before: "—", after: JSON.stringify("api") },
     ]);
+  });
+
+  it("shows systemd version fields only for standalone units", () => {
+    expect(isStandaloneSystemdConfig({ unit: "app.service", repoPath: null })).toBe(true);
+    expect(isStandaloneSystemdConfig({ unit: "app.service", repoPath: "   " })).toBe(true);
+    expect(isStandaloneSystemdConfig({ unit: "app.service" })).toBe(true);
+    expect(isStandaloneSystemdConfig({ unit: "app.service", repoPath: "/srv/repo" })).toBe(false);
   });
 
   it("counts only current-page selections and never claims off-page rows", () => {
